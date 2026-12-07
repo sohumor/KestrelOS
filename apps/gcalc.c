@@ -509,6 +509,31 @@ invalid:
 
 /* ------------------------------------------------------------ painting */
 
+static int ui_fh(void)
+{
+    return gui_ui_font_h();
+}
+
+static int ui_control_h(void)
+{
+    return ui_fh() + 10;       /* 26 px at the normal tier */
+}
+
+static int ui_button_w(const char *label, int minimum)
+{
+    int w = gui_measure_text_aa(label, FONT_BODY, FONT_REGULAR,
+                                FONT_ROMAN, 0) + 16;
+
+    return w > minimum ? w : minimum;
+}
+
+static void draw_body_text(gui_window *win, int x, int y, const char *s,
+                           uint32_t fg)
+{
+    gui_draw_text_aa(win, x, y, s, FONT_BODY, FONT_REGULAR, FONT_ROMAN,
+                     fg, GUI_TRANSPARENT);
+}
+
 static int key_enabled(const struct calc_state *st, const char *k)
 {
     int base = (st->mode == MODE_PROG) ? st->base : BASE_DEC;
@@ -538,8 +563,19 @@ static void paint(gui_window *win, gui_ui *ui, struct calc_state *st)
     };
     int w = win->w, h = win->h;
     int margin = 12, gap = 6;
-    int card_h = (st->mode == MODE_PROG) ? 156 : 104;
-    int card_y = 82;
+    int fh = ui_fh();
+    int ctl_h = ui_control_h();
+    int header_h = fh + 24;
+    int header_btn_y = (header_h - ctl_h) / 2;
+    int clip_y = header_h + 8;
+    int card_y = clip_y + ctl_h + 8;
+    int input_yoff = 10 + fh + 10;
+    int prog_row_yoff = input_yoff + fh + 14;
+    int radix_stride = fh + 10;
+    int radix_h = fh + 6;
+    int std_card_h = input_yoff + fh + 52;
+    int prog_card_h = prog_row_yoff + 2 * radix_stride + radix_h + 16;
+    int card_h = (st->mode == MODE_PROG) ? prog_card_h : std_card_h;
     int grid_y = card_y + card_h + 12;
     int cols = (st->mode == MODE_PROG) ? 6 : 4;
     int rows = 5;
@@ -553,28 +589,44 @@ static void paint(gui_window *win, gui_ui *ui, struct calc_state *st)
     gui_clear(win, GUI_SURFACE);
 
     /* Top header */
-    gui_hgradient(win, gui_mkrc(0, 0, win->w, 40),
+    gui_hgradient(win, gui_mkrc(0, 0, win->w, header_h),
                   gui_mix(GUI_PANEL, GUI_ACCENT, 30), GUI_PANEL);
-    gui_icon(win, 12, 9, 22, GUI_ICON_CALCULATOR, GUI_ACCENT);
-    gui_text(win, 42, 12, "Calculator", GUI_TEXT, GUI_TRANSPARENT);
+    gui_icon(win, 12, (header_h - 22) / 2, 22, GUI_ICON_CALCULATOR,
+             GUI_ACCENT);
+    draw_body_text(win, 42, (header_h - fh) / 2, "Calculator", GUI_TEXT);
 
-    if (gui_button_ex(win, gui_mkrc(win->w - 134, 7, 58, 26), "Std", ui,
-                      1, st->mode == MODE_STD))
-        switch_mode(st, MODE_STD);
-    if (gui_button_ex(win, gui_mkrc(win->w - 70, 7, 58, 26), "Prog", ui,
-                      1, st->mode == MODE_PROG))
-        switch_mode(st, MODE_PROG);
+    {
+        int bw_prog = ui_button_w("Prog", 58);
+        int bw_std = ui_button_w("Std", 58);
+        int prog_x = win->w - 12 - bw_prog;
+        int std_x = prog_x - 6 - bw_std;
+        int bw_copy = ui_button_w("Copy to Talon", 126);
+        int bw_paste = ui_button_w("Paste", 72);
+        int paste_x = margin + bw_copy + 6;
+        int toast_x = paste_x + bw_paste + 8;
 
-    /* Talon clipboard bar */
-    if (gui_button(win, gui_mkrc(margin, 48, 126, 26), "Copy to Talon", ui))
-        copy_to_talon(st);
-    if (gui_button(win, gui_mkrc(margin + 132, 48, 72, 26), "Paste", ui))
-        paste_from_talon(st);
+        if (gui_button_ex(win, gui_mkrc(std_x, header_btn_y, bw_std, ctl_h),
+                          "Std", ui, 1, st->mode == MODE_STD))
+            switch_mode(st, MODE_STD);
+        if (gui_button_ex(win, gui_mkrc(prog_x, header_btn_y, bw_prog, ctl_h),
+                          "Prog", ui, 1, st->mode == MODE_PROG))
+            switch_mode(st, MODE_PROG);
 
-    if (st->toast[0] && uptime_ms() < st->toast_until) {
-        gui_push_clip_xy(win, margin + 212, 48, win->w - margin - 220, 26);
-        gui_text(win, margin + 212, 53, st->toast, GUI_OK, GUI_TRANSPARENT);
-        gui_pop_clip(win);
+        /* Talon clipboard bar */
+        if (gui_button(win, gui_mkrc(margin, clip_y, bw_copy, ctl_h),
+                       "Copy to Talon", ui))
+            copy_to_talon(st);
+        if (gui_button(win, gui_mkrc(paste_x, clip_y, bw_paste, ctl_h),
+                       "Paste", ui))
+            paste_from_talon(st);
+
+        if (st->toast[0] && uptime_ms() < st->toast_until) {
+            gui_push_clip_xy(win, toast_x, clip_y,
+                             win->w - margin - toast_x, ctl_h);
+            draw_body_text(win, toast_x, clip_y + (ctl_h - fh) / 2,
+                           st->toast, GUI_OK);
+            gui_pop_clip(win);
+        }
     }
 
     /* Display card */
@@ -582,20 +634,22 @@ static void paint(gui_window *win, gui_ui *ui, struct calc_state *st)
     gui_push_clip_xy(win, margin + 10, card_y + 6,
                      win->w - 2 * margin - 20, card_h - 12);
 
-    gui_text(win, margin + 12, card_y + 10, st->history, GUI_TEXT_DIM,
-             GUI_TRANSPARENT);
+    draw_body_text(win, margin + 12, card_y + 10, st->history, GUI_TEXT_DIM);
 
     {
-        int iw = gui_text_w(st->input);
+        int iw = gui_measure_text_aa(st->input, FONT_BODY, FONT_REGULAR,
+                                     FONT_ROMAN, 0);
         int ix = win->w - margin - 14 - iw;
         if (ix < margin + 12)
             ix = margin + 12;
-        gui_text(win, ix, card_y + 36, st->input, GUI_TEXT, GUI_TRANSPARENT);
+        draw_body_text(win, ix, card_y + input_yoff, st->input, GUI_TEXT);
     }
 
     if (st->mode == MODE_PROG) {
         char dec_s[32], hex_s[32], bin_s[88];
-        int ry = card_y + 66;
+        int ry = card_y + prog_row_yoff;
+        int rb_w = ui_button_w("CLR", 42);
+        int tx = margin + 10 + rb_w + 8;
 
         if (parse_value_base(st->input, active_base, &cur_val) != 0)
             cur_val = 0;
@@ -603,32 +657,36 @@ static void paint(gui_window *win, gui_ui *ui, struct calc_state *st)
         snprintf(hex_s, sizeof(hex_s), "0x%lX", (unsigned long)cur_val);
         format_bin_grouped((unsigned long)cur_val, bin_s, (int)sizeof(bin_s));
 
-        if (gui_button_ex(win, gui_mkrc(margin + 10, ry, 42, 22), "DEC", ui,
-                          1, st->base == BASE_DEC))
+        if (gui_button_ex(win, gui_mkrc(margin + 10, ry, rb_w, radix_h),
+                          "DEC", ui, 1, st->base == BASE_DEC))
             switch_base(st, BASE_DEC);
-        gui_text(win, margin + 60, ry + 3, dec_s,
-                 st->base == BASE_DEC ? GUI_ACCENT : GUI_TEXT, GUI_TRANSPARENT);
+        draw_body_text(win, tx, ry + (radix_h - fh) / 2, dec_s,
+                       st->base == BASE_DEC ? GUI_ACCENT : GUI_TEXT);
 
-        ry += 26;
-        if (gui_button_ex(win, gui_mkrc(margin + 10, ry, 42, 22), "HEX", ui,
-                          1, st->base == BASE_HEX))
+        ry += radix_stride;
+        if (gui_button_ex(win, gui_mkrc(margin + 10, ry, rb_w, radix_h),
+                          "HEX", ui, 1, st->base == BASE_HEX))
             switch_base(st, BASE_HEX);
-        gui_text(win, margin + 60, ry + 3, hex_s,
-                 st->base == BASE_HEX ? GUI_ACCENT : GUI_TEXT, GUI_TRANSPARENT);
+        draw_body_text(win, tx, ry + (radix_h - fh) / 2, hex_s,
+                       st->base == BASE_HEX ? GUI_ACCENT : GUI_TEXT);
 
-        ry += 26;
-        if (gui_button_ex(win, gui_mkrc(margin + 10, ry, 42, 22), "BIN", ui,
-                          1, st->base == BASE_BIN))
+        ry += radix_stride;
+        if (gui_button_ex(win, gui_mkrc(margin + 10, ry, rb_w, radix_h),
+                          "BIN", ui, 1, st->base == BASE_BIN))
             switch_base(st, BASE_BIN);
-        gui_text(win, margin + 60, ry + 3, bin_s,
-                 st->base == BASE_BIN ? GUI_ACCENT : GUI_TEXT, GUI_TRANSPARENT);
+        draw_body_text(win, tx, ry + (radix_h - fh) / 2, bin_s,
+                       st->base == BASE_BIN ? GUI_ACCENT : GUI_TEXT);
     }
     gui_pop_clip(win);
 
-    if (st->error[0])
-        gui_badge(win, gui_mkrc(margin + 10, card_y + card_h - 28,
-                                gui_text_w(st->error) + 22, 22),
-                  st->error, GUI_ERROR);
+    if (st->error[0]) {
+        int ew = gui_measure_text_aa(st->error, FONT_BODY, FONT_REGULAR,
+                                     FONT_ROMAN, 0) + 22;
+        int eh = fh + 6;
+
+        gui_badge(win, gui_mkrc(margin + 10, card_y + card_h - eh - 6,
+                                ew, eh), st->error, GUI_ERROR);
+    }
 
     /* Keypad */
     bw = (win->w - 2 * margin - (cols - 1) * gap) / cols;

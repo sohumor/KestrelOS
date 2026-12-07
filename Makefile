@@ -1,5 +1,6 @@
 # KestrelOS build. Run from Linux/WSL: make, make run, make test
 CC      ?= gcc
+CXX     ?= g++
 LD      ?= ld
 OBJCOPY ?= objcopy
 NASM    ?= nasm
@@ -9,8 +10,10 @@ QEMU_FLAGS ?=
 GDB     ?= gdb
 GDB_FLAGS ?=
 AR      ?= ar
+RUSTC   ?= rustc
 
 IS_CLANG := $(findstring clang,$(shell $(CC) --version 2>/dev/null))
+IS_CLANGXX := $(findstring clang,$(shell $(CXX) --version 2>/dev/null))
 TARGET_FLAGS := $(if $(IS_CLANG),--target=x86_64-unknown-none-elf,) -march=x86-64 -mtune=generic
 KREG_FLAGS   := $(if $(IS_CLANG),-mgeneral-regs-only,-mno-mmx -mno-sse -mno-sse2)
 LD_NOWARN_RWX := $(if $(shell $(LD) --help 2>&1 | grep -F -- '--no-warn-rwx-segments'),--no-warn-rwx-segments,)
@@ -29,25 +32,70 @@ CFLAGS := $(TARGET_FLAGS) -m64 -ffreestanding -nostdlib -fno-stack-protector \
           -fno-pic -fno-pie -fno-builtin -mno-red-zone $(KREG_FLAGS) \
           -mcmodel=kernel -fno-omit-frame-pointer -Wall -Wextra -O2 -g \
           -Ikernel/include -Iabi -MMD -MP
-LDFLAGS := -nostdlib -z max-page-size=0x1000 $(LD_NOWARN_RWX)
+LDFLAGS := -nostdlib -z max-page-size=0x1000 --gc-sections $(LD_NOWARN_RWX)
 
 UCFLAGS := $(TARGET_FLAGS) -m64 -ffreestanding -nostdlib -fno-stack-protector \
            -fno-pic -fno-pie -fno-builtin -mno-red-zone -Wall -Wextra -O2 -g \
            -Ilibc/include -Iabi -Ilibgui \
-           -Ilibz -Ilibtls -Ilibimg -Ilibweb -Ilibjs -MMD -MP
+           -Ilibz -Ilibtls -Ilibimg -Ilibweb -Ilibjs -Irust/kestrel_wasm/include -Irust/kestrel_h2/include -MMD -MP
 
-KERNEL_CSRC := $(filter-out $(CONFIG_KERNEL_EXCLUDE), $(wildcard kernel/*.c))
-KERNEL_ASRC := $(wildcard kernel/*.asm)
+UCXXFLAGS := $(TARGET_FLAGS) -m64 -std=c++20 -ffreestanding -nostdlib \
+             -fno-exceptions -fno-rtti -fno-threadsafe-statics \
+             -fno-stack-protector -fno-pic -fno-pie -fno-builtin \
+             -mno-red-zone -Wall -Wextra -O2 -g \
+             -Ilibc/include -Iabi -Ilibgui \
+             -Ilibz -Ilibtls -Ilibimg -Ilibweb -Ilibjs -Irust/kestrel_wasm/include -Irust/kestrel_h2/include -MMD -MP
+
+KERNEL_CSRC := $(filter-out $(CONFIG_KERNEL_EXCLUDE), $(sort $(wildcard kernel/*.c)))
+KERNEL_ASRC := $(sort $(wildcard kernel/*.asm))
 KERNEL_OBJS := $(BUILD)/kernel/entry.o \
                $(filter-out $(BUILD)/kernel/entry.o, \
                  $(patsubst kernel/%.asm,$(BUILD)/kernel/%.o,$(KERNEL_ASRC))) \
                $(patsubst kernel/%.c,$(BUILD)/kernel/%.o,$(KERNEL_CSRC))
+
+
+# The bare-metal x86_64-unknown-none target already disables MMX/SSE and uses
+# soft-float; keep the redundant SSE mask explicit without re-requesting the
+# deprecated feature names that new rustc versions diagnose.
+RUST_SLIPSTREAM := $(BUILD)/rust/libkestrel_slipstream.a
+RUST_SLIPSTREAM_SRC := rust/kestrel_slipstream/src/lib.rs
+RUST_WASM := $(BUILD)/rust/libkestrel_wasm.a
+RUST_WASM_SRC := $(wildcard rust/kestrel_wasm/src/*.rs)
+RUST_H2 := $(BUILD)/rust/libkestrel_h2.rlib
+RUST_H2_SRC := $(wildcard rust/kestrel_h2/src/*.rs) $(wildcard rust/kestrel_h2/src/conn/*.rs)
+
+$(RUST_SLIPSTREAM): $(RUST_SLIPSTREAM_SRC) rust/kestrel_slipstream/Cargo.toml
+	@mkdir -p $(dir $@)
+	$(RUSTC) --edition=2021 --target=x86_64-unknown-none --crate-type=staticlib \
+	  -C opt-level=s -C panic=abort -C relocation-model=static \
+	  -C code-model=kernel -C target-feature=-sse,-sse2 -D warnings \
+	  $(RUST_SLIPSTREAM_SRC) -o $@
+
+$(RUST_WASM): $(RUST_WASM_SRC) rust/kestrel_wasm/Cargo.toml
+	@mkdir -p $(dir $@)
+	$(RUSTC) --edition=2021 --target=x86_64-unknown-none --crate-type=staticlib \
+	  --cfg kestrel_nostd -C opt-level=s -C panic=abort \
+	  -C relocation-model=static -C code-model=small -D warnings \
+	  rust/kestrel_wasm/src/lib.rs -o $@
+
+# kestrel_h2 is an rlib rather than a staticlib because the browser already
+# links kestrel_wasm: rustc requires every standalone staticlib to carry its
+# own allocation/panic shim, and duplicate shims cannot be linked.  This rlib
+# omits that shim and deliberately reuses kestrel_wasm's equivalent one.
+$(RUST_H2): $(RUST_H2_SRC) rust/kestrel_h2/Cargo.toml
+	@mkdir -p $(dir $@)
+	$(RUSTC) --edition=2021 --target=x86_64-unknown-none --crate-type=rlib --crate-name kestrel_h2 \
+	  --cfg kestrel_nostd --cfg kestrel_h2_shared_rust_runtime \
+	  -C opt-level=s -C panic=abort \
+	  -C relocation-model=static -C code-model=small -D warnings \
+	  rust/kestrel_h2/src/lib.rs -o $@
 
 # crt0 is linked explicitly first on every app, so it stays out of the
 # archive; everything else is pulled in on demand by the linker.
 CRT0      := $(BUILD)/libc/crt0.o
 LIBC_OBJS := $(filter-out $(CRT0), \
                $(patsubst libc/%.c,$(BUILD)/libc/%.o,$(wildcard libc/*.c)) \
+               $(patsubst libc/%.cc,$(BUILD)/libc/%.o,$(wildcard libc/*.cc)) \
                $(patsubst libc/%.asm,$(BUILD)/libc/%.o,$(wildcard libc/*.asm)))
 LIBC_A    := $(BUILD)/libc.a
 
@@ -78,7 +126,8 @@ $(BUILD)/libweb/style.o: libweb/style.c
 	$(CC) $(UCFLAGS) -DCSS_WITH_DOM -c $< -o $@
 
 APP_NAMES := $(filter-out $(CONFIG_APPS_EXCLUDE), \
-               $(patsubst apps/%.c,%,$(wildcard apps/*.c)))
+               $(sort $(patsubst apps/%.c,%,$(wildcard apps/*.c)) \
+                      $(patsubst apps/%.cc,%,$(wildcard apps/*.cc))))
 APP_BINS  := $(patsubst %,$(BUILD)/apps/%,$(APP_NAMES))
 DYNAMIC_APP := $(BUILD)/apps/dynhello
 DYNAMIC_LIB := $(BUILD)/lib/libgreet.so
@@ -102,7 +151,7 @@ QEMU_BASE := -drive file=$(BUILD)/os.img,format=raw -no-reboot -smp 2 \
         test-console-scroll test-hangar test-hangar-host test-usb-hid \
         test-random test-mission test-jpeg-prog test-img-formats test-browser-host test-gui-host \
         test-kfs test-kfs-readdir test-kfs-journal test-kfs-boot-recovery smoke smoke-e1000 fsck \
-        test-libc-string \
+        test-libc-string test-wasm test-h2 test-http-h2 \
         screenshot vm-images clean help reconfig checkconfig
 
 all: $(BUILD)/os.img
@@ -117,8 +166,8 @@ $(BUILD)/kernel/%.o: kernel/%.asm
 	@mkdir -p $(dir $@)
 	$(NASM) -f elf64 $< -o $@
 
-$(BUILD)/kernel.elf: $(KERNEL_OBJS) kernel/linker.ld
-	$(LD) $(LDFLAGS) -T kernel/linker.ld -o $@ $(KERNEL_OBJS)
+$(BUILD)/kernel.elf: $(KERNEL_OBJS) $(RUST_SLIPSTREAM) kernel/linker.ld
+	$(LD) $(LDFLAGS) -T kernel/linker.ld -o $@ $(KERNEL_OBJS) $(RUST_SLIPSTREAM)
 
 $(BUILD)/kernel.bin: $(BUILD)/kernel.elf
 	$(OBJCOPY) -O binary $< $@
@@ -177,6 +226,10 @@ $(BUILD)/libc/%.o: libc/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(UCFLAGS) -c $< -o $@
 
+$(BUILD)/libc/%.o: libc/%.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(UCXXFLAGS) -c $< -o $@
+
 $(BUILD)/libc/%.o: libc/%.asm
 	@mkdir -p $(dir $@)
 	$(NASM) -f elf64 $< -o $@
@@ -196,7 +249,11 @@ $(BUILD)/apps/%.o: apps/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(UCFLAGS) -c $< -o $@
 
-USER_LINK = $(LD) -nostdlib -z max-page-size=0x1000 -T apps/user.ld -o $@
+$(BUILD)/apps/%.o: apps/%.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(UCXXFLAGS) -c $< -o $@
+
+USER_LINK = $(LD) -nostdlib -z max-page-size=0x1000 --gc-sections -T apps/user.ld -o $@
 
 $(BUILD)/apps/%: $(BUILD)/apps/%.o $(CRT0) $(LIBC_A) $(LIBGUI_A) apps/user.ld
 	$(USER_LINK) $(CRT0) $< $(LIBGUI_A) $(LIBC_A)
@@ -230,10 +287,16 @@ $(DYNAMIC_APP): $(BUILD)/dynamic/dynhello.o $(DYNAMIC_LIB)
 # Archive order matters: libweb calls libz/libtls/libimg/libjs, so those
 # follow it on the line, and libc is last because everything calls it.
 $(BUILD)/apps/browser: $(BUILD)/apps/browser.o $(CRT0) $(LIBC_A) \
-                       $(LIBGUI_A) $(BROWSER_ARCHIVES) apps/user.ld
+                       $(LIBGUI_A) $(BROWSER_ARCHIVES) $(RUST_H2) $(RUST_WASM) apps/user.ld
 	$(USER_LINK) $(CRT0) $(BUILD)/apps/browser.o \
-	  $(BUILD)/libweb.a $(BUILD)/libjs.a $(BUILD)/libimg.a \
-	  $(BUILD)/libtls.a $(BUILD)/libz.a $(LIBGUI_A) $(LIBC_A)
+	  $(BUILD)/libweb.a $(RUST_H2) $(BUILD)/libjs.a $(BUILD)/libimg.a \
+	  $(BUILD)/libtls.a $(BUILD)/libz.a $(LIBGUI_A) $(RUST_WASM) $(LIBC_A)
+
+# gview links the clean-room image decoders; PNG pulls in libz inflate.
+$(BUILD)/apps/gview: $(BUILD)/apps/gview.o $(CRT0) $(LIBC_A) \
+                     $(LIBGUI_A) $(BUILD)/libimg.a $(BUILD)/libz.a apps/user.ld
+	$(USER_LINK) $(CRT0) $(BUILD)/apps/gview.o \
+	  $(BUILD)/libimg.a $(BUILD)/libz.a $(LIBGUI_A) $(LIBC_A)
 
 # tlstest is the only non-browser program that needs the TLS stack.
 $(BUILD)/apps/tlstest: $(BUILD)/apps/tlstest.o $(CRT0) $(LIBC_A) \
@@ -243,9 +306,15 @@ $(BUILD)/apps/tlstest: $(BUILD)/apps/tlstest.o $(CRT0) $(LIBC_A) \
 
 # kjs links libjs for CLI and immediate-mode native GUI JS scripting.
 $(BUILD)/apps/kjs: $(BUILD)/apps/kjs.o $(CRT0) $(LIBC_A) \
-                   $(LIBGUI_A) $(BUILD)/libjs.a apps/user.ld
+                   $(LIBGUI_A) $(BUILD)/libjs.a $(RUST_WASM) apps/user.ld
 	$(USER_LINK) $(CRT0) $(BUILD)/apps/kjs.o $(BUILD)/libjs.a \
-	  $(LIBGUI_A) $(LIBC_A)
+	  $(LIBGUI_A) $(RUST_WASM) $(LIBC_A)
+
+# kwasm is the standalone WebAssembly runtime.
+$(BUILD)/apps/kwasm: $(BUILD)/apps/kwasm.o $(CRT0) $(LIBC_A) \
+                     $(LIBGUI_A) $(RUST_WASM) apps/user.ld
+	$(USER_LINK) $(CRT0) $(BUILD)/apps/kwasm.o \
+	  $(LIBGUI_A) $(RUST_WASM) $(LIBC_A)
 
 # libc/http.c supports both TCP and verified TLS. These clients pull that
 # object from libc.a, so resolve the intentional libc<->libtls references
@@ -254,7 +323,7 @@ HTTP_TLS_APPS := curl wget kpkg
 define HTTP_TLS_APP_RULE
 $(BUILD)/apps/$(1): $(BUILD)/apps/$(1).o $(CRT0) $(LIBC_A) \
                     $(LIBGUI_A) $(BUILD)/libtls.a apps/user.ld
-	$(LD) -nostdlib -z max-page-size=0x1000 -T apps/user.ld -o $$@ \
+	$(LD) -nostdlib -z max-page-size=0x1000 --gc-sections -T apps/user.ld -o $$@ \
 	  $(CRT0) $(BUILD)/apps/$(1).o $(LIBGUI_A) \
 	  --start-group $(LIBC_A) $(BUILD)/libtls.a --end-group
 endef
@@ -270,7 +339,7 @@ $(BUILD)/pkgobj/$(1)/$(2).o: packages/$(1)/src/$(2).c
 $(BUILD)/pkg/$(1)/root/bin/$(2): $(BUILD)/pkgobj/$(1)/$(2).o $(CRT0) $(LIBC_A) \
                                  $(LIBGUI_A) apps/user.ld
 	@mkdir -p $$(dir $$@)
-	$(LD) -nostdlib -z max-page-size=0x1000 -T apps/user.ld -o $$@ \
+	$(LD) -nostdlib -z max-page-size=0x1000 --gc-sections -T apps/user.ld -o $$@ \
 	  $(CRT0) $(BUILD)/pkgobj/$(1)/$(2).o $(LIBGUI_A) $(LIBC_A)
 	$(OBJCOPY) --strip-debug $$@
 endef
@@ -424,6 +493,78 @@ test-libc-string:
 	  tools/test_libc_string.c -o $(BUILD)/host-tests/test_libc_string
 	$(BUILD)/host-tests/test_libc_string
 
+.PHONY: test-kxx
+test-kxx:
+	@mkdir -p $(BUILD)/host-tests
+	$(CXX) -std=c++20 -Wall -Wextra -Werror -DKXX_HOST -Ilibc/include -Iabi \
+	  tools/test_kxx.cc -o $(BUILD)/host-tests/test_kxx
+	$(BUILD)/host-tests/test_kxx
+
+.PHONY: test-wm-formation
+test-wm-formation:
+	@mkdir -p $(BUILD)/host-tests
+	$(CC) -std=c11 -Wall -Wextra -Werror -O2 -g -fsanitize=address,undefined \
+	  -fno-omit-frame-pointer -Ikernel/include -Iabi \
+	  kernel/wm_formation.c tools/test_wm_formation.c -o $(BUILD)/host-tests/test_wm_formation
+	$(BUILD)/host-tests/test_wm_formation
+
+.PHONY: test-wm-scratchpad
+test-wm-scratchpad:
+	@mkdir -p $(BUILD)/host-tests
+	$(CC) -std=c11 -Wall -Wextra -Werror -O2 -g -fsanitize=address,undefined \
+	  -fno-omit-frame-pointer -Ikernel/include -Iabi \
+	  tools/test_wm_scratchpad.c -o $(BUILD)/host-tests/test_wm_scratchpad
+	$(BUILD)/host-tests/test_wm_scratchpad
+
+.PHONY: test-wm-bindings
+test-wm-bindings:
+	@mkdir -p $(BUILD)/host-tests
+	$(CC) -std=c11 -Wall -Wextra -Werror -O2 -g -fsanitize=address,undefined \
+	  -fno-omit-frame-pointer -DWM_BINDINGS_HOST_TEST -Ikernel/include -Iabi \
+	  kernel/wm_bindings.c tools/test_wm_bindings.c -o $(BUILD)/host-tests/test_wm_bindings
+	$(BUILD)/host-tests/test_wm_bindings
+
+.PHONY: test-wm-rules
+test-wm-rules:
+	@mkdir -p $(BUILD)/host-tests
+	$(CC) -std=c11 -Wall -Wextra -Werror -O2 -g -fsanitize=address,undefined \
+	  -fno-omit-frame-pointer -Iabi -idirafter libc/include \
+	  libc/wmkeys.c tools/test_wm_rules.c -o $(BUILD)/host-tests/test_wm_rules
+	$(BUILD)/host-tests/test_wm_rules
+
+.PHONY: test-wm-anim
+test-wm-anim:
+	@mkdir -p $(BUILD)/host-tests
+	$(CC) -std=c11 -Wall -Wextra -Werror -O2 -g -fsanitize=address,undefined \
+	  -fno-omit-frame-pointer -Ikernel/include -Iabi \
+	  kernel/wm_anim.c tools/test_wm_anim.c -o $(BUILD)/host-tests/test_wm_anim
+	$(BUILD)/host-tests/test_wm_anim
+
+.PHONY: test-http-h2
+test-http-h2:
+	@mkdir -p $(BUILD)/host-tests
+	$(RUSTC) --edition=2021 --crate-type=staticlib --cfg kestrel_nostd \
+	  -C opt-level=s -C panic=abort -D warnings \
+	  rust/kestrel_h2/src/lib.rs -o $(BUILD)/host-tests/libkestrel_h2_host.a
+	$(CC) -std=c11 -Wall -Wextra -Werror -O2 -g -fsanitize=address,undefined \
+	  -fno-omit-frame-pointer -DHTTP_HOST -DHTTP_HOST_H2 -Ilibweb \
+	  -Irust/kestrel_h2/include tools/test_http_h2.c libweb/http.c \
+	  libweb/url.c libweb/cookie.c libweb/cache.c \
+	  $(BUILD)/host-tests/libkestrel_h2_host.a -o $(BUILD)/host-tests/test_http_h2
+	$(BUILD)/host-tests/test_http_h2
+
+.PHONY: test-slipstream
+test-slipstream:
+	cargo test --manifest-path rust/kestrel_slipstream/Cargo.toml
+
+.PHONY: test-wasm
+test-wasm:
+	cargo test --manifest-path rust/kestrel_wasm/Cargo.toml
+
+.PHONY: test-h2
+test-h2:
+	cargo test --manifest-path rust/kestrel_h2/Cargo.toml
+
 test-kfs-journal:
 	$(PY) tools/test_kfs_journal.py
 
@@ -492,6 +633,8 @@ help:
 	@echo "  make test-random   run SHA-256 and ChaCha20 CSPRNG core vectors"
 	@echo "  make test-console-scroll   run host console scroll regression tests"
 	@echo "  make test-mission  run mission grant and enforcement core tests"
+	@echo "  make test-slipstream  run Rust Slipstream unit tests"
+	@echo "  make test-h2     run Rust HTTP/2 + HPACK unit tests"
 	@echo "  make test-hangar-host  run Hangar image codec/validator host tests"
 	@echo "  make test-hangar   park apps, power-cycle QEMU, resume them (E2E)"
 	@echo "  make test-gui-host   run libgui raster regression tests"

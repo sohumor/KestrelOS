@@ -46,7 +46,7 @@ int mission_load(const char *id, struct mission_manifest *out, char *error, size
     return rc;
 }
 
-static int caller_home(char home[64])
+int kestrel_user_home(char home[64])
 {
     char *text = load_text("/etc/passwd");
     if (!text) return -1;
@@ -97,6 +97,6 @@ int mission_build_current(const struct mission_manifest *m, const struct mission
         for (unsigned i = 0; i < o->read_count; i++) if (o->read[i][0] == '~') need_home = 1;
         for (unsigned i = 0; i < o->write_count; i++) if (o->write[i][0] == '~') need_home = 1;
     }
-    if (need_home && caller_home(home) < 0) return error_out(error, size, "cannot determine caller home");
+    if (need_home && kestrel_user_home(home) < 0) return error_out(error, size, "cannot determine caller home");
     return mission_build(m, o, home, resolve_host, NULL, out, error, size);
 }

@@ -1,5 +1,9 @@
 #pragma once
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #include <kestrel.h>
 
 /* A reader's position in the shared Pulse history. Start at seq 0 to
@@ -18,6 +22,7 @@ static inline int pulse_cursor_read(struct pulse_cursor *cursor,
         .topic_mask = cursor->topics,
         .max_out = capacity,
         .timeout_ms = timeout_ms,
+        ._pad = 0,
     };
     int count = pulse_poll(&query, out);
     if (count >= 0)
@@ -30,3 +35,7 @@ static inline int pulse_cursor_follow(struct pulse_cursor *cursor)
 {
     return pulse_cursor_read(cursor, 0, 0, 0);
 }
+
+#ifdef __cplusplus
+}
+#endif

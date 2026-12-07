@@ -1,5 +1,9 @@
 #pragma once
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #include <krec.h>
 
 struct flight_record_columns {
@@ -50,3 +54,7 @@ static inline int flight_record_decode(const struct flight_record_columns *cols,
     record->detail = fields[cols->detail];
     return 0;
 }
+
+#ifdef __cplusplus
+}
+#endif

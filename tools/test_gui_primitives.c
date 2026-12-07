@@ -28,6 +28,75 @@ const gui_theme *gui_theme_current(void)
     return &test_theme;
 }
 
+/* editor.c is included directly so the existing host-test target can cover
+ * the drag-source state machine without changing the host-test manifest. */
+static char last_drag_text[256];
+static int drag_begins, drag_ends, drag_cancels;
+
+int gui_dnd_begin_text(const char *text, int len, const char *label)
+{
+    (void)label;
+    if (len < 0)
+        len = (int)strlen(text);
+    if (len >= (int)sizeof(last_drag_text))
+        len = (int)sizeof(last_drag_text) - 1;
+    memcpy(last_drag_text, text, (size_t)len);
+    last_drag_text[len] = '\0';
+    drag_begins++;
+    return 0;
+}
+
+int gui_dnd_end(void)
+{
+    drag_ends++;
+    return 0;
+}
+
+int gui_dnd_cancel(void)
+{
+    drag_cancels++;
+    return 0;
+}
+
+unsigned long uptime_ms(void)
+{
+    return 0;
+}
+
+int gui_clipboard_copy(const char *text, int len, const char *label)
+{
+    (void)text;
+    (void)len;
+    (void)label;
+    return 0;
+}
+
+int gui_clipboard_paste(char *out, int cap)
+{
+    (void)out;
+    (void)cap;
+    return 0;
+}
+
+int gui_scrollbar(gui_window *win, gui_rc r, int total, int visible,
+                  int *top, gui_ui *ui)
+{
+    (void)win;
+    (void)r;
+    (void)total;
+    (void)visible;
+    (void)top;
+    (void)ui;
+    return 0;
+}
+
+int gui_hit(gui_rc r, int x, int y)
+{
+    return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+}
+
+#include "../libgui/editor.c"
+
 static int changed_pixels(const uint32_t *pixels, uint32_t bg)
 {
     int changed = 0;
@@ -36,6 +105,79 @@ static int changed_pixels(const uint32_t *pixels, uint32_t bg)
         if (pixels[i] != bg)
             changed++;
     return changed;
+}
+
+static void test_text_aa(void)
+{
+    enum { TW = 24, TH = 24 };
+    uint32_t backing[TW * TH];
+    uint32_t before[TW * TH];
+    gui_window root = {
+        .w = TW, .h = TH, .px = backing, .open = 1,
+        .clip = { 0, 0, TW, TH },
+    };
+    gui_window pane = { 0 };
+    int mid = 0;
+
+    for (unsigned i = 0; i < sizeof(backing) / sizeof(*backing); i++)
+        backing[i] = GUARD;
+    assert(gui_paint_view(&pane, &root, gui_mkrc(2, 2, 12, 18)) == 0);
+    gui_clear(&pane, BG);
+
+    /* Metrics are inherited from the legacy API exactly, while the glyph
+     * itself is blended through coverage and therefore has intermediate
+     * colours at its edges. */
+    assert(gui_text(&pane, 1, 1, "A", 0xFFFFFF, GUI_TRANSPARENT) == 9);
+    assert(gui_text_w("abcde") == 5 * GUI_FONT_W);
+    assert(gui_text_n(&pane, 1, 1, "abc", 2, 0xFFFFFF,
+                      GUI_TRANSPARENT) == 17);
+    assert(gui_text_n(&pane, 1, 1, "abc", -1, 0xFFFFFF,
+                      GUI_TRANSPARENT) == 1);
+    assert(gui_text(NULL, 5, 3, "abc", 0xFFFFFF,
+                    GUI_TRANSPARENT) == 5 + 3 * GUI_FONT_W);
+    assert(gui_char(NULL, 5, 3, 'A', 0xFFFFFF,
+                    GUI_TRANSPARENT) == 5 + GUI_FONT_W);
+
+    for (int y = 2; y < 20; y++)
+        for (int x = 2; x < 14; x++) {
+            uint32_t v = backing[y * TW + x];
+
+            if (v != BG && v != 0xFFFFFF)
+                mid++;
+        }
+    assert(mid > 0);
+
+    /* NUL was historically just another out-of-range glyph in gui_char:
+     * it draws the fallback box and advances one cell. */
+    gui_clear(&pane, BG);
+    assert(gui_char(&pane, 1, 1, '\0', 0xFFFFFF, GUI_TRANSPARENT) == 9);
+    {
+        int fallback_ink = 0;
+
+        for (int y = 2; y < 20; y++)
+            for (int x = 2; x < 14; x++)
+                if (backing[y * TW + x] != BG)
+                    fallback_ink++;
+        assert(fallback_ink > 0);
+    }
+
+    /* An opaque background still fills the whole glyph cell first. */
+    gui_clear(&pane, BG);
+    assert(gui_text(&pane, 1, 1, "A", 0xFFFFFF, 0x112233L) == 9);
+    assert(backing[(2 + 1) * TW + (2 + 1)] == 0x112233);
+
+    /* Negative-length text is a no-op in this legacy API, and nothing may
+     * escape the paint view into the backing store. */
+    memcpy(before, backing, sizeof(before));
+    assert(gui_text_n(&pane, 1, 1, "A", -2, 0xFFFFFF,
+                      GUI_TRANSPARENT) == 1);
+    assert(memcmp(before, backing, sizeof(before)) == 0);
+    for (int y = 0; y < TH; y++)
+        for (int x = 0; x < TW; x++)
+            if (x < 2 || x >= 14 || y < 2 || y >= 20)
+                assert(backing[y * TW + x] == GUARD);
+
+    puts("gui text: antialiasing, metrics, backgrounds and view stride ok");
 }
 
 static void test_paint_views(void)
@@ -83,6 +225,120 @@ static void test_paint_views(void)
         }
     }
     puts("gui paint views: nested bounds and backing stride ok");
+}
+
+static void test_dnd_protocol(void)
+{
+    char buf[128], name[K_SLIP_NAME_MAX];
+    uint32_t parcel = 0, ptype = 0, wid = 0;
+    int32_t x = 0, y = 0;
+
+    assert(gui_dnd_pack_begin(buf, sizeof(buf), 123, K_PARCEL_TEXT) == 0);
+    assert(!strcmp(buf, GUI_DND_BEGIN_HEADER "123\t1\n"));
+    assert(gui_dnd_parse_begin(buf, &parcel, &ptype) == 0);
+    assert(parcel == 123 && ptype == K_PARCEL_TEXT);
+    assert(gui_dnd_parse_begin("@krec parcel:int ptype:int\n1\t\n",
+                               &parcel, &ptype) != 0);
+    assert(gui_dnd_parse_begin("bogus\n1\t1\n", &parcel, &ptype) != 0);
+
+    assert(gui_dnd_pack_drop(buf, sizeof(buf), 123, 7, -20, 451) == 0);
+    assert(gui_dnd_parse_drop(buf, &parcel, &wid, &x, &y) == 0);
+    assert(parcel == 123 && wid == 7 && x == -20 && y == 451);
+    assert(gui_dnd_service_name(name, sizeof(name), 42) == 0);
+    assert(!strcmp(name, GUI_DND_SERVICE_PREFIX "42"));
+    puts("gui dnd protocol: pack/parse ok");
+}
+
+static void editor_ui_event(gui_editor *ed, gui_rc r, gui_ui *ui)
+{
+    (void)gui_editor_event(ed, r, ui);
+    memset(ui, 0, sizeof(*ui));
+}
+
+static void test_editor_drag_source(void)
+{
+    gui_editor *ed = gui_editor_create();
+    gui_rc r = gui_mkrc(0, 0, 240, 120);
+    gui_ui ui;
+    int x0 = 45, y0 = 4, x1 = 45 + 5 * GUI_FONT_W;
+    char sel[32];
+
+    assert(ed != 0);
+    assert(gui_editor_set_text(ed, "hello world\nsecond line") == 0);
+    gui_editor_set_dnd(ed, 1);
+    memset(&ui, 0, sizeof(ui));
+    drag_begins = drag_ends = drag_cancels = 0;
+    last_drag_text[0] = '\0';
+
+    /* Create a selection of "hello" with the pre-existing mouse selection. */
+    ui.down = 1;
+    ui.down_x = x0;
+    ui.down_y = y0;
+    ui.mx = x0;
+    ui.my = y0;
+    ui.buttons = K_MOUSE_LEFT;
+    editor_ui_event(ed, r, &ui);
+    ui.down_x = x0;
+    ui.down_y = y0;
+    ui.mx = x1;
+    ui.my = y0;
+    ui.buttons = K_MOUSE_LEFT;
+    editor_ui_event(ed, r, &ui);
+    ui.up = 1;
+    ui.up_x = x1;
+    ui.up_y = y0;
+    ui.down_x = x0;
+    ui.down_y = y0;
+    editor_ui_event(ed, r, &ui);
+    assert(ed->sel_active);
+    assert(gui_editor_selection_text(ed, sel, sizeof(sel)) == 5);
+    assert(!strcmp(sel, "hello"));
+
+    /* Press inside that selection and cross the drag threshold. */
+    ui.down = 1;
+    ui.down_x = x0 + 2 * GUI_FONT_W;
+    ui.down_y = y0;
+    ui.mx = ui.down_x;
+    ui.my = y0;
+    ui.buttons = K_MOUSE_LEFT;
+    editor_ui_event(ed, r, &ui);
+    assert(ed->sel_active && ed->drag_pending);
+    ui.down_x = x0 + 2 * GUI_FONT_W;
+    ui.down_y = y0;
+    ui.mx = x0 + 2 * GUI_FONT_W + 12;
+    ui.my = y0;
+    ui.buttons = K_MOUSE_LEFT;
+    editor_ui_event(ed, r, &ui);
+    assert(drag_begins == 1);
+    assert(!strcmp(last_drag_text, "hello"));
+    ui.up = 1;
+    ui.up_x = x0 + 2 * GUI_FONT_W + 12;
+    ui.up_y = y0;
+    ui.down_x = x0 + 2 * GUI_FONT_W;
+    ui.down_y = y0;
+    editor_ui_event(ed, r, &ui);
+    assert(drag_ends == 1);
+    assert(drag_cancels == 0);
+    assert(ed->sel_active);
+
+    /* A click inside a selection without crossing the threshold collapses it. */
+    ui.down = 1;
+    ui.down_x = x0 + GUI_FONT_W;
+    ui.down_y = y0;
+    ui.mx = ui.down_x;
+    ui.my = y0;
+    ui.buttons = K_MOUSE_LEFT;
+    editor_ui_event(ed, r, &ui);
+    ui.up = 1;
+    ui.up_x = x0 + GUI_FONT_W;
+    ui.up_y = y0;
+    ui.down_x = x0 + GUI_FONT_W;
+    ui.down_y = y0;
+    editor_ui_event(ed, r, &ui);
+    assert(!ed->sel_active);
+
+    gui_editor_destroy(ed);
+    puts("gui editor drag source: threshold, payload, click fallback ok");
 }
 
 int main(void)
@@ -142,6 +398,9 @@ int main(void)
     assert(gui_shade(0x808080, 25) == 0x9F9F9F);
 
     test_paint_views();
+    test_text_aa();
+    test_dnd_protocol();
+    test_editor_drag_source();
     puts("gui primitives: ok");
     return 0;
 }

@@ -51,8 +51,13 @@
 #define CSS_MAX_MEDIA_FEATS   8        /* features in one media query      */
 #define CSS_MAX_IMPORTS       32       /* @import urls reported            */
 #define CSS_MAX_IDENT         256      /* bytes in one identifier/string   */
+#define CSS_MAX_CONTENT       128      /* bytes incl. NUL in generated text */
 #define CSS_MAX_NEST          64       /* block nesting during recovery    */
 #define CSS_MAX_TREE_DEPTH    256      /* element depth style.c will walk  */
+#define CSS_MAX_KEYFRAMES      32       /* @keyframes rules per sheet       */
+#define CSS_MAX_KEYFRAME_STOPS 16       /* selector stops per @keyframes    */
+#define CSS_MAX_TRANSITIONS    8        /* comma-separated transition items */
+#define CSS_ANIM_MAX_INSTANCES 32       /* concurrent animations/document   */
 
 /* ------------------------------------------------------------------ *
  * Fixed point. CSS numbers are carried as thousandths so "1.5em" is
@@ -397,6 +402,7 @@ enum { CSS_FONTWEIGHTKW_LIST(CSS_ENUM_X) CSS_FONTWEIGHTKW_COUNT };
     X(CSS_PROP_FONT_WEIGHT,         "font-weight") \
     X(CSS_PROP_FONT_STYLE,          "font-style") \
     X(CSS_PROP_COLOR,               "color") \
+    X(CSS_PROP_CONTENT,             "content") \
     X(CSS_PROP_COLOR_SCHEME,        "color-scheme") \
     X(CSS_PROP_OPACITY,             "opacity") \
     X(CSS_PROP_BACKGROUND_COLOR,    "background-color") \
@@ -446,7 +452,18 @@ enum { CSS_FONTWEIGHTKW_LIST(CSS_ENUM_X) CSS_FONTWEIGHTKW_COUNT };
     X(CSS_PROP_LETTER_SPACING,      "letter-spacing") \
     X(CSS_PROP_TRANSFORM,           "transform") \
     X(CSS_PROP_WORD_SPACING,        "word-spacing") \
-    X(CSS_PROP_TABLE_LAYOUT,        "table-layout")
+    X(CSS_PROP_TABLE_LAYOUT,        "table-layout") \
+    X(CSS_PROP_FILTER,              "filter") \
+    X(CSS_PROP_ANIMATION_NAME,      "animation-name") \
+    X(CSS_PROP_ANIMATION_DURATION,  "animation-duration") \
+    X(CSS_PROP_ANIMATION_DELAY,     "animation-delay") \
+    X(CSS_PROP_ANIMATION_TIMING,    "animation-timing-function") \
+    X(CSS_PROP_ANIMATION_ITERATION, "animation-iteration-count") \
+    X(CSS_PROP_ANIMATION_DIRECTION, "animation-direction") \
+    X(CSS_PROP_TRANSITION_PROPERTY, "transition-property") \
+    X(CSS_PROP_TRANSITION_DURATION, "transition-duration") \
+    X(CSS_PROP_TRANSITION_DELAY,    "transition-delay") \
+    X(CSS_PROP_TRANSITION_TIMING,   "transition-timing-function")
 enum { CSS_PROP_LIST(CSS_ENUM_X) CSS_PROP_COUNT };
 
 /* ------------------------------------------------------------------ *
@@ -477,6 +494,31 @@ enum {
     CSS_UNIT_VW, CSS_UNIT_VH,
     CSS_UNIT_COUNT
 };
+
+/* Animation timing functions. The first five are the standard cubic-bezier
+ * presets; the two step values are exact step timings. */
+enum {
+    CSS_TIMING_LINEAR = 0,
+    CSS_TIMING_EASE,
+    CSS_TIMING_EASE_IN,
+    CSS_TIMING_EASE_OUT,
+    CSS_TIMING_EASE_IN_OUT,
+    CSS_TIMING_STEP_START,
+    CSS_TIMING_STEP_END,
+    CSS_TIMING_COUNT
+};
+
+enum {
+    CSS_ANIM_DIR_NORMAL = 0,
+    CSS_ANIM_DIR_REVERSE,
+    CSS_ANIM_DIR_ALTERNATE,
+    CSS_ANIM_DIR_ALTERNATE_REVERSE,
+    CSS_ANIM_DIR_COUNT
+};
+
+/* transition_property entries: CSS_PROP_*, or one of these sentinels. */
+#define CSS_TRANS_PROP_NONE 0
+#define CSS_TRANS_PROP_ALL  (-1)
 
 struct css_value {
     uint8_t  type;      /* CSS_VAL_*                                     */
@@ -516,6 +558,14 @@ enum {
     CSS_ATTR_SUBSTR      /* [a*=v]   */
 };
 
+/* Pseudo-elements are not simple selectors: one may terminate the
+ * rightmost compound of a selector, and it is recorded on css_selector. */
+enum {
+    CSS_PE_NONE = 0,
+    CSS_PE_BEFORE,
+    CSS_PE_AFTER
+};
+
 enum {
     CSS_PSEUDO_FIRST_CHILD = 0,
     CSS_PSEUDO_LAST_CHILD,
@@ -535,6 +585,10 @@ enum {
     CSS_PSEUDO_DISABLED,
     CSS_PSEUDO_ENABLED,
     CSS_PSEUDO_NOT,
+    CSS_PSEUDO_NTH_OF_TYPE,
+    CSS_PSEUDO_NTH_LAST_OF_TYPE,
+    CSS_PSEUDO_IS,
+    CSS_PSEUDO_WHERE,
     CSS_PSEUDO_COUNT
 };
 
@@ -577,6 +631,7 @@ struct css_selector {
     const struct css_compound *parts;
     int nparts;
     uint32_t specificity; /* (a << 20) | (b << 10) | c, each capped 1023 */
+    uint8_t pseudo_element; /* CSS_PE_* on the rightmost compound, or NONE */
 };
 
 /* ------------------------------------------------------------------ *
@@ -599,6 +654,20 @@ struct css_rule {
     uint32_t order;      /* global source order, assigned by the caller */
     int16_t media;       /* index into the sheet's media blocks, or -1  */
     uint8_t origin;
+};
+
+/* One keyframe selector stop. offset is per-mille progress: 0 is from,
+ * 1000 is to. Several selectors sharing a block share the same decls. */
+struct css_keyframe_stop {
+    int32_t offset;                  /* 0..1000 */
+    const struct css_decl *decls;
+    int ndecl;
+};
+
+struct css_keyframes {
+    const char *name;                /* arena-owned, case preserved */
+    struct css_keyframe_stop stops[CSS_MAX_KEYFRAME_STOPS];
+    int nstops;
 };
 
 /* The environment a media query is evaluated against. */
@@ -628,6 +697,10 @@ void css_free(struct css_stylesheet *ss);
 
 int  css_rule_count(const struct css_stylesheet *ss);
 const struct css_rule *css_rule_at(const struct css_stylesheet *ss, int i);
+int  css_keyframes_count(const struct css_stylesheet *ss);
+const struct css_keyframes *css_keyframes_at(const struct css_stylesheet *ss, int i);
+const struct css_keyframes *css_keyframes_find(const struct css_stylesheet *ss,
+                                                const char *name);
 int  css_truncated(const struct css_stylesheet *ss);
 unsigned long css_memory_used(const struct css_stylesheet *ss);
 
@@ -677,10 +750,18 @@ int css_selector_matches(const struct css_selector *sel, void *e,
                          const struct css_elem_ops *ops);
 
 /* Report every rule of `ss` that matches `e`, in ascending rule order.
- * Returns the number reported. The callback must not free the sheet. */
+ * Returns the number reported. The callback must not free the sheet.
+ * Pseudo-element rules are not reported here: they match their originating
+ * element for the cascade, but no pseudo-element exists in the element tree.
+ * css_match_ex(..., CSS_MATCH_F_INCLUDE_PSEUDO) is the cascade's opt-in. */
+#define CSS_MATCH_F_INCLUDE_PSEUDO 0x01u
 typedef void (*css_match_fn)(void *ctx, const struct css_rule *r);
 int css_match(const struct css_stylesheet *ss, void *e,
               const struct css_elem_ops *ops, css_match_fn cb, void *ctx);
+int css_match_ex(const struct css_stylesheet *ss, void *e,
+                 const struct css_elem_ops *ops, css_match_fn cb, void *ctx,
+                 unsigned flags);
+int css_rule_pseudo_element(const struct css_rule *r);
 
 /* Number of candidate rules the index handed the matcher on the last
  * css_match() call, and the number that actually matched. Diagnostics
@@ -729,6 +810,22 @@ enum { CSS_TOP = 0, CSS_RIGHT = 1, CSS_BOTTOM = 2, CSS_LEFT = 3 };
 /* Corner indices for border-radius. */
 enum { CSS_TL = 0, CSS_TR = 1, CSS_BR = 2, CSS_BL = 3 };
 
+/* content: normal and none generate no pseudo box; STRING uses the
+ * bounded NUL-terminated text in computed_style.content. */
+enum {
+    CSS_CONTENT_NORMAL = 0,
+    CSS_CONTENT_NONE,
+    CSS_CONTENT_STRING
+};
+
+/* computed_style.pseudo_mask bits. When present, pseudo styles occupy
+ * extra struct computed_style slots in the same allocation as the element
+ * style: slot 1 is ::before, and ::after is the next slot. Keeping them
+ * contiguous preserves the existing ownership rule: free(element_style)
+ * releases the pseudo styles too. */
+#define CSS_PM_BEFORE 0x01u
+#define CSS_PM_AFTER  0x02u
+
 struct computed_style {
     uint8_t display, position, css_float, clear;
     uint8_t text_align, vertical_align, white_space, overflow;
@@ -740,14 +837,19 @@ struct computed_style {
     uint8_t text_overflow, word_break, overflow_wrap;
     uint8_t table_layout;
     uint8_t box_sizing, color_scheme;
+    uint8_t content_kind;                /* CSS_CONTENT_*               */
+    uint8_t pseudo_mask;                 /* CSS_PM_* on element styles  */
     uint8_t border_style[4];
     uint8_t z_auto;
-    uint8_t has_gradient, grad_nstops;
+    uint8_t has_gradient, grad_nstops, grad_is_radial;
     uint8_t has_shadow, shadow_inset;
     uint8_t has_transform;
     uint8_t grid_ncols, grid_nrows;
     uint16_t font_weight;                /* 100..900                    */
     uint16_t opacity;                    /* 0..1000 (1000 = opaque)     */
+    uint8_t has_filter, filter_grayscale, filter_invert, filter_sepia;
+    uint8_t filter_opacity;
+    uint16_t filter_brightness, filter_contrast;
 
     int32_t font_size;                   /* px, always resolved         */
     int32_t border_width[4];             /* px, 0 when style is none    */
@@ -792,9 +894,55 @@ struct computed_style {
     uint8_t  grid_col_span, grid_row_span; /* default 1                 */
     int16_t  grid_row_start, grid_row_end; /* 0 = auto, >0 line         */
 
+    /* Animation/transition specifications. Times are integer milliseconds.
+     * animation_iteration_count is thousandths (1000 = once), or -1 for
+     * infinite. animation_name is 0 for none. Only one animation per element
+     * is supported; comma lists are deliberately rejected as unsupported. */
+    const char *animation_name;
+    int32_t animation_duration_ms;
+    int32_t animation_delay_ms;
+    int32_t animation_iteration_count;
+    uint8_t animation_timing;
+    uint8_t animation_direction;
+
+    /* Specified transition lists. A zero property count is the initial
+     * value (all); zero duration/delay counts mean 0ms and a zero timing
+     * count means ease. Entries beyond CSS_MAX_TRANSITIONS are dropped. */
+    uint8_t transition_prop_count, transition_duration_count;
+    uint8_t transition_delay_count, transition_timing_count;
+    int16_t transition_prop[CSS_MAX_TRANSITIONS];
+    int32_t transition_duration[CSS_MAX_TRANSITIONS];
+    int32_t transition_delay[CSS_MAX_TRANSITIONS];
+    uint8_t transition_timing[CSS_MAX_TRANSITIONS];
+
     const char *background_image;        /* url, or 0                   */
     const char *font_family_name;        /* first named family, or 0    */
+    const char *content;                 /* generated text, at most
+                                          * CSS_MAX_CONTENT-1 bytes     */
 };
+
+/* Retrieve an element's computed ::before/::after style, or 0. The mask
+ * encodes both presence and the slot position; see CSS_PM_* above. */
+static inline const struct computed_style *css_pseudo_style(
+    const struct computed_style *cs, int pseudo)
+{
+    unsigned long slot = 1;
+
+    if (!cs)
+        return 0;
+    if (pseudo == CSS_PE_BEFORE) {
+        if (!(cs->pseudo_mask & CSS_PM_BEFORE))
+            return 0;
+    } else if (pseudo == CSS_PE_AFTER) {
+        if (!(cs->pseudo_mask & CSS_PM_AFTER))
+            return 0;
+        if (cs->pseudo_mask & CSS_PM_BEFORE)
+            slot++;
+    } else {
+        return 0;
+    }
+    return cs + slot;
+}
 
 /* The initial value of every property, before any cascade. */
 void css_style_initial(struct computed_style *cs);
@@ -839,6 +987,43 @@ typedef void (*style_sink_fn)(void *ctx, void *elem,
 int style_compute_tree(struct style_engine *se, void *root,
                        const struct computed_style *initial,
                        style_sink_fn sink, void *ctx);
+
+/* ------------------------------------------------------------------ *
+ * Fixed-point animation runtime (style.c).
+ *
+ * The store is per document, heap allocated, and bounded to
+ * CSS_ANIM_MAX_INSTANCES concurrent keyframe/transition instances. It never
+ * owns DOM nodes or computed styles; restyling rebinds instances through
+ * css_style_dom_sink(). Tick times are integer milliseconds since any
+ * monotonic epoch chosen by the caller.
+ * ------------------------------------------------------------------ */
+struct css_anim_store;
+
+struct css_anim_style_ctx {
+    struct css_anim_store *store;
+    struct css_stylesheet **sheets;
+    int nsheets;
+    int64_t now_ms;
+    int finalize;                    /* nonzero: resolve to end state  */
+};
+
+struct css_anim_store *css_anim_store_new(void);
+void css_anim_store_free(struct css_anim_store *st);
+void css_anim_store_reset(struct css_anim_store *st);
+int  css_anim_store_active(const struct css_anim_store *st);
+int  css_anim_store_needs_layout(const struct css_anim_store *st);
+void css_anim_restyle_begin(struct css_anim_store *st);
+void css_anim_restyle_end(struct css_anim_store *st);
+void css_anim_restyle_node(struct css_anim_style_ctx *ctx, void *node,
+                           const struct computed_style *old_style,
+                           struct computed_style *new_style);
+int  css_anim_store_tick(struct css_anim_store *st, int64_t now_ms);
+void css_anim_store_finish(struct css_anim_store *st);
+
+/* Integer interpolation helpers, exposed for unit tests. t is per-mille. */
+int32_t css_anim_lerp_i32(int32_t a, int32_t b, int32_t t);
+uint32_t css_anim_lerp_color(uint32_t a, uint32_t b, int32_t t);
+int32_t css_anim_timing_eval(int timing, int32_t t);
 
 /* The user-agent stylesheet source (ua_style.c). Parse it once at
  * startup with css_parse(..., CSS_ORIGIN_UA, ...). */

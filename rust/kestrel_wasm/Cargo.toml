@@ -1,0 +1,19 @@
+[package]
+name = "kestrel_wasm"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "KestrelOS WebAssembly 1.0 core engine"
+
+[lib]
+crate-type = ["staticlib", "lib"]
+
+[features]
+default = ["sign_extension"]
+sign_extension = []
+std = []
+
+[dependencies]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kestrel_nostd)"] }

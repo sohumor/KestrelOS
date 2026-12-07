@@ -335,16 +335,22 @@ int lay_font_size_class(int32_t px)
     return FONT_HUGE;
 }
 
+/* Web content is UI text, so it takes the antialiased picker: every size
+ * class then renders from 4-bit coverage, including the 8x16 body face
+ * that font_get() still serves as a crisp 1-bit bitmap for console-like
+ * callers.  The two pickers share every metric -- coverage is additive
+ * ink inside the same cells -- so this choice cannot move a single line
+ * box; it only decides how the edges blend. */
 const struct font *lay_font_for(const struct computed_style *cs)
 {
     int w, s;
 
     if (!cs)
-        return font_get(FONT_BODY, FONT_REGULAR, FONT_ROMAN);
+        return font_get_ui(FONT_BODY, FONT_REGULAR, FONT_ROMAN);
     w = cs->font_weight >= 600 ? FONT_BOLD : FONT_REGULAR;
     s = (cs->font_style == CSS_FONTSTYLE_ITALIC ||
          cs->font_style == CSS_FONTSTYLE_OBLIQUE) ? FONT_ITALIC : FONT_ROMAN;
-    return font_get(lay_font_size_class(cs->font_size), w, s);
+    return font_get_ui(lay_font_size_class(cs->font_size), w, s);
 }
 
 int32_t lay_line_height(const struct computed_style *cs)
@@ -1089,6 +1095,47 @@ static struct lay_box *build_text(struct lay_ctx *c, struct dom_node *n,
     return b;
 }
 
+/* Build generated content for ::before/::after. The generated box is an
+ * inline box containing one text run. Non-inline display values currently
+ * use the same inline fallback (except display:none, which suppresses the
+ * box); that deliberate limitation keeps generated content inside the
+ * existing inline formatting machinery. */
+static struct lay_box *build_pseudo(struct lay_ctx *c, struct dom_node *origin,
+                                    const struct computed_style *pcs,
+                                    int in_link)
+{
+    struct lay_box *b, *tb;
+    const char *p;
+    unsigned long len;
+
+    if (!pcs || pcs->content_kind != CSS_CONTENT_STRING || !pcs->content)
+        return 0;
+    if (pcs->display == CSS_DISPLAY_NONE)
+        return 0;
+    b = box_new(c, LAY_BOX_INLINE, pcs, origin);
+    if (!b)
+        return 0;
+    b->flags |= LAYF_ANON;
+    if (in_link)
+        b->flags |= LAYF_LINK;
+
+    p = fold_text(c->L, pcs->content, (unsigned long)strlen(pcs->content),
+                  pcs->text_transform, &len);
+    if (len) {
+        tb = box_new(c, LAY_BOX_TEXT, pcs, origin);
+        if (tb) {
+            tb->text = p;
+            tb->text_len = (uint32_t)len;
+            tb->font = lay_font_for(pcs);
+            tb->flags |= LAYF_ANON;
+            if (!ws_collapses(pcs->white_space))
+                tb->flags |= LAYF_PRE;
+            box_append(b, tb);
+        }
+    }
+    return b;
+}
+
 static void mark_flags(struct lay_box *b, const struct computed_style *cs,
                        int in_link)
 {
@@ -1235,6 +1282,13 @@ static struct lay_box *build_node(struct build_env *e, struct dom_node *n,
         }
     }
 
+    {
+        struct lay_box *pb = build_pseudo(c, n,
+            css_pseudo_style(cs, CSS_PE_BEFORE), e->in_link);
+        if (pb)
+            box_append(b, pb);
+    }
+
     for (ch = n->first_child; ch; ch = ch->next_sibling) {
         struct lay_box *cb = build_node(e, ch, cs, depth + 1);
 
@@ -1242,6 +1296,13 @@ static struct lay_box *build_node(struct build_env *e, struct dom_node *n,
             box_append(b, cb);
         else if (c->L->trunc & (LAY_TRUNC_BOXES | LAY_TRUNC_MEMORY))
             break;
+    }
+
+    {
+        struct lay_box *pa = build_pseudo(c, n,
+            css_pseudo_style(cs, CSS_PE_AFTER), e->in_link);
+        if (pa)
+            box_append(b, pa);
     }
     e->in_link = was_link;
 

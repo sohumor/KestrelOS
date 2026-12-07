@@ -90,6 +90,7 @@ void js_lex_init(js_lexer *lx, js_ctx *ctx, const char *src)
     lx->line = 1;
     lx->tok = TK_EOF;
     lx->prev_tok = -1;
+    lx->prev2_tok = -1;
 }
 
 static int lex_error(js_lexer *lx, const char *msg)
@@ -101,6 +102,16 @@ static int lex_error(js_lexer *lx, const char *msg)
 /* Would a `/` here start a regular expression? */
 static int regex_allowed(js_lexer *lx)
 {
+    /* await and yield are contextual operators rather than keyword tokens.
+     * Treat them as expression starters for this heuristic unless the word
+     * followed '.' or '?.', where it was an ordinary property name. */
+    if (lx->prev_tok == TK_IDENT && lx->prev_text &&
+        lx->prev2_tok != TK_DOT && lx->prev2_tok != TK_OPTCHAIN &&
+        ((lx->prev_text->len == 5 &&
+          memcmp(lx->prev_text->data, "await", 5) == 0) ||
+         (lx->prev_text->len == 5 &&
+          memcmp(lx->prev_text->data, "yield", 5) == 0)))
+        return 1;
     switch (lx->prev_tok) {
     case -1:                 /* start of input */
         return 1;
@@ -583,7 +594,9 @@ int js_lex_next(js_lexer *lx)
 
     if (lx->error || lx->ctx->fatal)
         return JS_THROW;
+    lx->prev2_tok = lx->prev_tok;
     lx->prev_tok = lx->tok;
+    lx->prev_text = lx->text;
     lx->nl_before = 0;
     lx->text = 0;
     lx->flags = 0;

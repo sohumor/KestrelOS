@@ -1,0 +1,11 @@
+# Kestrel mission manifest
+app: Atlas
+exec: /bin/atlas
+mission: Inspect live system topology and capabilities
+display: yes
+fs.read: /dev /etc /lib
+fs.write: none
+net: none
+device: none
+ipc: talon pulse slip
+spawn: no

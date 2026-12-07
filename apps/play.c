@@ -122,6 +122,55 @@ static int mixer_write(int volume)
     return result == n ? 0 : -1;
 }
 
+/* Scale-aware player chrome.  At the normal 8x16 tier every expression
+ * below reduces to the original 480x300 layout exactly; larger tiers retain
+ * the same visual structure but receive proportionally more room. */
+static int ui_fw(void)
+{
+    return gui_ui_font_w();
+}
+
+static int ui_fh(void)
+{
+    return gui_ui_font_h();
+}
+
+static int ui_sh(void)
+{
+    return font_get_ui(FONT_SMALL, FONT_REGULAR, FONT_ROMAN)->h;
+}
+
+static int ui_ctl_h(void)
+{
+    return ui_fh() + 14;                /* 30 px normally */
+}
+
+static int ui_button_w(const char *label, int minimum)
+{
+    int w = gui_measure_text_aa(label, FONT_BODY, FONT_REGULAR,
+                                FONT_ROMAN, 0) + 32;
+
+    return w > minimum ? w : minimum;
+}
+
+static void draw_body_fit(gui_window *win, int x, int y, const char *text,
+                          int max_w, uint32_t colour)
+{
+    if (max_w <= 0)
+        return;
+    gui_draw_text_aa_run(win, x, y, text, -1, FONT_BODY, FONT_REGULAR,
+                         FONT_ROMAN, colour, GUI_TRANSPARENT, max_w, 1);
+}
+
+static void draw_small_fit(gui_window *win, int x, int y, const char *text,
+                           int max_w, uint32_t colour)
+{
+    if (max_w <= 0)
+        return;
+    gui_draw_text_aa_run(win, x, y, text, -1, FONT_SMALL, FONT_REGULAR,
+                         FONT_ROMAN, colour, GUI_TRANSPARENT, max_w, 1);
+}
+
 int main(int argc, char **argv)
 {
     const char *file = "/media/chime.wav", *cwd = "/", *error = 0;
@@ -146,7 +195,9 @@ int main(int argc, char **argv)
         snprintf(path, sizeof(path), "%s", file);
     else
         snprintf(path, sizeof(path), "%s/%s", cwd, file);
-    gui_window *win = gui_open("Audio Player", 160, 120, 480, 300, 0);
+    int init_w = 480 + (ui_fw() - 8) * 20;
+    int init_h = 300 + (ui_fh() - 16) * 4;
+    gui_window *win = gui_open("Audio Player", 160, 120, init_w, init_h, 0);
     if (!win) {
         puts("play: no window manager available");
         return 1;
@@ -195,29 +246,42 @@ int main(int argc, char **argv)
             volume = mixer_read();
             refresh_volume = uptime_ms() + 500;
         }
+        int fh = ui_fh();
+        int sh = ui_sh();
+        int ctl_h = ui_ctl_h();
+        int header_h = fh + 42;         /* 58 px normally */
+        int name_y = header_h + 20;
+        int info_y = name_y + fh + 12;
+        int progress_y = info_y + sh + 25;
+        int status_y = progress_y + 24;
+        int button_y = status_y + fh + 20;
+
         gui_clear(win, GUI_SURFACE);
-        gui_hgradient(win, gui_mkrc(0, 0, win->w, 58), GUI_PANEL_HI, GUI_PANEL);
-        gui_draw_text_aa(win, 20, 16, "Audio Player", FONT_BODY, FONT_BOLD,
-                         FONT_ROMAN, GUI_TEXT, GUI_TRANSPARENT);
+        gui_hgradient(win, gui_mkrc(0, 0, win->w, header_h), GUI_PANEL_HI,
+                      GUI_PANEL);
+        gui_draw_text_aa(win, 20, header_h - 42, "Audio Player", FONT_BODY,
+                         FONT_BOLD, FONT_ROMAN, GUI_TEXT, GUI_TRANSPARENT);
         const char *name = strrchr(path, '/');
         snprintf(line, sizeof(line), "%.48s", name ? name + 1 : path);
-        gui_text(win, 20, 78, line, GUI_TEXT, GUI_TRANSPARENT);
+        draw_body_fit(win, 20, name_y, line, win->w - 40, GUI_TEXT);
         if (pcm.data) {
             snprintf(line, sizeof(line), "%u Hz / %u-bit / %s  ->  48 kHz stereo",
                      pcm.rate, pcm.bits, pcm.channels == 1 ? "mono" : "stereo");
-            gui_draw_text_aa(win, 20, 106, line, FONT_SMALL, FONT_REGULAR,
-                             FONT_ROMAN, GUI_TEXT_DIM, GUI_TRANSPARENT);
+            draw_small_fit(win, 20, info_y, line, win->w - 40, GUI_TEXT_DIM);
         }
         int progress = pcm.output_frames ? sent * 100 / pcm.output_frames : 0;
-        gui_progress(win, gui_mkrc(20, 143, win->w - 40, 12), progress, GUI_ACCENT);
+        gui_progress(win, gui_mkrc(20, progress_y, win->w - 40, 12), progress,
+                     GUI_ACCENT);
         snprintf(line, sizeof(line), "%s    %llu.%01llu / %llu.%01llu s",
                  playing ? "Playing" : sent == pcm.output_frames && sent ? "Finished" : "Stopped",
                  (unsigned long long)(sent / 48000), (unsigned long long)(sent / 4800 % 10),
                  (unsigned long long)(pcm.output_frames / 48000),
                  (unsigned long long)(pcm.output_frames / 4800 % 10));
-        gui_text(win, 20, 167, line, GUI_TEXT_DIM, GUI_TRANSPARENT);
-        if (gui_button_ex(win, gui_mkrc(20, 203, 86, 30), "Play", &ui,
-                           pcm.data != 0 && !playing, 0)) {
+        draw_body_fit(win, 20, status_y, line, win->w - 40, GUI_TEXT_DIM);
+        int bw_play = ui_button_w("Play", 86);
+        int bw_stop = ui_button_w("Stop", 86);
+        if (gui_button_ex(win, gui_mkrc(20, button_y, bw_play, ctl_h), "Play",
+                          &ui, pcm.data != 0 && !playing, 0)) {
             audio = open("/dev/audio", O_WRONLY);
             if (audio < 0)
                 error = "Audio unavailable: no device or already in use";
@@ -228,25 +292,38 @@ int main(int argc, char **argv)
                 playing = 1;
             }
         }
-        if (gui_button_ex(win, gui_mkrc(116, 203, 86, 30), "Stop", &ui, playing, 0)) {
+        if (gui_button_ex(win, gui_mkrc(20 + bw_play + 10, button_y, bw_stop,
+                                        ctl_h), "Stop", &ui, playing, 0)) {
             close(audio);
             audio = -1;
             playing = 0;
         }
         int target = volume;
-        gui_draw_text_aa(win, 266, 184, "Volume", FONT_SMALL, FONT_REGULAR,
-                         FONT_ROMAN, GUI_TEXT_DIM, GUI_TRANSPARENT);
-        if (gui_button_ex(win, gui_mkrc(266, 203, 34, 30), "-", &ui, volume >= 0, 0))
+        int bw_minus = 34;
+        int bw_plus = 34;
+        int pct_w = gui_measure_text_aa("100%", FONT_BODY, FONT_REGULAR,
+                                        FONT_ROMAN, 0) + 34;
+        int vol_span = bw_minus + 12 + pct_w + bw_plus;
+        int vol_x = win->w - 68 - vol_span;
+        int pct_x = vol_x + bw_minus + 12;
+        int plus_x = pct_x + pct_w;
+        gui_draw_text_aa(win, vol_x, button_y - sh - 7, "Volume", FONT_SMALL,
+                         FONT_REGULAR, FONT_ROMAN, GUI_TEXT_DIM,
+                         GUI_TRANSPARENT);
+        if (gui_button_ex(win, gui_mkrc(vol_x, button_y, bw_minus, ctl_h),
+                          "-", &ui, volume >= 0, 0))
             target = volume < 5 ? 0 : volume - 5;
         snprintf(line, sizeof(line), volume < 0 ? "N/A" : "%d%%", volume);
-        gui_text(win, 312, 210, line, GUI_TEXT, GUI_TRANSPARENT);
-        if (gui_button_ex(win, gui_mkrc(378, 203, 34, 30), "+", &ui, volume >= 0, 0))
+        draw_body_fit(win, pct_x, button_y + (ctl_h - fh) / 2, line,
+                      pct_w - 4, GUI_TEXT);
+        if (gui_button_ex(win, gui_mkrc(plus_x, button_y, bw_plus, ctl_h),
+                          "+", &ui, volume >= 0, 0))
             target = volume > 95 ? 100 : volume + 5;
         if (target != volume && mixer_write(target) == 0)
             volume = target;
-        gui_draw_text_aa(win, 20, 264, error ? error : "PCM output / 48 kHz / 16-bit stereo",
-                         FONT_SMALL, FONT_REGULAR, FONT_ROMAN,
-                         error ? GUI_WARN : GUI_TEXT_DIM, GUI_TRANSPARENT);
+        draw_small_fit(win, 20, win->h - sh - 24,
+                       error ? error : "PCM output / 48 kHz / 16-bit stereo",
+                       win->w - 40, error ? GUI_WARN : GUI_TEXT_DIM);
         if (gui_flush(win) != 0)
             break;
         if (playing) {

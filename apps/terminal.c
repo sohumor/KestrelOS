@@ -32,11 +32,23 @@
 #define SCROLLBACK  200
 #define TOTAL       (MAX_ROWS + SCROLLBACK)
 
-#define PAD         6
-#define BAR_W       14
-#define STATUS_H    24
-#define DEF_WIN_W   (PAD + DEF_COLS * GUI_FONT_W + 4 + BAR_W + PAD)
-#define DEF_WIN_H   (PAD + DEF_ROWS * GUI_FONT_H + PAD + STATUS_H)
+/* The terminal is a cell grid, so its font must scale as a unit: columns,
+ * rows, mouse hit-testing, selection and cursor geometry all use these
+ * helpers rather than the fixed legacy GUI_FONT_W/H contract.  At the
+ * normal tier they reproduce the historical 6/14/24 chrome exactly. */
+static int term_fw(void) { return gui_ui_font_w(); }
+static int term_fh(void) { return gui_ui_font_h(); }
+static int term_pad(void) { return term_fh() * 3 / 8; }
+static int term_bar_w(void) { return term_fw() + 6; }
+static int term_status_h(void) { return term_fh() + 8; }
+static int term_def_win_w(void)
+{
+    return term_pad() + DEF_COLS * term_fw() + 4 + term_bar_w() + term_pad();
+}
+static int term_def_win_h(void)
+{
+    return term_pad() + DEF_ROWS * term_fh() + term_pad() + term_status_h();
+}
 
 #define MAX_PATH    256
 #define CLIP_MAX    8192
@@ -63,8 +75,8 @@ struct cell {
 static struct cell grid[TOTAL][MAX_COLS];
 static int term_cols = DEF_COLS;
 static int term_rows = DEF_ROWS;
-static int win_w = DEF_WIN_W;
-static int win_h = DEF_WIN_H;
+static int win_w;
+static int win_h;
 
 static int base;                /* monotonic ring index of screen row 0  */
 static int back_count;          /* scrollback rows currently stored      */
@@ -102,6 +114,7 @@ static int sel_a_row, sel_a_col;
 static int sel_b_row, sel_b_col;
 
 static char clip_buf[CLIP_MAX];
+static int dnd_handle = -1;
 
 /* --------------------------------------------------------- grid helpers */
 
@@ -566,14 +579,66 @@ static void paste_from_parcel(void)
     set_toast(msg);
 }
 
+/* Accept a desktop-mediated Talon drop. Drop text is written through the
+ * same path as paste, so shell input policy stays identical to Ctrl+V. */
+static void poll_dnd_service(void)
+{
+    char packet[K_SLIP_MAX_PAYLOAD + 1];
+    struct k_slip_msg meta;
+
+    if (dnd_handle < 0)
+        return;
+    for (;;) {
+        long n = slip_recv(dnd_handle, packet, K_SLIP_MAX_PAYLOAD, 0, &meta);
+        uint32_t parcel = 0, drop_wid = 0;
+        int32_t dx = 0, dy = 0;
+        struct k_parcel_info info;
+        char *payload;
+        long got;
+        char msg[64];
+
+        if (n < 0)
+            break;
+        packet[n] = '\0';
+        if (strcmp(meta.verb, GUI_DND_VERB_DROP) != 0 ||
+            meta.kind != K_SLIP_KREC ||
+            !gui_dnd_sender_is_desktop(meta.sender_pid) ||
+            gui_dnd_parse_drop(packet, &parcel, &drop_wid, &dx, &dy) != 0 ||
+            drop_wid != g_win->wid)
+            continue;
+        (void)dx;
+        (void)dy;
+        if (parcel_get(parcel, &info, 0, 0) < 0 ||
+            info.type != K_PARCEL_TEXT || info.size == 0) {
+            set_toast("drop is not text");
+            continue;
+        }
+        payload = (char *)malloc((unsigned long)info.size + 1);
+        if (!payload) {
+            set_toast("drop out of memory");
+            continue;
+        }
+        got = parcel_get(info.id, &info, payload, info.size);
+        if (got > 0) {
+            write_pasted_bytes(payload, got);
+            snprintf(msg, sizeof(msg), "dropped %ld bytes", got);
+            set_toast(msg);
+        } else {
+            set_toast("drop parcel missing");
+        }
+        free(payload);
+    }
+}
+
 /* ----------------------------------------------------- resize & layout */
 
 static void compute_grid_size(int nw, int nh, int *cols_out, int *rows_out)
 {
-    int avail_w = nw - PAD - 4 - BAR_W - PAD;
-    int avail_h = nh - PAD - PAD - STATUS_H;
-    int c = avail_w / GUI_FONT_W;
-    int r = avail_h / GUI_FONT_H;
+    int pad = term_pad();
+    int avail_w = nw - pad - 4 - term_bar_w() - pad;
+    int avail_h = nh - pad - pad - term_status_h();
+    int c = avail_w / term_fw();
+    int r = avail_h / term_fh();
 
     if (c < 16) c = 16;
     if (c > MAX_COLS) c = MAX_COLS;
@@ -629,10 +694,13 @@ static void handle_resize(int nw, int nh)
 
 static void draw_status(void)
 {
-    gui_rc r = gui_mkrc(0, win_h - STATUS_H, win_w, STATUS_H);
+    int status_h = term_status_h();
+    int fh = term_fh();
+    gui_rc r = gui_mkrc(0, win_h - status_h, win_w, status_h);
     char left[96];
     char right[48];
     int right_w, btn_x, btn_y, btn_h, left_limit;
+    int copy_w, paste_w, text_y;
 
     gui_rect(g_win, r.x, r.y, r.w, r.h, GUI_PANEL);
     gui_rect(g_win, r.x, r.y, r.w, 1, GUI_BORDER);
@@ -641,16 +709,29 @@ static void draw_status(void)
         snprintf(right, sizeof(right), "-%d/%d", view, back_count);
     else
         snprintf(right, sizeof(right), "/bin/sh");
-    right_w = gui_text_w(right);
+    right_w = gui_measure_text_aa(right, FONT_BODY, FONT_REGULAR,
+                                  FONT_ROMAN, 0);
+    text_y = r.y + (status_h - fh) / 2;
 
-    btn_h = STATUS_H - 4;
+    btn_h = status_h - 4;
     btn_y = r.y + 2;
     btn_x = win_w - 8 - right_w - 8;
     left_limit = btn_x;
 
-    if (win_w >= 420) {
-        gui_rc paste_rc = gui_mkrc(btn_x - 52, btn_y, 50, btn_h);
-        gui_rc copy_rc = gui_mkrc(paste_rc.x - 54, btn_y, 50, btn_h);
+    copy_w = gui_measure_text_aa("Copy", FONT_BODY, FONT_REGULAR,
+                                 FONT_ROMAN, 0) + 14;
+    paste_w = gui_measure_text_aa("Paste", FONT_BODY, FONT_REGULAR,
+                                  FONT_ROMAN, 0) + 14;
+    if (copy_w < 50)
+        copy_w = 50;
+    if (paste_w < 50)
+        paste_w = 50;
+
+    if (win_w >= copy_w + paste_w + 220) {
+        gui_rc paste_rc = gui_mkrc(btn_x - paste_w - 2, btn_y,
+                                   paste_w, btn_h);
+        gui_rc copy_rc = gui_mkrc(paste_rc.x - copy_w - 4, btn_y,
+                                  copy_w, btn_h);
 
         if (gui_button_ex(g_win, copy_rc, "Copy", &g_ui, 1, sel_active)) {
             copy_to_parcel();
@@ -674,26 +755,42 @@ static void draw_status(void)
     }
 
     gui_clip(g_win, gui_mkrc(0, r.y, left_limit, r.h));
-    gui_text(g_win, 8, r.y + (STATUS_H - GUI_FONT_H) / 2, left,
-             fg_pid >= 0 ? GUI_WARN : GUI_TEXT_DIM, GUI_TRANSPARENT);
+    gui_draw_text_aa(g_win, 8, text_y, left, FONT_BODY, FONT_REGULAR,
+                     FONT_ROMAN,
+                     fg_pid >= 0 ? GUI_WARN : GUI_TEXT_DIM, GUI_TRANSPARENT);
     gui_unclip(g_win);
 
-    gui_text(g_win, win_w - 8 - right_w,
-             r.y + (STATUS_H - GUI_FONT_H) / 2, right,
-             view > 0 ? GUI_ACCENT : GUI_TEXT_DIM, GUI_TRANSPARENT);
+    gui_draw_text_aa(g_win, win_w - 8 - right_w, text_y, right,
+                     FONT_BODY, FONT_REGULAR, FONT_ROMAN,
+                     view > 0 ? GUI_ACCENT : GUI_TEXT_DIM, GUI_TRANSPARENT);
+}
+
+static void term_draw_char(int x, int y, unsigned char c, uint32_t fg,
+                           long bg)
+{
+    font_surface fs;
+    font_rc clip;
+
+    fs = font_surface_of(g_win->px, g_win->w, g_win->h,
+                         g_win->row_stride ? g_win->row_stride : g_win->w);
+    clip = font_mkrc(g_win->clip.x, g_win->clip.y,
+                     g_win->clip.w, g_win->clip.h);
+    font_draw_char(&fs, clip, x, y, c, gui_ui_body_font(), fg, bg);
 }
 
 static void draw_grid(void)
 {
+    int pad = term_pad();
+    int fw = term_fw(), fh = term_fh();
     int r, c;
 
     for (r = 0; r < term_rows; r++) {
         int abs_r = base - view + r;
         const struct cell *row = row_at(abs_r);
-        int y = PAD + r * GUI_FONT_H;
+        int y = pad + r * fh;
 
         for (c = 0; c < term_cols; c++) {
-            int x = PAD + c * GUI_FONT_W;
+            int x = pad + c * fw;
             uint32_t bg = palette[row[c].bg & 15];
             uint32_t fg = palette[row[c].fg & 15];
 
@@ -702,42 +799,45 @@ static void draw_grid(void)
                 fg = GUI_WHITE;
             }
             if (row[c].ch == ' ' || row[c].ch == 0)
-                gui_rect(g_win, x, y, GUI_FONT_W, GUI_FONT_H, bg);
+                gui_rect(g_win, x, y, fw, fh, bg);
             else
-                gui_char(g_win, x, y, (char)row[c].ch, fg, (long)bg);
+                term_draw_char(x, y, row[c].ch, fg, (long)bg);
         }
     }
 
     if (cursor_on && view == 0) {
         int curx = cx < term_cols ? cx : term_cols - 1;
         int cury = cy < term_rows ? cy : term_rows - 1;
-        int x = PAD + curx * GUI_FONT_W;
-        int y = PAD + cury * GUI_FONT_H;
+        int x = pad + curx * fw;
+        int y = pad + cury * fh;
         const struct cell *row = screen_row(cury, 0);
 
         if (focused) {
-            gui_rect(g_win, x, y, GUI_FONT_W, GUI_FONT_H, palette[7]);
+            gui_rect(g_win, x, y, fw, fh, palette[7]);
             if (row[curx].ch > 32)
-                gui_char(g_win, x, y, (char)row[curx].ch, palette[0],
-                         GUI_TRANSPARENT);
+                term_draw_char(x, y, row[curx].ch, palette[0],
+                               FONT_TRANSPARENT);
         } else {
-            gui_frame(g_win, x, y, GUI_FONT_W, GUI_FONT_H, palette[8]);
+            gui_frame(g_win, x, y, fw, fh, palette[8]);
         }
     }
 }
 
 static void repaint(void)
 {
-    int grid_w = term_cols * GUI_FONT_W;
-    int grid_h = term_rows * GUI_FONT_H;
+    int pad = term_pad();
+    int bar_w = term_bar_w();
+    int grid_w = term_cols * term_fw();
+    int grid_h = term_rows * term_fh();
     int top = back_count - view;
 
     dirty = 0;
-    gui_rect(g_win, 0, 0, win_w, win_h - STATUS_H, palette[0]);
+    gui_rect(g_win, 0, 0, win_w, win_h - term_status_h(), palette[0]);
     draw_grid();
-    gui_frame(g_win, PAD - 2, PAD - 2, grid_w + 4, grid_h + 4, GUI_BORDER);
+    gui_frame(g_win, pad - 2, pad - 2, grid_w + 4, grid_h + 4, GUI_BORDER);
 
-    if (gui_scrollbar(g_win, gui_mkrc(win_w - PAD - BAR_W, PAD, BAR_W, grid_h),
+    if (gui_scrollbar(g_win, gui_mkrc(win_w - pad - bar_w, pad,
+                                      bar_w, grid_h),
                       back_count + term_rows, term_rows, &top, &g_ui)) {
         view = back_count - top;
         if (view < 0)
@@ -1015,14 +1115,15 @@ static void on_key(int k)
 
 static int mouse_to_cell(int mx, int my, int *abs_row, int *col)
 {
-    int grid_w = term_cols * GUI_FONT_W;
-    int grid_h = term_rows * GUI_FONT_H;
+    int pad = term_pad();
+    int grid_w = term_cols * term_fw();
+    int grid_h = term_rows * term_fh();
     int sr, sc;
 
-    if (mx < PAD || mx >= PAD + grid_w || my < PAD || my >= PAD + grid_h)
+    if (mx < pad || mx >= pad + grid_w || my < pad || my >= pad + grid_h)
         return 0;
-    sc = (mx - PAD) / GUI_FONT_W;
-    sr = (my - PAD) / GUI_FONT_H;
+    sc = (mx - pad) / term_fw();
+    sr = (my - pad) / term_fh();
     *abs_row = base - view + sr;
     *col = sc;
     return 1;
@@ -1055,6 +1156,10 @@ static void handle_event(const struct k_event *ev)
         break;
     case KEV_THEME:
         gui_settings_reload();
+        /* A theme pulse also carries font-scale changes.  The window size
+         * did not change, but the cell size did, so refit the grid exactly
+         * as if the user had resized the window. */
+        handle_resize(win_w, win_h);
         dirty = 1;
         break;
     case KEV_MOUSE_DOWN: {
@@ -1067,7 +1172,7 @@ static void handle_event(const struct k_event *ev)
             sel_a_col = sel_b_col = c;
         } else {
             sel_dragging = 0;
-            if (ev->y < win_h - STATUS_H && sel_active)
+            if (ev->y < win_h - term_status_h() && sel_active)
                 sel_active = 0;
         }
         dirty = 1;
@@ -1111,7 +1216,7 @@ int main(int argc, char **argv)
     for (i = 0; i < TOTAL; i++)
         clear_cells(grid[i], 0, MAX_COLS);
 
-    g_win = gui_open("Terminal", 90, 60, DEF_WIN_W, DEF_WIN_H, 0);
+    g_win = gui_open("Terminal", 90, 60, term_def_win_w(), term_def_win_h(), 0);
     if (!g_win) {
         printf("terminal: no window manager available\n");
         return 1;
@@ -1119,6 +1224,7 @@ int main(int argc, char **argv)
     win_w = g_win->w;
     win_h = g_win->h;
     compute_grid_size(win_w, win_h, &term_cols, &term_rows);
+    dnd_handle = gui_dnd_bind_target();
 
     feed_str("\033[36mKestrelOS terminal\033[0m - /bin/sh\n");
 
@@ -1148,6 +1254,7 @@ int main(int argc, char **argv)
         }
 
         got_out = backend_poll();
+        poll_dnd_service();
         if (want_exit)
             goto done;
 
@@ -1168,6 +1275,8 @@ int main(int argc, char **argv)
     }
 
 done:
+    if (dnd_handle >= 0)
+        slip_close(dnd_handle);
     backend_stop();
     gui_close(g_win);
     return 0;

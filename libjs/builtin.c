@@ -16,9 +16,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <kestrel_wasm.h>
 
 #ifndef JS_HOST
 #include <kestrel.h>
+#else
+void kestrel_wasm_abort(void) { abort(); }
 #endif
 
 /* ================================================================== */
@@ -939,6 +942,8 @@ static const char *class_name(int cls)
     case JS_CLASS_WEAKMAP:   return "WeakMap";
     case JS_CLASS_WEAKSET:   return "WeakSet";
     case JS_CLASS_SYMBOL:    return "Symbol";
+    case JS_CLASS_PROXY:     return "Proxy";
+    case JS_CLASS_GENERATOR: return "Generator";
     default:                 return "Object";
     }
 }
@@ -1082,6 +1087,14 @@ static int own_names(js_ctx *ctx, js_value v, int only_enum, js_value *ret)
     if (v.type != JS_OBJECT)
         return js_throw_error(ctx, JS_ERR_TYPE, "argument is not an object");
     o = v.u.obj;
+    if (o->cls == JS_CLASS_PROXY) {
+        int pr = js_proxy_try_ownkeys(ctx, o, ret);
+        if (pr == JS_THROW)
+            return JS_THROW;
+        if (pr == 2)
+            return JS_OK;
+        o = o->proxy_target;
+    }
     a = js_new_array(ctx);
     if (!a) return JS_THROW;
     if (o->cls == JS_CLASS_ARRAY || js_is_typedarray_cls(o->cls)) {
@@ -1842,6 +1855,42 @@ static int bi_iter_self(js_ctx *ctx, js_value t, int argc, js_value *argv,
     (void)ctx; (void)argc; (void)argv;
     *ret = t;
     return JS_OK;
+}
+
+static int generator_receiver(js_ctx *ctx, js_value t, js_object **out)
+{
+    if (t.type != JS_OBJECT || t.u.obj->cls != JS_CLASS_GENERATOR)
+        return js_throw_error(ctx, JS_ERR_TYPE,
+                              "generator method called on an incompatible receiver");
+    *out = t.u.obj;
+    return JS_OK;
+}
+
+static int bi_generator_next(js_ctx *ctx, js_value t, int argc, js_value *argv,
+                             js_value *ret)
+{
+    js_object *g;
+    if (generator_receiver(ctx, t, &g) != JS_OK)
+        return JS_THROW;
+    return js_generator_resume(ctx, g, JS_GEN_NEXT, arg(argc, argv, 0), ret);
+}
+
+static int bi_generator_return(js_ctx *ctx, js_value t, int argc, js_value *argv,
+                               js_value *ret)
+{
+    js_object *g;
+    if (generator_receiver(ctx, t, &g) != JS_OK)
+        return JS_THROW;
+    return js_generator_resume(ctx, g, JS_GEN_RETURN, arg(argc, argv, 0), ret);
+}
+
+static int bi_generator_throw(js_ctx *ctx, js_value t, int argc, js_value *argv,
+                              js_value *ret)
+{
+    js_object *g;
+    if (generator_receiver(ctx, t, &g) != JS_OK)
+        return JS_THROW;
+    return js_generator_resume(ctx, g, JS_GEN_THROW, arg(argc, argv, 0), ret);
 }
 
 static int bi_array_from(js_ctx *ctx, js_value t, int argc, js_value *argv,
@@ -8196,6 +8245,246 @@ static int promise_static_race(js_ctx *ctx, js_value t, int argc,
     return JS_OK;
 }
 
+
+/* ================================================================== */
+/* AggregateError                                                      */
+/* ================================================================== */
+
+static js_object *aggregate_error_new(js_ctx *ctx, js_object *errors,
+                                      js_value message)
+{
+    js_object *e = js_obj_alloc(ctx, JS_CLASS_ERROR,
+                                ctx->proto[P_AGGREGATEERROR]);
+    js_prop *p;
+
+    if (!e)
+        return 0;
+    if (message.type != JS_UNDEFINED) {
+        p = js_add_prop(ctx, e, ctx->s_message, JS_P_HIDDEN);
+        if (!p)
+            return 0;
+        p->value = message;
+    }
+    p = js_add_prop(ctx, e, js_str_intern(ctx, "errors", 6), JS_P_HIDDEN);
+    if (!p)
+        return 0;
+    p->value = js_object_value(errors);
+    return e;
+}
+
+static int bi_aggregate_error_ctor(js_ctx *ctx, js_value t, int argc,
+                                   js_value *argv, js_value *ret)
+{
+    js_object *errors, *e;
+    js_value message = js_undefined();
+    unsigned long n = 0;
+    (void)t;
+
+    if (!ctx->new_target)
+        return js_throw_error(ctx, JS_ERR_TYPE,
+                              "AggregateError constructor requires new");
+    if (argc < 1)
+        return js_throw_error(ctx, JS_ERR_TYPE,
+                              "AggregateError requires an errors iterable");
+    if (promise_iterable_to_array(ctx, argv[0], "AggregateError",
+                                  &errors, &n) != JS_OK)
+        return JS_THROW;
+    (void)n;
+    if (argc > 1 && argv[1].type != JS_UNDEFINED &&
+        js_to_string(ctx, argv[1], &message) != JS_OK)
+        return JS_THROW;
+    e = aggregate_error_new(ctx, errors, message);
+    if (!e)
+        return JS_THROW;
+    *ret = js_object_value(e);
+    return JS_OK;
+}
+
+/* ================================================================== */
+/* Promise.allSettled and Promise.any                                  */
+/* ================================================================== */
+
+static int promise_settled_item(js_ctx *ctx, js_value t, int argc,
+                                js_value *argv, js_value *ret)
+{
+    js_value values, result, remaining, status;
+    js_object *entry;
+    uint32_t index, rejected, left;
+
+    if (!js_is_object(t) || argc < 3 ||
+        js_to_uint32(ctx, argv[0], &index) != JS_OK ||
+        js_to_uint32(ctx, argv[1], &rejected) != JS_OK ||
+        js_get(ctx, t, "values", &values) != JS_OK ||
+        js_get(ctx, t, "result", &result) != JS_OK ||
+        js_get(ctx, t, "remaining", &remaining) != JS_OK ||
+        !js_is_object(values) ||
+        js_to_uint32(ctx, remaining, &left) != JS_OK)
+        return JS_THROW;
+    entry = js_new_object(ctx);
+    if (!entry)
+        return JS_THROW;
+    status = js_mkcstring(ctx, rejected ? "rejected" : "fulfilled");
+    if (js_define_enum(ctx, entry, "status", status) != JS_OK)
+        return JS_THROW;
+    if (rejected) {
+        if (js_define_enum(ctx, entry, "reason", argv[2]) != JS_OK)
+            return JS_THROW;
+    } else if (js_define_enum(ctx, entry, "value", argv[2]) != JS_OK)
+        return JS_THROW;
+    if (aput(ctx, values.u.obj, index, js_object_value(entry)) != JS_OK)
+        return JS_THROW;
+    if (left)
+        left--;
+    if (js_set(ctx, t, "remaining", js_number((double)left)) != JS_OK)
+        return JS_THROW;
+    *ret = js_undefined();
+    return left ? JS_OK : js_promise_resolve(ctx, result, values);
+}
+
+static int promise_static_allsettled(js_ctx *ctx, js_value t, int argc,
+                                     js_value *argv, js_value *ret)
+{
+    js_object *input, *values, *state;
+    js_value result, statev;
+    unsigned long n, i;
+    (void)t;
+
+    if (argc < 1)
+        return js_throw_error(ctx, JS_ERR_TYPE,
+                              "Promise.allSettled requires an iterable");
+    if (promise_iterable_to_array(ctx, argv[0], "Promise.allSettled",
+                                  &input, &n) != JS_OK)
+        return JS_THROW;
+    result = js_promise_new(ctx);
+    values = js_new_array(ctx);
+    state = js_new_object(ctx);
+    if (!js_is_promise(result) || !values || !state)
+        return JS_THROW;
+    for (i = 0; i < n; i++)
+        if (js_array_push(ctx, values, js_undefined()) != JS_OK)
+            return JS_THROW;
+    statev = js_object_value(state);
+    if (js_set(ctx, statev, "values", js_object_value(values)) != JS_OK ||
+        js_set(ctx, statev, "result", result) != JS_OK ||
+        js_set(ctx, statev, "remaining", js_number((double)n)) != JS_OK)
+        return JS_THROW;
+    if (!n) {
+        *ret = result;
+        return js_promise_resolve(ctx, result, js_object_value(values));
+    }
+    for (i = 0; i < n; i++) {
+        js_value item, normalized, yes, no, args[2], bound[2];
+
+        if (aget(ctx, input, i, &item) != JS_OK ||
+            promise_static_resolve(ctx, js_undefined(), 1,
+                                   &item, &normalized) != JS_OK)
+            return JS_THROW;
+        bound[0] = js_number((double)i);
+        bound[1] = js_number(0);
+        if (bound_native(ctx, statev, promise_settled_item,
+                         "settled item", 2, bound, &yes) != JS_OK)
+            return JS_THROW;
+        bound[1] = js_number(1);
+        if (bound_native(ctx, statev, promise_settled_item,
+                         "settled item", 2, bound, &no) != JS_OK)
+            return JS_THROW;
+        args[0] = yes;
+        args[1] = no;
+        if (promise_then(ctx, normalized, 2, args, &item) != JS_OK)
+            return JS_THROW;
+    }
+    *ret = result;
+    return JS_OK;
+}
+
+static int promise_any_rejected_item(js_ctx *ctx, js_value t, int argc,
+                                     js_value *argv, js_value *ret)
+{
+    js_value errors, result, remaining;
+    js_object *ae;
+    uint32_t index, left;
+
+    if (!js_is_object(t) || argc < 2 ||
+        js_to_uint32(ctx, argv[0], &index) != JS_OK ||
+        js_get(ctx, t, "errors", &errors) != JS_OK ||
+        js_get(ctx, t, "result", &result) != JS_OK ||
+        js_get(ctx, t, "remaining", &remaining) != JS_OK ||
+        !js_is_object(errors) ||
+        js_to_uint32(ctx, remaining, &left) != JS_OK)
+        return JS_THROW;
+    if (aput(ctx, errors.u.obj, index, argv[1]) != JS_OK)
+        return JS_THROW;
+    if (left)
+        left--;
+    if (js_set(ctx, t, "remaining", js_number((double)left)) != JS_OK)
+        return JS_THROW;
+    *ret = js_undefined();
+    if (left)
+        return JS_OK;
+    ae = aggregate_error_new(ctx, errors.u.obj,
+                             js_mkcstring(ctx, "All promises were rejected"));
+    if (!ae)
+        return JS_THROW;
+    return js_promise_reject(ctx, result, js_object_value(ae));
+}
+
+static int promise_static_any(js_ctx *ctx, js_value t, int argc,
+                              js_value *argv, js_value *ret)
+{
+    js_object *input, *errors, *state;
+    js_value result, statev, resolve;
+    unsigned long n, i;
+    (void)t;
+
+    if (argc < 1)
+        return js_throw_error(ctx, JS_ERR_TYPE,
+                              "Promise.any requires an iterable");
+    if (promise_iterable_to_array(ctx, argv[0], "Promise.any",
+                                  &input, &n) != JS_OK)
+        return JS_THROW;
+    result = js_promise_new(ctx);
+    errors = js_new_array(ctx);
+    state = js_new_object(ctx);
+    if (!js_is_promise(result) || !errors || !state)
+        return JS_THROW;
+    for (i = 0; i < n; i++)
+        if (js_array_push(ctx, errors, js_undefined()) != JS_OK)
+            return JS_THROW;
+    statev = js_object_value(state);
+    if (js_set(ctx, statev, "errors", js_object_value(errors)) != JS_OK ||
+        js_set(ctx, statev, "result", result) != JS_OK ||
+        js_set(ctx, statev, "remaining", js_number((double)n)) != JS_OK ||
+        bound_resolver(ctx, result, promise_resolver,
+                       "resolve", &resolve) != JS_OK)
+        return JS_THROW;
+    if (!n) {
+        js_object *ae = aggregate_error_new(
+            ctx, errors, js_mkcstring(ctx, "All promises were rejected"));
+        if (!ae)
+            return JS_THROW;
+        *ret = result;
+        return js_promise_reject(ctx, result, js_object_value(ae));
+    }
+    for (i = 0; i < n; i++) {
+        js_value item, normalized, no, args[2], index;
+
+        if (aget(ctx, input, i, &item) != JS_OK ||
+            promise_static_resolve(ctx, js_undefined(), 1,
+                                   &item, &normalized) != JS_OK)
+            return JS_THROW;
+        index = js_number((double)i);
+        if (bound_native(ctx, statev, promise_any_rejected_item,
+                         "any rejection", 1, &index, &no) != JS_OK)
+            return JS_THROW;
+        args[0] = resolve;
+        args[1] = no;
+        if (promise_then(ctx, normalized, 2, args, &item) != JS_OK)
+            return JS_THROW;
+    }
+    *ret = result;
+    return JS_OK;
+}
+
 static int promise_finally_pass(js_ctx *ctx, js_value t, int argc,
                                 js_value *argv, js_value *ret)
 {
@@ -8328,93 +8617,54 @@ int js_run_jobs(js_ctx *ctx, unsigned long max_jobs)
 }
 
 /* ================================================================== */
-/* WebAssembly MVP execution core                                      */
+/* WebAssembly 1.0 execution through the clean-room kestrel_wasm core.  */
 /* ================================================================== */
 
 #define WASM_MODULE_TAG   0x574D4F44u
 #define WASM_INSTANCE_TAG 0x574D494Eu
 #define WASM_CALL_TAG     0x574D4341u
-#define WASM_BYTE_MAX     (1024UL * 1024UL)
-#define WASM_FUNC_MAX     256
-#define WASM_TYPE_MAX     256
-#define WASM_EXPORT_MAX   256
-#define WASM_LOCAL_MAX    256
-#define WASM_STACK_MAX    256
-#define WASM_CALL_MAX     32
-#define WASM_STEP_MAX     100000
+#define WASM_MEMORY_TAG   0x574D4D45u
+#define WASM_GLOBAL_TAG   0x574D474Cu
+#define WASM_BYTE_MAX     (2UL * 1024UL * 1024UL)
+#define WASM_FUEL_DEFAULT 2000000ULL
+#define WASM_MAX_PAGES    64U
+#define WASM_PAGE_SIZE    65536UL
 
-struct wasm_reader {
-    const uint8_t *p, *end;
+struct wasm_module_ref {
+    struct KwasmModule *module;
+    unsigned refs;
 };
 
-struct wasm_type {
-    uint8_t nparam, nresult;
+struct wasm_import_binding {
+    js_value fn;
 };
 
-struct wasm_func {
-    uint32_t type;
-    const uint8_t *code;
-    uint32_t code_len;
-};
-
-struct wasm_export {
-    char *name;
-    uint32_t func;
-};
-
-struct wasm_module {
-    uint8_t *bytes;
-    unsigned long len;
-    struct wasm_type *types;
-    struct wasm_func *funcs;
-    struct wasm_export *exports;
-    uint32_t ntypes, nfuncs, nexports;
+struct wasm_instance_host {
+    js_ctx *ctx;
+    unsigned refs;
+    struct wasm_module_ref *modref;
+    struct KwasmInstance *inst;
+    struct wasm_import_binding *imports;
+    uint32_t nimports;
 };
 
 struct wasm_callable {
-    struct wasm_module *module;
+    struct wasm_instance_host *owner;
     uint32_t func;
 };
 
-static int wasm_u32(struct wasm_reader *r, uint32_t *out)
-{
-    uint32_t v = 0;
-    int shift = 0, i;
+struct wasm_memory_host {
+    struct wasm_instance_host *owner;
+    uint8_t *owned_data;
+    uint32_t pages;
+    uint32_t max_pages;
+    js_object *cached_buffer;
+};
 
-    for (i = 0; i < 5 && r->p < r->end; i++) {
-        uint8_t b = *r->p++;
-
-        if (i == 4 && (b & 0xF0))
-            return 0;
-        v |= (uint32_t)(b & 0x7F) << shift;
-        if (!(b & 0x80)) {
-            *out = v;
-            return 1;
-        }
-        shift += 7;
-    }
-    return 0;
-}
-
-static int wasm_i32(struct wasm_reader *r, int32_t *out)
-{
-    uint32_t v = 0;
-    uint8_t b = 0;
-    int shift = 0, i;
-
-    for (i = 0; i < 5 && r->p < r->end; i++) {
-        b = *r->p++;
-        v |= (uint32_t)(b & 0x7F) << shift;
-        shift += 7;
-        if (!(b & 0x80)) {
-            if (shift < 32 && (b & 0x40))
-                v |= ~0u << shift;
-            *out = (int32_t)v;
-            return 1;
-        }
-    }
-    return 0;
-}
+struct wasm_global_host {
+    struct wasm_instance_host *owner;
+    uint32_t index;
+};
 
 static int wasm_error(js_ctx *ctx, const char *msg)
 {
@@ -8425,13 +8675,12 @@ static int wasm_source(js_ctx *ctx, js_value value, uint8_t **out,
                        unsigned long *out_len)
 {
     js_object *source = 0;
-    unsigned long n, i;
+    unsigned long n = 0, i;
     uint8_t *bytes;
     const void *buffer = js_arraybuffer_data(value, &n);
 
     if (!buffer)
         buffer = js_uint8array_data(value, &n);
-
     if (!buffer) {
         if (this_object(ctx, value, &source) != JS_OK)
             return JS_THROW;
@@ -8467,365 +8716,530 @@ static int wasm_source(js_ctx *ctx, js_value value, uint8_t **out,
     return JS_OK;
 }
 
-static int wasm_scan_code(js_ctx *ctx, struct wasm_module *m,
-                          uint32_t fi)
+static void wasm_module_ref_drop(struct wasm_module_ref *ref)
 {
-    struct wasm_func *f = &m->funcs[fi];
-    struct wasm_type *ft = &m->types[f->type];
-    struct wasm_reader r = { f->code, f->code + f->code_len };
-    uint32_t groups, locals = ft->nparam, i, stack = 0, steps = 0;
-    int ended = 0;
-
-    if (!wasm_u32(&r, &groups) || groups > WASM_LOCAL_MAX)
-        return wasm_error(ctx, "invalid local declaration vector");
-    for (i = 0; i < groups; i++) {
-        uint32_t count;
-
-        if (!wasm_u32(&r, &count) || r.p >= r.end || *r.p++ != 0x7F ||
-            count > WASM_LOCAL_MAX - locals)
-            return wasm_error(ctx, "only bounded i32 locals are supported");
-        locals += count;
+    if (!ref)
+        return;
+    if (ref->refs)
+        ref->refs--;
+    if (!ref->refs) {
+        kwasm_module_free(ref->module);
+        free(ref);
     }
-    while (r.p < r.end && steps++ < WASM_STEP_MAX) {
-        uint8_t op = *r.p++;
-        uint32_t index;
-        int32_t constant;
+}
 
-        switch (op) {
-        case 0x0B: /* end */
-            ended = r.p == r.end;
-            if (!ended)
-                return wasm_error(ctx, "structured control is not supported");
-            break;
-        case 0x1A: /* drop */
-            if (!stack) return wasm_error(ctx, "operand stack underflow");
-            stack--;
-            break;
-        case 0x20: /* local.get */
-            if (!wasm_u32(&r, &index) || index >= locals)
-                return wasm_error(ctx, "invalid local.get");
-            if (stack >= WASM_STACK_MAX)
-                return wasm_error(ctx, "operand stack is too deep");
-            stack++;
-            break;
-        case 0x21: /* local.set */
-            if (!wasm_u32(&r, &index) || index >= locals || !stack)
-                return wasm_error(ctx, "invalid local.set");
-            stack--;
-            break;
-        case 0x22: /* local.tee */
-            if (!wasm_u32(&r, &index) || index >= locals || !stack)
-                return wasm_error(ctx, "invalid local.tee");
-            break;
-        case 0x41: /* i32.const */
-            if (!wasm_i32(&r, &constant))
-                return wasm_error(ctx, "invalid i32 constant");
-            if (stack >= WASM_STACK_MAX)
-                return wasm_error(ctx, "operand stack is too deep");
-            stack++;
-            break;
-        case 0x10: /* call */
-            if (!wasm_u32(&r, &index) || index >= m->nfuncs)
-                return wasm_error(ctx, "invalid function call");
-            if (stack < m->types[m->funcs[index].type].nparam)
-                return wasm_error(ctx, "call operand stack underflow");
-            stack -= m->types[m->funcs[index].type].nparam;
-            stack += m->types[m->funcs[index].type].nresult;
-            if (stack > WASM_STACK_MAX)
-                return wasm_error(ctx, "operand stack is too deep");
-            break;
-        case 0x45: /* i32.eqz */
-            if (!stack) return wasm_error(ctx, "operand stack underflow");
-            break;
-        case 0x46: case 0x47: case 0x48: case 0x4A:
-        case 0x4C: case 0x4E:
-        case 0x6A: case 0x6B: case 0x6C:
-        case 0x71: case 0x72: case 0x73:
-        case 0x74: case 0x75: case 0x76:
-            if (stack < 2)
-                return wasm_error(ctx, "operand stack underflow");
-            stack--;
-            break;
-        default:
-            return wasm_error(ctx,
-                              "opcode is outside the bounded i32 MVP core");
+static void wasm_module_finalizer(void *user, void *host)
+{
+    (void)user;
+    wasm_module_ref_drop((struct wasm_module_ref *)host);
+}
+
+static void wasm_instance_host_retain(struct wasm_instance_host *host)
+{
+    host->refs++;
+}
+
+static void wasm_instance_host_release(struct wasm_instance_host *host)
+{
+    if (!host)
+        return;
+    if (host->refs)
+        host->refs--;
+    if (host->refs)
+        return;
+    if (host->inst)
+        kwasm_instance_free(host->inst);
+    free(host->imports);
+    wasm_module_ref_drop(host->modref);
+    free(host);
+}
+
+static void wasm_instance_finalizer(void *user, void *host)
+{
+    (void)user;
+    wasm_instance_host_release((struct wasm_instance_host *)host);
+}
+
+static void wasm_call_finalizer(void *user, void *host)
+{
+    struct wasm_callable *call = (struct wasm_callable *)host;
+    (void)user;
+
+    if (!call)
+        return;
+    wasm_instance_host_release(call->owner);
+    free(call);
+}
+
+static void wasm_memory_finalizer(void *user, void *host)
+{
+    struct wasm_memory_host *mem = (struct wasm_memory_host *)host;
+    (void)user;
+
+    if (!mem)
+        return;
+    free(mem->owned_data);
+    wasm_instance_host_release(mem->owner);
+    free(mem);
+}
+
+static void wasm_global_finalizer(void *user, void *host)
+{
+    struct wasm_global_host *global = (struct wasm_global_host *)host;
+    (void)user;
+
+    if (!global)
+        return;
+    wasm_instance_host_release(global->owner);
+    free(global);
+}
+
+static struct wasm_module_ref *wasm_compile_value(js_ctx *ctx,
+                                                   js_value value)
+{
+    uint8_t *bytes;
+    unsigned long len;
+    char err[160];
+    struct KwasmModule *module;
+    struct wasm_module_ref *ref;
+
+    if (wasm_source(ctx, value, &bytes, &len) != JS_OK)
+        return 0;
+    err[0] = 0;
+    module = kwasm_module_parse(bytes, len, err, sizeof(err));
+    if (!module) {
+        wasm_error(ctx, err[0] ? err : "invalid module");
+        return 0;
+    }
+    ref = (struct wasm_module_ref *)calloc(1, sizeof(*ref));
+    if (!ref) {
+        kwasm_module_free(module);
+        js_throw_error(ctx, JS_ERR_ERROR, "out of memory");
+        return 0;
+    }
+    ref->module = module;
+    ref->refs = 1;
+    return ref;
+}
+
+static int wasm_val_to_js(js_ctx *ctx, struct KwasmVal val, js_value *out)
+{
+    switch (val.kind) {
+    case KWASM_VAL_I32:
+        *out = js_number((double)(int32_t)(uint32_t)val.bits);
+        return JS_OK;
+    case KWASM_VAL_I64:
+        *out = js_number((double)(int64_t)val.bits);
+        return JS_OK;
+    case KWASM_VAL_F32: {
+        uint32_t bits = (uint32_t)val.bits;
+        float f;
+        memcpy(&f, &bits, 4);
+        *out = js_number((double)f);
+        return JS_OK;
+    }
+    case KWASM_VAL_F64: {
+        uint64_t bits = val.bits;
+        double d;
+        memcpy(&d, &bits, 8);
+        *out = js_number(d);
+        return JS_OK;
+    }
+    default:
+        return js_throw_error(ctx, JS_ERR_TYPE, "invalid WebAssembly value");
+    }
+}
+
+static int wasm_js_to_val(js_ctx *ctx, js_value in, uint32_t kind,
+                          struct KwasmVal *out)
+{
+    double d;
+    int32_t i32;
+
+    memset(out, 0, sizeof(*out));
+    out->kind = kind;
+    switch (kind) {
+    case KWASM_VAL_I32:
+        if (js_to_int32(ctx, in, &i32) != JS_OK)
+            return JS_THROW;
+        out->bits = (uint32_t)i32;
+        return JS_OK;
+    case KWASM_VAL_I64:
+        if (js_to_number(ctx, in, &d) != JS_OK)
+            return JS_THROW;
+        out->bits = (uint64_t)(int64_t)d;
+        return JS_OK;
+    case KWASM_VAL_F32:
+        if (js_to_number(ctx, in, &d) != JS_OK)
+            return JS_THROW;
+        {
+            float f = (float)d;
+            uint32_t bits;
+            memcpy(&bits, &f, 4);
+            out->bits = bits;
         }
-        if (ended)
-            break;
+        return JS_OK;
+    case KWASM_VAL_F64:
+        if (js_to_number(ctx, in, &d) != JS_OK)
+            return JS_THROW;
+        memcpy(&out->bits, &d, 8);
+        return JS_OK;
+    default:
+        return js_throw_error(ctx, JS_ERR_TYPE, "invalid WebAssembly type");
     }
-    if (!ended || stack != ft->nresult)
-        return wasm_error(ctx, "function result does not match its type");
+}
+
+static int32_t wasm_host_bridge(void *user, uint32_t import_idx,
+                                const struct KwasmVal *args, uint32_t argc,
+                                struct KwasmVal *ret_out,
+                                uint32_t *has_ret_out)
+{
+    struct wasm_instance_host *host = (struct wasm_instance_host *)user;
+    js_ctx *ctx;
+    js_value *jsargs = 0;
+    js_value result = js_undefined();
+    uint32_t params[32], param_count = 0, result_type = 0, has_result = 0;
+    uint32_t i;
+    int rc = 1;
+
+    if (!host || import_idx >= host->nimports)
+        return 1;
+    ctx = host->ctx;
+    if (!ctx)
+        return 1;
+    if (argc > (uint32_t)(sizeof(params) / sizeof(params[0])))
+        return 1;
+    jsargs = (js_value *)calloc(argc ? argc : 1, sizeof(*jsargs));
+    if (!jsargs)
+        return 1;
+    for (i = 0; i < argc; i++) {
+        if (wasm_val_to_js(ctx, args[i], &jsargs[i]) != JS_OK)
+            goto done;
+    }
+    if (js_call(ctx, host->imports[import_idx].fn, js_undefined(),
+                (int)argc, jsargs, &result) != JS_OK)
+        goto done;
+    if (kwasm_module_func_sig(host->modref->module, import_idx, params,
+                              32, &param_count, &result_type,
+                              &has_result) != 0)
+        goto done;
+    if (!has_result) {
+        *has_ret_out = 0;
+        rc = 0;
+        goto done;
+    }
+    if (wasm_js_to_val(ctx, result, result_type, ret_out) != JS_OK)
+        goto done;
+    *has_ret_out = 1;
+    rc = 0;
+
+done:
+    free(jsargs);
+    return rc;
+}
+
+static int wasm_prepare_imports(js_ctx *ctx, struct wasm_instance_host *host,
+                                js_value import_object)
+{
+    uint32_t count, i;
+
+    count = kwasm_module_import_count(host->modref->module);
+    host->nimports = count;
+    if (!count)
+        return JS_OK;
+    host->imports = (struct wasm_import_binding *)
+        calloc(count, sizeof(*host->imports));
+    if (!host->imports)
+        return js_throw_error(ctx, JS_ERR_ERROR, "out of memory");
+    for (i = 0; i < count; i++) {
+        char module_name[256], field_name[256];
+        uint32_t kind = 0, params = 0, results = 0;
+        js_value module_value, fn;
+
+        if (kwasm_module_import_info(host->modref->module, i,
+                                     module_name, sizeof(module_name),
+                                     field_name, sizeof(field_name),
+                                     &kind, &params, &results) != 0)
+            return js_throw_error(ctx, JS_ERR_TYPE, "invalid Wasm import");
+        if (kind != KWASM_EXPORT_FUNC)
+            return js_throw_error(ctx, JS_ERR_TYPE,
+                                  "only function imports are supported");
+        if (!js_is_object(import_object))
+            return js_throw_error(ctx, JS_ERR_TYPE,
+                                  "WebAssembly imports require an object");
+        if (js_get(ctx, import_object, module_name, &module_value) != JS_OK)
+            return JS_THROW;
+        if (!js_is_object(module_value))
+            return js_throw_error(ctx, JS_ERR_TYPE,
+                                  "WebAssembly import namespace is missing");
+        if (js_get(ctx, module_value, field_name, &fn) != JS_OK)
+            return JS_THROW;
+        if (!js_is_function(fn))
+            return js_throw_error(ctx, JS_ERR_TYPE,
+                                  "WebAssembly import is not a function");
+        host->imports[i].fn = fn;
+    }
     return JS_OK;
 }
 
-static struct wasm_module *wasm_compile_value(js_ctx *ctx, js_value input)
+static uint8_t *wasm_memory_data(struct wasm_memory_host *mem,
+                                 unsigned long *len)
 {
-    struct wasm_module *m;
-    struct wasm_reader r;
-    uint8_t *bytes = 0;
-    unsigned long len = 0;
-    uint32_t seen = 0, last = 0, code_count = 0;
-
-    if (wasm_source(ctx, input, &bytes, &len) != JS_OK)
-        return 0;
-    if (len < 8 || memcmp(bytes, "\0asm\1\0\0\0", 8))
-        return wasm_error(ctx, "bad magic or version"), (struct wasm_module *)0;
-    m = (struct wasm_module *)js_alloc(ctx, sizeof(*m));
-    if (!m)
-        return 0;
-    memset(m, 0, sizeof(*m));
-    m->bytes = bytes;
-    m->len = len;
-    r.p = bytes + 8;
-    r.end = bytes + len;
-    while (r.p < r.end) {
-        uint8_t id = *r.p++;
-        uint32_t size;
-        struct wasm_reader s;
-
-        if (!wasm_u32(&r, &size) ||
-            (unsigned long)(r.end - r.p) < size)
-            return wasm_error(ctx, "truncated section"), (struct wasm_module *)0;
-        s.p = r.p;
-        s.end = r.p + size;
-        r.p = s.end;
-        if (id > 12)
-            return wasm_error(ctx, "unknown section id"), (struct wasm_module *)0;
-        if (id && (id < last || (seen & (1u << id))))
-            return wasm_error(ctx, "duplicate or out-of-order section"),
-                   (struct wasm_module *)0;
-        if (id) {
-            last = id;
-            seen |= 1u << id;
-        }
-        if (id == 0)
-            continue;
-        if (id == 1) {
-            uint32_t count, i;
-
-            if (!wasm_u32(&s, &count) || count > WASM_TYPE_MAX)
-                return wasm_error(ctx, "too many function types"),
-                       (struct wasm_module *)0;
-            m->types = (struct wasm_type *)js_alloc(
-                ctx, (count ? count : 1) * sizeof(*m->types));
-            if (!m->types) return 0;
-            memset(m->types, 0, (count ? count : 1) * sizeof(*m->types));
-            m->ntypes = count;
-            for (i = 0; i < count; i++) {
-                uint32_t n, j;
-
-                if (s.p >= s.end || *s.p++ != 0x60 ||
-                    !wasm_u32(&s, &n) || n > 16)
-                    return wasm_error(ctx, "invalid function type"),
-                           (struct wasm_module *)0;
-                m->types[i].nparam = (uint8_t)n;
-                for (j = 0; j < n; j++)
-                    if (s.p >= s.end || *s.p++ != 0x7F)
-                        return wasm_error(ctx, "only i32 parameters are supported"),
-                               (struct wasm_module *)0;
-                if (!wasm_u32(&s, &n) || n > 1)
-                    return wasm_error(ctx, "invalid result vector"),
-                           (struct wasm_module *)0;
-                m->types[i].nresult = (uint8_t)n;
-                if (n && (s.p >= s.end || *s.p++ != 0x7F))
-                    return wasm_error(ctx, "only i32 results are supported"),
-                           (struct wasm_module *)0;
-            }
-        } else if (id == 2) {
-            uint32_t count;
-
-            if (!wasm_u32(&s, &count) || count)
-                return wasm_error(ctx, "imports are not supported yet"),
-                       (struct wasm_module *)0;
-        } else if (id == 3) {
-            uint32_t count, i;
-
-            if (!wasm_u32(&s, &count) || count > WASM_FUNC_MAX)
-                return wasm_error(ctx, "too many functions"),
-                       (struct wasm_module *)0;
-            m->funcs = (struct wasm_func *)js_alloc(
-                ctx, (count ? count : 1) * sizeof(*m->funcs));
-            if (!m->funcs) return 0;
-            memset(m->funcs, 0, (count ? count : 1) * sizeof(*m->funcs));
-            m->nfuncs = count;
-            for (i = 0; i < count; i++)
-                if (!wasm_u32(&s, &m->funcs[i].type) ||
-                    m->funcs[i].type >= m->ntypes)
-                    return wasm_error(ctx, "invalid function type index"),
-                           (struct wasm_module *)0;
-        } else if (id == 7) {
-            uint32_t count, i;
-
-            if (!wasm_u32(&s, &count) || count > WASM_EXPORT_MAX)
-                return wasm_error(ctx, "too many exports"),
-                       (struct wasm_module *)0;
-            m->exports = (struct wasm_export *)js_alloc(
-                ctx, (count ? count : 1) * sizeof(*m->exports));
-            if (!m->exports) return 0;
-            memset(m->exports, 0, (count ? count : 1) * sizeof(*m->exports));
-            for (i = 0; i < count; i++) {
-                uint32_t name_len, index;
-                uint8_t kind;
-                char *name;
-
-                if (!wasm_u32(&s, &name_len) || name_len > 128 ||
-                    (unsigned long)(s.end - s.p) < name_len + 1)
-                    return wasm_error(ctx, "invalid export"),
-                           (struct wasm_module *)0;
-                name = (char *)js_alloc(ctx, name_len + 1);
-                if (!name) return 0;
-                memcpy(name, s.p, name_len);
-                name[name_len] = 0;
-                s.p += name_len;
-                kind = *s.p++;
-                if (!wasm_u32(&s, &index))
-                    return wasm_error(ctx, "invalid export index"),
-                           (struct wasm_module *)0;
-                if (kind == 0) {
-                    if (index >= m->nfuncs)
-                        return wasm_error(ctx, "function export is out of range"),
-                               (struct wasm_module *)0;
-                    m->exports[m->nexports].name = name;
-                    m->exports[m->nexports].func = index;
-                    m->nexports++;
-                }
-            }
-        } else if (id == 8) {
-            return wasm_error(ctx, "start functions are not supported yet"),
-                   (struct wasm_module *)0;
-        } else if (id == 10) {
-            uint32_t count, i;
-
-            if (!wasm_u32(&s, &count) || count != m->nfuncs)
-                return wasm_error(ctx, "code/function count mismatch"),
-                       (struct wasm_module *)0;
-            code_count = count;
-            for (i = 0; i < count; i++) {
-                uint32_t body_len;
-
-                if (!wasm_u32(&s, &body_len) ||
-                    (unsigned long)(s.end - s.p) < body_len)
-                    return wasm_error(ctx, "truncated function body"),
-                           (struct wasm_module *)0;
-                m->funcs[i].code = s.p;
-                m->funcs[i].code_len = body_len;
-                s.p += body_len;
-            }
-        }
-        if (s.p != s.end)
-            return wasm_error(ctx, "section has trailing bytes"),
-                   (struct wasm_module *)0;
+    if (mem->owner) {
+        size_t n = 0;
+        uint8_t *p = kwasm_instance_memory_data(mem->owner->inst, &n);
+        if (len)
+            *len = (unsigned long)n;
+        return p;
     }
-    if (m->nfuncs != code_count)
-        return wasm_error(ctx, "functions require a code section"),
-               (struct wasm_module *)0;
-    {
-        uint32_t i;
-        for (i = 0; i < m->nfuncs; i++)
-            if (wasm_scan_code(ctx, m, i) != JS_OK)
-                return 0;
-    }
-    return m;
+    if (len)
+        *len = (unsigned long)mem->pages * WASM_PAGE_SIZE;
+    return mem->owned_data;
 }
 
-static int wasm_exec(struct wasm_module *m, uint32_t fi,
-                     const int32_t *args, int32_t *result,
-                     int depth, uint32_t *steps)
+static void wasm_memory_detach(struct wasm_memory_host *mem)
 {
-    struct wasm_func *f;
-    struct wasm_type *ft;
-    struct wasm_reader r;
-    int32_t locals[WASM_LOCAL_MAX], stack[WASM_STACK_MAX];
-    uint32_t groups, nlocals, sp = 0, i;
+    if (!mem->cached_buffer)
+        return;
+    mem->cached_buffer->buffer = 0;
+    mem->cached_buffer->byte_length = 0;
+    mem->cached_buffer = 0;
+}
 
-    if (depth >= WASM_CALL_MAX || fi >= m->nfuncs)
-        return 0;
-    f = &m->funcs[fi];
-    ft = &m->types[f->type];
-    r.p = f->code;
-    r.end = f->code + f->code_len;
-    memset(locals, 0, sizeof(locals));
-    for (i = 0; i < ft->nparam; i++)
-        locals[i] = args[i];
-    nlocals = ft->nparam;
-    if (!wasm_u32(&r, &groups))
-        return 0;
-    for (i = 0; i < groups; i++) {
-        uint32_t count;
-        if (!wasm_u32(&r, &count) || r.p >= r.end || *r.p++ != 0x7F ||
-            count > WASM_LOCAL_MAX - nlocals)
-            return 0;
-        nlocals += count;
+static int wasm_memory_buffer_get(js_ctx *ctx, js_value t, int argc,
+                                  js_value *argv, js_value *ret)
+{
+    struct wasm_memory_host *mem =
+        (struct wasm_memory_host *)js_host_ptr(t, WASM_MEMORY_TAG);
+    unsigned long len = 0;
+    uint8_t *data;
+    js_value buffer;
+    (void)argc;
+    (void)argv;
+
+    if (!mem)
+        return js_throw_error(ctx, JS_ERR_TYPE,
+                              "invalid WebAssembly.Memory receiver");
+    data = wasm_memory_data(mem, &len);
+    if (mem->cached_buffer &&
+        (mem->cached_buffer->buffer != data ||
+         mem->cached_buffer->byte_length != len))
+        wasm_memory_detach(mem);
+    if (!mem->cached_buffer) {
+        buffer = js_arraybuffer_wrap_external(ctx, data, len);
+        if (!js_is_arraybuffer(buffer))
+            return JS_THROW;
+        mem->cached_buffer = buffer.u.obj;
     }
-    while (r.p < r.end && (*steps)++ < WASM_STEP_MAX) {
-        uint8_t op = *r.p++;
-        uint32_t index;
-        int32_t a, b;
+    *ret = js_object_value(mem->cached_buffer);
+    return JS_OK;
+}
 
-        if (op == 0x0B) {
-            *result = ft->nresult ? stack[sp - 1] : 0;
-            return 1;
-        }
-        switch (op) {
-        case 0x1A: sp--; break;
-        case 0x20:
-            if (!wasm_u32(&r, &index)) return 0;
-            stack[sp++] = locals[index];
-            break;
-        case 0x21:
-            if (!wasm_u32(&r, &index)) return 0;
-            locals[index] = stack[--sp];
-            break;
-        case 0x22:
-            if (!wasm_u32(&r, &index)) return 0;
-            locals[index] = stack[sp - 1];
-            break;
-        case 0x41:
-            if (!wasm_i32(&r, &stack[sp++])) return 0;
-            break;
-        case 0x10: {
-            int32_t call_args[16], call_result = 0;
-            struct wasm_type *ct;
-            uint32_t j;
+static int wasm_memory_grow(js_ctx *ctx, js_value t, int argc,
+                            js_value *argv, js_value *ret)
+{
+    struct wasm_memory_host *mem =
+        (struct wasm_memory_host *)js_host_ptr(t, WASM_MEMORY_TAG);
+    double d = 0.0;
+    uint32_t delta;
+    int32_t old;
 
-            if (!wasm_u32(&r, &index) || index >= m->nfuncs) return 0;
-            ct = &m->types[m->funcs[index].type];
-            for (j = ct->nparam; j > 0; j--)
-                call_args[j - 1] = stack[--sp];
-            if (!wasm_exec(m, index, call_args, &call_result,
-                           depth + 1, steps))
-                return 0;
-            if (ct->nresult) stack[sp++] = call_result;
-            break;
-        }
-        case 0x45: stack[sp - 1] = stack[sp - 1] == 0; break;
-        default:
-            b = stack[--sp];
-            a = stack[--sp];
-            switch (op) {
-            case 0x46: a = a == b; break;
-            case 0x47: a = a != b; break;
-            case 0x48: a = a < b; break;
-            case 0x4A: a = a > b; break;
-            case 0x4C: a = a <= b; break;
-            case 0x4E: a = a >= b; break;
-            case 0x6A: a = (int32_t)((uint32_t)a + (uint32_t)b); break;
-            case 0x6B: a = (int32_t)((uint32_t)a - (uint32_t)b); break;
-            case 0x6C: a = (int32_t)((uint32_t)a * (uint32_t)b); break;
-            case 0x71: a &= b; break;
-            case 0x72: a |= b; break;
-            case 0x73: a ^= b; break;
-            case 0x74: a = (int32_t)((uint32_t)a << ((uint32_t)b & 31)); break;
-            case 0x75: a >>= (uint32_t)b & 31; break;
-            case 0x76: a = (int32_t)((uint32_t)a >>
-                                     ((uint32_t)b & 31)); break;
-            default: return 0;
+    if (!mem)
+        return js_throw_error(ctx, JS_ERR_TYPE,
+                              "invalid WebAssembly.Memory receiver");
+    if (argc > 0 && js_to_number(ctx, argv[0], &d) != JS_OK)
+        return JS_THROW;
+    if (d < 0.0 || d > 65535.0)
+        return js_throw_error(ctx, JS_ERR_RANGE,
+                              "WebAssembly.Memory grow delta is out of range");
+    delta = (uint32_t)d;
+    if (mem->owner) {
+        old = kwasm_instance_memory_grow(mem->owner->inst, delta);
+    } else {
+        uint32_t new_pages = mem->pages + delta;
+        uint8_t *next;
+        if (delta > mem->max_pages - mem->pages ||
+            new_pages > WASM_MAX_PAGES) {
+            old = -1;
+        } else {
+            next = (uint8_t *)malloc((unsigned long)new_pages *
+                                     WASM_PAGE_SIZE);
+            if (!next) {
+                old = -1;
+            } else {
+                if (mem->owned_data && mem->pages)
+                    memcpy(next, mem->owned_data,
+                           (unsigned long)mem->pages * WASM_PAGE_SIZE);
+                memset(next + (unsigned long)mem->pages * WASM_PAGE_SIZE, 0,
+                       (unsigned long)delta * WASM_PAGE_SIZE);
+                free(mem->owned_data);
+                mem->owned_data = next;
+                old = (int32_t)mem->pages;
+                mem->pages = new_pages;
             }
-            stack[sp++] = a;
-            break;
         }
     }
-    return 0;
+    if (old < 0)
+        return js_throw_error(ctx, JS_ERR_RANGE,
+                              "WebAssembly.Memory cannot grow");
+    wasm_memory_detach(mem);
+    *ret = js_number((double)old);
+    return JS_OK;
+}
+
+static int wasm_finish_memory_object(js_ctx *ctx, js_object *object)
+{
+    if (js_define_accessor(ctx, object, "buffer", wasm_memory_buffer_get,
+                           0, 0) != JS_OK ||
+        js_define_native(ctx, object, "grow", wasm_memory_grow, 1) != JS_OK)
+        return JS_THROW;
+    return JS_OK;
+}
+
+static js_object *wasm_wrap_memory(js_ctx *ctx,
+                                   struct wasm_instance_host *owner)
+{
+    struct wasm_memory_host *mem;
+    js_object *object;
+
+    mem = (struct wasm_memory_host *)calloc(1, sizeof(*mem));
+    if (!mem)
+        return 0;
+    wasm_instance_host_retain(owner);
+    mem->owner = owner;
+    mem->max_pages = WASM_MAX_PAGES;
+    object = js_new_host(ctx, mem, WASM_MEMORY_TAG, ctx->proto[P_OBJECT]);
+    if (!object) {
+        wasm_instance_host_release(owner);
+        free(mem);
+        return 0;
+    }
+    if (wasm_finish_memory_object(ctx, object) != JS_OK)
+        return 0;
+    return object;
+}
+
+static int wasm_memory_ctor(js_ctx *ctx, js_value t, int argc,
+                            js_value *argv, js_value *ret)
+{
+    js_value descriptor = arg(argc, argv, 0), initial_v, maximum_v;
+    double initial = 0.0, maximum = (double)WASM_MAX_PAGES;
+    struct wasm_memory_host *mem;
+    js_object *object;
+    (void)t;
+
+    if (!js_is_object(descriptor))
+        return js_throw_error(ctx, JS_ERR_TYPE,
+                              "WebAssembly.Memory requires a descriptor");
+    if (js_get(ctx, descriptor, "initial", &initial_v) != JS_OK ||
+        js_to_number(ctx, initial_v, &initial) != JS_OK)
+        return JS_THROW;
+    {
+        int get_rc = js_get(ctx, descriptor, "maximum", &maximum_v);
+        if (get_rc != JS_OK)
+            return JS_THROW;
+    }
+    if (!js_is_undefined(maximum_v) &&
+        js_to_number(ctx, maximum_v, &maximum) != JS_OK)
+        return JS_THROW;
+    if (initial < 0.0 || initial > (double)WASM_MAX_PAGES ||
+        maximum < initial || maximum > (double)WASM_MAX_PAGES)
+        return js_throw_error(ctx, JS_ERR_RANGE,
+                              "invalid WebAssembly.Memory limits");
+    mem = (struct wasm_memory_host *)calloc(1, sizeof(*mem));
+    if (!mem)
+        return js_throw_error(ctx, JS_ERR_ERROR, "out of memory");
+    mem->pages = (uint32_t)initial;
+    mem->max_pages = (uint32_t)maximum;
+    if (mem->pages) {
+        mem->owned_data = (uint8_t *)calloc((unsigned long)mem->pages,
+                                            WASM_PAGE_SIZE);
+        if (!mem->owned_data) {
+            free(mem);
+            return js_throw_error(ctx, JS_ERR_ERROR, "out of memory");
+        }
+    }
+    object = js_new_host(ctx, mem, WASM_MEMORY_TAG, ctx->proto[P_OBJECT]);
+    if (!object) {
+        free(mem->owned_data);
+        free(mem);
+        return JS_THROW;
+    }
+    if (wasm_finish_memory_object(ctx, object) != JS_OK)
+        return JS_THROW;
+    *ret = js_object_value(object);
+    return JS_OK;
+}
+
+static int wasm_global_value_get(js_ctx *ctx, js_value t, int argc,
+                                 js_value *argv, js_value *ret)
+{
+    struct wasm_global_host *global =
+        (struct wasm_global_host *)js_host_ptr(t, WASM_GLOBAL_TAG);
+    struct KwasmVal value;
+    (void)argc;
+    (void)argv;
+
+    if (!global)
+        return js_throw_error(ctx, JS_ERR_TYPE,
+                              "invalid WebAssembly.Global receiver");
+    if (kwasm_instance_global_get(global->owner->inst, global->index,
+                                  &value) != 0)
+        return js_throw_error(ctx, JS_ERR_ERROR,
+                              "WebAssembly global access failed");
+    return wasm_val_to_js(ctx, value, ret);
+}
+
+static int wasm_global_value_set(js_ctx *ctx, js_value t, int argc,
+                                 js_value *argv, js_value *ret)
+{
+    struct wasm_global_host *global =
+        (struct wasm_global_host *)js_host_ptr(t, WASM_GLOBAL_TAG);
+    struct KwasmVal old_value, value;
+    uint32_t kind;
+    (void)ret;
+
+    if (!global)
+        return js_throw_error(ctx, JS_ERR_TYPE,
+                              "invalid WebAssembly.Global receiver");
+    if (kwasm_instance_global_get(global->owner->inst, global->index,
+                                  &old_value) != 0)
+        return js_throw_error(ctx, JS_ERR_ERROR,
+                              "WebAssembly global access failed");
+    kind = old_value.kind;
+    if (wasm_js_to_val(ctx, arg(argc, argv, 0), kind, &value) != JS_OK)
+        return JS_THROW;
+    if (kwasm_instance_global_set(global->owner->inst, global->index,
+                                  &value) != 0)
+        return js_throw_error(ctx, JS_ERR_TYPE,
+                              "WebAssembly global is immutable");
+    *ret = js_undefined();
+    return JS_OK;
+}
+
+static js_object *wasm_wrap_global(js_ctx *ctx,
+                                   struct wasm_instance_host *owner,
+                                   uint32_t index)
+{
+    struct wasm_global_host *global;
+    js_object *object;
+
+    global = (struct wasm_global_host *)calloc(1, sizeof(*global));
+    if (!global)
+        return 0;
+    wasm_instance_host_retain(owner);
+    global->owner = owner;
+    global->index = index;
+    object = js_new_host(ctx, global, WASM_GLOBAL_TAG, ctx->proto[P_OBJECT]);
+    if (!object) {
+        wasm_instance_host_release(owner);
+        free(global);
+        return 0;
+    }
+    if (js_define_accessor(ctx, object, "value", wasm_global_value_get,
+                           wasm_global_value_set, 0) != JS_OK)
+        return 0;
+    return object;
 }
 
 static int wasm_invoke(js_ctx *ctx, js_value t, int argc,
@@ -8833,79 +9247,162 @@ static int wasm_invoke(js_ctx *ctx, js_value t, int argc,
 {
     struct wasm_callable *call =
         (struct wasm_callable *)js_host_ptr(t, WASM_CALL_TAG);
-    struct wasm_type *type;
-    int32_t args[16], result = 0;
-    uint32_t steps = 0, i;
+    uint32_t small_types[16], param_count = 0, result_type = 0, has_result = 0;
+    struct KwasmVal small_args[16], result;
+    uint32_t *types = small_types;
+    struct KwasmVal *args = small_args;
+    uint32_t has_ret = 0, i;
+    char err[160];
 
     if (!call)
         return js_throw_error(ctx, JS_ERR_TYPE,
                               "invalid WebAssembly function receiver");
-    type = &call->module->types[call->module->funcs[call->func].type];
-    for (i = 0; i < type->nparam; i++) {
-        js_value v = (int)i < argc ? argv[i] : js_undefined();
-        if (js_to_int32(ctx, v, &args[i]) != JS_OK)
-            return JS_THROW;
-    }
-    if (!wasm_exec(call->module, call->func, args, &result, 0, &steps))
+    if (kwasm_module_func_sig(call->owner->modref->module, call->func,
+                              types, 16, &param_count, &result_type,
+                              &has_result) != 0)
         return js_throw_error(ctx, JS_ERR_ERROR,
-                              "WebAssembly execution limit exceeded");
-    *ret = type->nresult ? js_number((double)result) : js_undefined();
-    return JS_OK;
+                              "invalid WebAssembly function");
+    if (param_count > 16) {
+        types = (uint32_t *)calloc(param_count, sizeof(*types));
+        args = (struct KwasmVal *)calloc(param_count, sizeof(*args));
+        if (!types || !args) {
+            free(types == small_types ? 0 : types);
+            free(args == small_args ? 0 : args);
+            return js_throw_error(ctx, JS_ERR_ERROR, "out of memory");
+        }
+        if (kwasm_module_func_sig(call->owner->modref->module, call->func,
+                                  types, param_count, &param_count,
+                                  &result_type, &has_result) != 0) {
+            free(types);
+            free(args);
+            return js_throw_error(ctx, JS_ERR_ERROR,
+                                  "invalid WebAssembly function");
+        }
+    }
+    for (i = 0; i < param_count; i++) {
+        js_value v = (int)i < argc ? argv[i] : js_undefined();
+        if (wasm_js_to_val(ctx, v, types[i], &args[i]) != JS_OK) {
+            if (types != small_types) free(types);
+            if (args != small_args) free(args);
+            return JS_THROW;
+        }
+    }
+    err[0] = 0;
+    if (kwasm_instance_call(call->owner->inst, call->func, args,
+                            param_count, &result, &has_ret,
+                            WASM_FUEL_DEFAULT, err, sizeof(err)) != 0) {
+        if (types != small_types) free(types);
+        if (args != small_args) free(args);
+        if (ctx->has_exception)
+            return JS_THROW;
+        return js_throw_error(ctx, JS_ERR_ERROR, "WebAssembly: %s",
+                              err[0] ? err : "execution trapped");
+    }
+    if (types != small_types) free(types);
+    if (args != small_args) free(args);
+    if (!has_result || !has_ret) {
+        *ret = js_undefined();
+        return JS_OK;
+    }
+    return wasm_val_to_js(ctx, result, ret);
 }
 
-static int wasm_wrap_module(js_ctx *ctx, struct wasm_module *m, js_value *ret)
+static int wasm_wrap_module(js_ctx *ctx, struct wasm_module_ref *ref,
+                            js_value *ret)
 {
-    js_object *o = js_new_host(ctx, m, WASM_MODULE_TAG,
+    js_object *o = js_new_host(ctx, ref, WASM_MODULE_TAG,
                                ctx->proto[P_WASM_MODULE]);
-    if (!o) return JS_THROW;
+
+    if (!o)
+        return JS_THROW;
     *ret = js_object_value(o);
     return JS_OK;
 }
 
-static int wasm_module_ctor(js_ctx *ctx, js_value t, int argc,
-                            js_value *argv, js_value *ret)
+static int wasm_make_instance(js_ctx *ctx, struct wasm_module_ref *ref,
+                              js_value import_object, js_value *ret)
 {
-    struct wasm_module *m;
-    (void)t;
-
-    if (argc < 1)
-        return js_throw_error(ctx, JS_ERR_TYPE,
-                              "WebAssembly.Module requires bytes");
-    m = wasm_compile_value(ctx, argv[0]);
-    return m ? wasm_wrap_module(ctx, m, ret) : JS_THROW;
-}
-
-static int wasm_make_instance(js_ctx *ctx, struct wasm_module *m,
-                              js_value *ret)
-{
+    struct wasm_instance_host *host;
     js_object *instance, *exports;
     js_value iv, ev;
-    uint32_t i;
+    char err[160];
+    uint32_t export_count, i;
 
-    instance = js_new_host(ctx, m, WASM_INSTANCE_TAG,
+    host = (struct wasm_instance_host *)calloc(1, sizeof(*host));
+    if (!host)
+        return js_throw_error(ctx, JS_ERR_ERROR, "out of memory");
+    host->ctx = ctx;
+    host->refs = 1;
+    host->modref = ref;
+    ref->refs++;
+    if (wasm_prepare_imports(ctx, host, import_object) != JS_OK) {
+        wasm_instance_host_release(host);
+        return JS_THROW;
+    }
+    err[0] = 0;
+    host->inst = kwasm_instance_new(ref->module, wasm_host_bridge, host,
+                                    WASM_FUEL_DEFAULT, err, sizeof(err));
+    if (!host->inst) {
+        js_throw_error(ctx, JS_ERR_ERROR, "WebAssembly: %s",
+                       err[0] ? err : "instantiation failed");
+        wasm_instance_host_release(host);
+        return JS_THROW;
+    }
+    instance = js_new_host(ctx, host, WASM_INSTANCE_TAG,
                            ctx->proto[P_WASM_INSTANCE]);
     exports = js_new_object(ctx);
-    if (!instance || !exports)
+    if (!instance || !exports) {
+        wasm_instance_host_release(host);
         return JS_THROW;
+    }
     iv = js_object_value(instance);
     ev = js_object_value(exports);
-    for (i = 0; i < m->nexports; i++) {
-        struct wasm_callable *call = (struct wasm_callable *)
-            js_alloc(ctx, sizeof(*call));
-        js_object *host;
-        js_value fn, hostv;
+    export_count = kwasm_module_export_count(ref->module);
+    for (i = 0; i < export_count; i++) {
+        char name[256];
+        uint32_t kind = 0, index = 0;
+        js_value value = js_undefined();
 
-        if (!call)
-            return JS_THROW;
-        call->module = m;
-        call->func = m->exports[i].func;
-        host = js_new_host(ctx, call, WASM_CALL_TAG, ctx->proto[P_OBJECT]);
-        if (!host)
-            return JS_THROW;
-        hostv = js_object_value(host);
-        if (bound_native(ctx, hostv, wasm_invoke, m->exports[i].name,
-                         0, 0, &fn) != JS_OK ||
-            js_set(ctx, ev, m->exports[i].name, fn) != JS_OK)
+        if (kwasm_module_export_info(ref->module, i, name, sizeof(name),
+                                     &kind, &index) != 0)
+            continue;
+        if (kind == KWASM_EXPORT_FUNC) {
+            struct wasm_callable *call =
+                (struct wasm_callable *)calloc(1, sizeof(*call));
+            js_object *host_object;
+            js_value host_value, fn;
+
+            if (!call)
+                return JS_THROW;
+            wasm_instance_host_retain(host);
+            call->owner = host;
+            call->func = index;
+            host_object = js_new_host(ctx, call, WASM_CALL_TAG,
+                                      ctx->proto[P_OBJECT]);
+            if (!host_object) {
+                wasm_instance_host_release(host);
+                free(call);
+                return JS_THROW;
+            }
+            host_value = js_object_value(host_object);
+            if (bound_native(ctx, host_value, wasm_invoke, name, 0, 0,
+                             &fn) != JS_OK)
+                return JS_THROW;
+            value = fn;
+        } else if (kind == KWASM_EXPORT_MEMORY) {
+            js_object *memory = wasm_wrap_memory(ctx, host);
+            if (!memory)
+                return JS_THROW;
+            value = js_object_value(memory);
+        } else if (kind == KWASM_EXPORT_GLOBAL) {
+            js_object *global = wasm_wrap_global(ctx, host, index);
+            if (!global)
+                return JS_THROW;
+            value = js_object_value(global);
+        } else {
+            continue;
+        }
+        if (js_set(ctx, ev, name, value) != JS_OK)
             return JS_THROW;
     }
     if (js_set(ctx, iv, "exports", ev) != JS_OK)
@@ -8914,36 +9411,54 @@ static int wasm_make_instance(js_ctx *ctx, struct wasm_module *m,
     return JS_OK;
 }
 
+static int wasm_module_ctor(js_ctx *ctx, js_value t, int argc,
+                            js_value *argv, js_value *ret)
+{
+    struct wasm_module_ref *ref;
+    (void)t;
+
+    if (argc < 1)
+        return js_throw_error(ctx, JS_ERR_TYPE,
+                              "WebAssembly.Module requires bytes");
+    ref = wasm_compile_value(ctx, argv[0]);
+    return ref ? wasm_wrap_module(ctx, ref, ret) : JS_THROW;
+}
+
 static int wasm_instance_ctor(js_ctx *ctx, js_value t, int argc,
                               js_value *argv, js_value *ret)
 {
-    struct wasm_module *m;
+    struct wasm_module_ref *ref;
+    js_value imports = arg(argc, argv, 1);
     (void)t;
 
     if (argc < 1 ||
-        !(m = (struct wasm_module *)js_host_ptr(argv[0], WASM_MODULE_TAG)))
+        !(ref = (struct wasm_module_ref *)js_host_ptr(argv[0],
+                                                       WASM_MODULE_TAG)))
         return js_throw_error(ctx, JS_ERR_TYPE,
                               "WebAssembly.Instance requires a Module");
-    return wasm_make_instance(ctx, m, ret);
+    return wasm_make_instance(ctx, ref, imports, ret);
 }
 
 static int wasm_validate(js_ctx *ctx, js_value t, int argc,
                          js_value *argv, js_value *ret)
 {
-    struct wasm_module *m;
+    uint8_t *bytes;
+    unsigned long len;
+    int valid = 0;
     (void)t;
 
     if (argc < 1) {
         *ret = js_bool(0);
         return JS_OK;
     }
-    m = wasm_compile_value(ctx, argv[0]);
-    if (!m) {
+    if (wasm_source(ctx, argv[0], &bytes, &len) != JS_OK) {
         if (ctx->fatal)
             return JS_THROW;
         js_clear_exception(ctx);
+    } else {
+        valid = kwasm_validate(bytes, len) != 0;
     }
-    *ret = js_bool(m != 0);
+    *ret = js_bool(valid);
     return JS_OK;
 }
 
@@ -8965,26 +9480,27 @@ static int wasm_compile_async(js_ctx *ctx, js_value t, int argc,
 static int wasm_instantiate_async(js_ctx *ctx, js_value t, int argc,
                                   js_value *argv, js_value *ret)
 {
-    struct wasm_module *m;
-    js_value module, instance, result, reason;
+    struct wasm_module_ref *ref = 0;
+    js_value module = js_undefined(), instance, result, reason;
+    js_value imports = arg(argc, argv, 1);
     int supplied_module;
     (void)t;
 
     if (argc < 1)
         return js_throw_error(ctx, JS_ERR_TYPE,
                               "WebAssembly.instantiate requires bytes");
-    m = (struct wasm_module *)js_host_ptr(argv[0], WASM_MODULE_TAG);
-    supplied_module = m != 0;
-    if (!m) {
-        m = wasm_compile_value(ctx, argv[0]);
-        if (!m)
+    ref = (struct wasm_module_ref *)js_host_ptr(argv[0], WASM_MODULE_TAG);
+    supplied_module = ref != 0;
+    if (!ref) {
+        ref = wasm_compile_value(ctx, argv[0]);
+        if (!ref)
             goto reject;
-        if (wasm_wrap_module(ctx, m, &module) != JS_OK)
+        if (wasm_wrap_module(ctx, ref, &module) != JS_OK)
             goto reject;
     } else {
         module = argv[0];
     }
-    if (wasm_make_instance(ctx, m, &instance) != JS_OK)
+    if (wasm_make_instance(ctx, ref, imports, &instance) != JS_OK)
         goto reject;
     if (supplied_module) {
         result = instance;
@@ -9006,6 +9522,370 @@ reject:
     js_clear_exception(ctx);
     return promise_static_reject(ctx, js_undefined(), 1, &reason, ret);
 }
+
+
+/* ================================================================== */
+/* Object.groupBy and String.prototype.matchAll                        */
+/* ================================================================== */
+
+static int bi_object_groupby(js_ctx *ctx, js_value t, int argc,
+                             js_value *argv, js_value *ret)
+{
+    js_object *items, *out;
+    unsigned long n = 0, i;
+    (void)t;
+
+    if (argc < 2 || !js_is_function(argv[1]))
+        return js_throw_error(ctx, JS_ERR_TYPE,
+                              "Object.groupBy requires a callback");
+    if (argc < 1 ||
+        promise_iterable_to_array(ctx, argv[0], "Object.groupBy",
+                                  &items, &n) != JS_OK)
+        return JS_THROW;
+    out = js_new_object(ctx);
+    if (!out)
+        return JS_THROW;
+    for (i = 0; i < n; i++) {
+        js_value item, keyv, group, args[2];
+        js_prop *existing;
+
+        if (aget(ctx, items, i, &item) != JS_OK)
+            return JS_THROW;
+        args[0] = item;
+        args[1] = js_number((double)i);
+        if (js_call(ctx, argv[1], js_undefined(), 2, args, &keyv) != JS_OK ||
+            js_to_string(ctx, keyv, &keyv) != JS_OK)
+            return JS_THROW;
+        existing = js_own_prop(out, keyv.u.str);
+        if (existing && existing->value.type == JS_OBJECT &&
+            existing->value.u.obj->cls == JS_CLASS_ARRAY) {
+            group = existing->value;
+        } else {
+            group = js_object_value(js_new_array(ctx));
+            if (!js_is_object(group) ||
+                js_obj_put(ctx, out, keyv.u.str, group) != JS_OK)
+                return JS_THROW;
+        }
+        if (js_array_push(ctx, group.u.obj, item) != JS_OK)
+            return JS_THROW;
+    }
+    *ret = js_object_value(out);
+    return JS_OK;
+}
+
+static int bi_string_matchall(js_ctx *ctx, js_value t, int argc,
+                              js_value *argv, js_value *ret)
+{
+    js_string *s, *flags;
+    js_object *ro, *out;
+    js_regexp *re;
+    long start = 0;
+    unsigned long nmatch = 0;
+
+    if (this_string(ctx, t, &s) != JS_OK)
+        return JS_THROW;
+    if (argc < 1)
+        return js_throw_error(ctx, JS_ERR_TYPE,
+                              "matchAll requires a regular expression");
+    if (argv[0].type == JS_OBJECT && argv[0].u.obj->cls == JS_CLASS_REGEXP) {
+        ro = argv[0].u.obj;
+        re = ro->re;
+        if (!re || !re->global)
+            return js_throw_error(ctx, JS_ERR_TYPE,
+                                  "matchAll requires a global RegExp");
+    } else {
+        js_value pattern;
+        js_string *source = ctx->s_empty;
+        if (argv[0].type != JS_UNDEFINED) {
+            if (js_to_string(ctx, argv[0], &pattern) != JS_OK)
+                return JS_THROW;
+            source = pattern.u.str;
+        }
+        flags = js_str_intern(ctx, "g", 1);
+        if (!flags)
+            return JS_THROW;
+        re = js_regexp_compile(ctx, source, flags);
+        if (!re)
+            return JS_THROW;
+    }
+    out = js_new_array(ctx);
+    if (!out)
+        return JS_THROW;
+    while (start <= (long)s->len && nmatch < 65535) {
+        long caps[RE_CAPSLOTS];
+        js_value one;
+        int r = js_regexp_exec_raw(ctx, re, s->data, (long)s->len,
+                                   start, caps);
+        if (r < 0)
+            return JS_THROW;
+        if (!r)
+            break;
+        if (match_result(ctx, s, caps, re->ngroups, &one) != JS_OK ||
+            js_array_push(ctx, out, one) != JS_OK)
+            return JS_THROW;
+        nmatch++;
+        start = caps[1];
+        if (caps[1] == caps[0])
+            start++;
+    }
+    *ret = js_object_value(out);
+    return JS_OK;
+}
+
+/* ================================================================== */
+/* Proxy and Reflect                                                   */
+/* ================================================================== */
+
+static int proxy_validate_args(js_ctx *ctx, js_value target, js_value handler)
+{
+    if (target.type != JS_OBJECT || handler.type != JS_OBJECT)
+        return js_throw_error(ctx, JS_ERR_TYPE,
+                              "Proxy target and handler must be objects");
+    return JS_OK;
+}
+
+static js_object *proxy_new(js_ctx *ctx, js_value target, js_value handler)
+{
+    js_object *p = js_obj_alloc(ctx, JS_CLASS_PROXY, ctx->proto[P_PROXY]);
+
+    if (!p)
+        return 0;
+    p->proxy_target = target.u.obj;
+    p->proxy_handler = handler.u.obj;
+    p->proxy_revoked = 0;
+    return p;
+}
+
+static int bi_proxy_ctor(js_ctx *ctx, js_value t, int argc,
+                         js_value *argv, js_value *ret)
+{
+    js_object *p;
+    (void)t;
+
+    if (!ctx->new_target)
+        return js_throw_error(ctx, JS_ERR_TYPE,
+                              "Proxy constructor requires new");
+    if (argc < 2 || proxy_validate_args(ctx, argv[0], argv[1]) != JS_OK)
+        return JS_THROW;
+    p = proxy_new(ctx, argv[0], argv[1]);
+    if (!p)
+        return JS_THROW;
+    *ret = js_object_value(p);
+    return JS_OK;
+}
+
+static int bi_proxy_revoke(js_ctx *ctx, js_value t, int argc,
+                           js_value *argv, js_value *ret)
+{
+    (void)ctx; (void)argc; (void)argv;
+    if (t.type == JS_OBJECT && t.u.obj->cls == JS_CLASS_PROXY)
+        t.u.obj->proxy_revoked = 1;
+    *ret = js_undefined();
+    return JS_OK;
+}
+
+static int bi_proxy_revocable(js_ctx *ctx, js_value t, int argc,
+                              js_value *argv, js_value *ret)
+{
+    js_object *p, *out;
+    js_value pv, revoke;
+    (void)t;
+
+    if (argc < 2 || proxy_validate_args(ctx, argv[0], argv[1]) != JS_OK)
+        return JS_THROW;
+    p = proxy_new(ctx, argv[0], argv[1]);
+    out = js_new_object(ctx);
+    if (!p || !out)
+        return JS_THROW;
+    pv = js_object_value(p);
+    if (bound_native(ctx, pv, bi_proxy_revoke, "revoke", 0, 0,
+                     &revoke) != JS_OK ||
+        js_define_enum(ctx, out, "proxy", pv) != JS_OK ||
+        js_define_enum(ctx, out, "revoke", revoke) != JS_OK)
+        return JS_THROW;
+    *ret = js_object_value(out);
+    return JS_OK;
+}
+
+static int reflect_target(js_ctx *ctx, js_value v, js_object **out)
+{
+    if (v.type != JS_OBJECT)
+        return js_throw_error(ctx, JS_ERR_TYPE,
+                              "Reflect target must be an object");
+    *out = v.u.obj;
+    return JS_OK;
+}
+
+
+static int bi_reflect_get(js_ctx *ctx, js_value t, int argc,
+                          js_value *argv, js_value *ret)
+{
+    js_object *o;
+    js_string *k;
+    int is_sym = 0;
+    js_value receiver;
+    (void)t;
+    if (reflect_target(ctx, arg(argc, argv, 0), &o) != JS_OK ||
+        js_to_propkey(ctx, arg(argc, argv, 1), &k, &is_sym) != JS_OK)
+        return JS_THROW;
+    receiver = argc > 2 ? argv[2] : argv[0];
+    return js_obj_get_key(ctx, o, k, is_sym, receiver, ret);
+}
+
+static int bi_reflect_set(js_ctx *ctx, js_value t, int argc,
+                          js_value *argv, js_value *ret)
+{
+    js_object *o;
+    js_string *k;
+    int is_sym = 0;
+    (void)t;
+    if (reflect_target(ctx, arg(argc, argv, 0), &o) != JS_OK ||
+        js_to_propkey(ctx, arg(argc, argv, 1), &k, &is_sym) != JS_OK)
+        return JS_THROW;
+    {
+        js_value receiver = argc > 3 ? argv[3] : argv[0];
+        if (receiver.type != JS_OBJECT)
+            return js_throw_error(ctx, JS_ERR_TYPE,
+                                  "Reflect.set receiver must be an object");
+        if (js_obj_put_key_receiver(ctx, o, k, is_sym, arg(argc, argv, 2),
+                                    receiver) != JS_OK)
+            return JS_THROW;
+    }
+    *ret = js_bool(1);
+    return JS_OK;
+}
+
+static int bi_reflect_has(js_ctx *ctx, js_value t, int argc,
+                          js_value *argv, js_value *ret)
+{
+    js_object *o;
+    js_string *k;
+    int is_sym = 0, has = 0;
+    (void)t;
+    if (reflect_target(ctx, arg(argc, argv, 0), &o) != JS_OK ||
+        js_to_propkey(ctx, arg(argc, argv, 1), &k, &is_sym) != JS_OK ||
+        js_obj_has_key_status(ctx, o, k, is_sym, &has) != JS_OK)
+        return JS_THROW;
+    *ret = js_bool(has);
+    return JS_OK;
+}
+
+static int bi_reflect_delete(js_ctx *ctx, js_value t, int argc,
+                             js_value *argv, js_value *ret)
+{
+    js_object *o;
+    js_string *k;
+    int is_sym = 0, deleted = 0;
+    (void)t;
+    if (reflect_target(ctx, arg(argc, argv, 0), &o) != JS_OK ||
+        js_to_propkey(ctx, arg(argc, argv, 1), &k, &is_sym) != JS_OK ||
+        js_obj_delete_key_status(ctx, o, k, is_sym, &deleted) != JS_OK)
+        return JS_THROW;
+    *ret = js_bool(deleted);
+    return JS_OK;
+}
+
+static int reflect_args(js_ctx *ctx, js_value list, int *out_argc,
+                        js_value **out_args)
+{
+    unsigned long n = 0, i;
+    js_value *args;
+
+    *out_argc = 0;
+    *out_args = 0;
+    if (list.type == JS_UNDEFINED || list.type == JS_NULL)
+        return JS_OK;
+    if (list.type != JS_OBJECT)
+        return js_throw_error(ctx, JS_ERR_TYPE,
+                              "Reflect argument list must be an object");
+    if (alen(ctx, list.u.obj, &n) != JS_OK)
+        return JS_THROW;
+    if (n > JS_MAXARGS || ctx->argsp + n > JS_ARGSTACK)
+        return js_throw_error(ctx, JS_ERR_RANGE,
+                              "too many Reflect arguments");
+    args = ctx->argstack + ctx->argsp;
+    ctx->argsp += (uint32_t)n;
+    for (i = 0; i < n; i++) {
+        if (aget(ctx, list.u.obj, i, &args[i]) != JS_OK) {
+            ctx->argsp -= (uint32_t)n;
+            return JS_THROW;
+        }
+    }
+    *out_argc = (int)n;
+    *out_args = args;
+    return JS_OK;
+}
+
+static int bi_reflect_apply(js_ctx *ctx, js_value t, int argc,
+                            js_value *argv, js_value *ret)
+{
+    js_value *args;
+    int n, r;
+    (void)t;
+    if (!js_is_function(arg(argc, argv, 0)))
+        return js_throw_error(ctx, JS_ERR_TYPE,
+                              "Reflect.apply target is not callable");
+    if (reflect_args(ctx, arg(argc, argv, 2), &n, &args) != JS_OK)
+        return JS_THROW;
+    r = js_call(ctx, argv[0], arg(argc, argv, 1), n, args, ret);
+    ctx->argsp -= (uint32_t)n;
+    return r;
+}
+
+static int bi_reflect_construct(js_ctx *ctx, js_value t, int argc,
+                                js_value *argv, js_value *ret)
+{
+    js_value *args;
+    int n, r;
+    (void)t;
+    if (!js_is_function(arg(argc, argv, 0)))
+        return js_throw_error(ctx, JS_ERR_TYPE,
+                              "Reflect.construct target is not callable");
+    if (reflect_args(ctx, arg(argc, argv, 1), &n, &args) != JS_OK)
+        return JS_THROW;
+    r = js_construct_with_target(ctx, argv[0], n, args, 0, ret);
+    ctx->argsp -= (uint32_t)n;
+    return r;
+}
+
+static int bi_reflect_ownkeys(js_ctx *ctx, js_value t, int argc,
+                              js_value *argv, js_value *ret)
+{
+    (void)t;
+    return own_names(ctx, arg(argc, argv, 0), 0, ret);
+}
+
+static int bi_reflect_setproto(js_ctx *ctx, js_value t, int argc,
+                               js_value *argv, js_value *ret)
+{
+    js_object *target;
+    js_value ignored;
+    if (reflect_target(ctx, arg(argc, argv, 0), &target) != JS_OK)
+        return JS_THROW;
+    (void)target;
+    if (bi_object_setproto(ctx, t, argc, argv, &ignored) != JS_OK)
+        return JS_THROW;
+    *ret = js_bool(1);
+    return JS_OK;
+}
+
+static int bi_reflect_defineprop(js_ctx *ctx, js_value t, int argc,
+                                 js_value *argv, js_value *ret)
+{
+    js_value o = arg(argc, argv, 0);
+    js_string *k;
+    int is_sym = 0;
+    (void)t;
+    if (o.type != JS_OBJECT)
+        return js_throw_error(ctx, JS_ERR_TYPE,
+                              "Reflect.defineProperty target must be an object");
+    if (js_to_propkey(ctx, arg(argc, argv, 1), &k, &is_sym) != JS_OK ||
+        define_one(ctx, o.u.obj, k, is_sym, arg(argc, argv, 2)) != JS_OK)
+        return JS_THROW;
+    *ret = js_bool(1);
+    return JS_OK;
+}
+
 
 /* ================================================================== */
 /* Bootstrap                                                           */
@@ -9043,6 +9923,13 @@ int js_init_builtins(js_ctx *ctx)
 
     ctx->argstack = (js_value *)js_alloc(ctx, JS_ARGSTACK * sizeof(js_value));
     if (!ctx->argstack)
+        return 0;
+    if (js_host_finalizer(ctx, WASM_MODULE_TAG, wasm_module_finalizer) != 0 ||
+        js_host_finalizer(ctx, WASM_INSTANCE_TAG,
+                          wasm_instance_finalizer) != 0 ||
+        js_host_finalizer(ctx, WASM_CALL_TAG, wasm_call_finalizer) != 0 ||
+        js_host_finalizer(ctx, WASM_MEMORY_TAG, wasm_memory_finalizer) != 0 ||
+        js_host_finalizer(ctx, WASM_GLOBAL_TAG, wasm_global_finalizer) != 0)
         return 0;
 
 #define INTERN(field, text) \
@@ -9112,8 +9999,12 @@ int js_init_builtins(js_ctx *ctx)
     }
     for (i = P_TYPEERROR; i <= P_URIERROR; i++)
         ctx->proto[i]->proto = ctx->proto[P_ERROR];
+    ctx->proto[P_AGGREGATEERROR]->proto = ctx->proto[P_ERROR];
     for (i = P_INT8ARRAY; i <= P_FLOAT64ARRAY; i++)
         ctx->proto[i]->proto = ctx->proto[P_TYPEDARRAY];
+    ctx->proto[P_GENERATOR] = js_obj_alloc(ctx, JS_CLASS_OBJECT,
+                                           ctx->proto[P_OBJECT]);
+    if (!ctx->proto[P_GENERATOR]) return 0;
 
     /* ---- Symbol (registered early so prototypes can use well-known symbols) ---- */
     ctx->sym_registry = js_obj_alloc(ctx, JS_CLASS_OBJECT, 0);
@@ -9150,6 +10041,22 @@ int js_init_builtins(js_ctx *ctx)
         }
     }
 
+    /* ---- Generator prototype (shared by objects from every function*) ---- */
+    p = ctx->proto[P_GENERATOR];
+    DEFN(p, "next", bi_generator_next, 1);
+    DEFN(p, "return", bi_generator_return, 1);
+    DEFN(p, "throw", bi_generator_throw, 1);
+    {
+        js_object *self = js_new_native(ctx, bi_iter_self, "[Symbol.iterator]", 0);
+        if (!self ||
+            js_define_symbol_prop(ctx, p, ctx->sym_iterator,
+                                  js_object_value(self), JS_P_HIDDEN) != JS_OK ||
+            js_define_symbol_prop(ctx, p, ctx->sym_tostringtag,
+                                  js_mkcstring(ctx, "Generator"),
+                                  JS_P_CONFIG) != JS_OK)
+            return 0;
+    }
+
     /* ---- Object ---- */
     p = ctx->proto[P_OBJECT];
     DEFN(p, "toString", bi_obj_tostring, 0);
@@ -9167,6 +10074,7 @@ int js_init_builtins(js_ctx *ctx)
     DEFN(ctx->ctor_object, "assign", bi_object_assign, 2);
     DEFN(ctx->ctor_object, "is", bi_object_is, 2);
     DEFN(ctx->ctor_object, "hasOwn", bi_object_hasown, 2);
+    DEFN(ctx->ctor_object, "groupBy", bi_object_groupby, 2);
     DEFN(ctx->ctor_object, "getOwnPropertyNames", bi_object_names, 1);
     DEFN(ctx->ctor_object, "getOwnPropertySymbols", bi_object_getsyms, 1);
     DEFN(ctx->ctor_object, "getPrototypeOf", bi_object_getproto, 1);
@@ -9277,6 +10185,7 @@ int js_init_builtins(js_ctx *ctx)
     DEFN(p, "replace", bi_string_replace, 2);
     DEFN(p, "replaceAll", bi_string_replaceall, 2);
     DEFN(p, "match", bi_string_match, 1);
+    DEFN(p, "matchAll", bi_string_matchall, 1);
     DEFN(p, "search", bi_string_search, 1);
     {
         js_object *str_iter = js_new_native(ctx, bi_string_iterator,
@@ -9340,6 +10249,15 @@ int js_init_builtins(js_ctx *ctx)
         if (!c) return 0;
     }
 
+    {
+        js_object *ep = ctx->proto[P_AGGREGATEERROR];
+        ep->cls = JS_CLASS_ERROR;
+        DEFV(ep, "name", js_mkcstring(ctx, "AggregateError"));
+        DEFV(ep, "message", js_string_value(ctx->s_empty));
+        if (!mkctor(ctx, bi_aggregate_error_ctor, "AggregateError", 2, ep))
+            return 0;
+    }
+
     /* ---- Date ---- */
     p = ctx->proto[P_DATE];
     DEFN(p, "getTime", bi_date_gettime, 0);
@@ -9401,6 +10319,8 @@ int js_init_builtins(js_ctx *ctx)
         DEFN(promise_ctor_obj, "resolve", promise_static_resolve, 1);
         DEFN(promise_ctor_obj, "reject", promise_static_reject, 1);
         DEFN(promise_ctor_obj, "all", promise_static_all, 1);
+        DEFN(promise_ctor_obj, "allSettled", promise_static_allsettled, 1);
+        DEFN(promise_ctor_obj, "any", promise_static_any, 1);
         DEFN(promise_ctor_obj, "race", promise_static_race, 1);
     }
 
@@ -9621,8 +10541,14 @@ int js_init_builtins(js_ctx *ctx)
                                   ctx->s_constructor, JS_P_HIDDEN);
         if (!constructor) return 0;
         constructor->value = js_object_value(instance_ctor_obj);
+        js_object *memory_ctor_obj =
+            js_new_native(ctx, wasm_memory_ctor, "Memory", 1);
+        if (!memory_ctor_obj)
+            return 0;
+        memory_ctor_obj->fn->ctor_kind = JS_CTOR_NATIVE;
         DEFV(w, "Module", js_object_value(module_ctor_obj));
         DEFV(w, "Instance", js_object_value(instance_ctor_obj));
+        DEFV(w, "Memory", js_object_value(memory_ctor_obj));
         DEFN(w, "validate", wasm_validate, 1);
         DEFN(w, "compile", wasm_compile_async, 1);
         DEFN(w, "instantiate", wasm_instantiate_async, 2);
@@ -9711,5 +10637,33 @@ int js_init_builtins(js_ctx *ctx)
     DEFN(g, "eval", bi_eval, 1);
     DEFN(g, "structuredClone", bi_structured_clone, 1);
     DEFV(g, "globalThis", js_object_value(g));
+
+    /* ---- Proxy ---- */
+    {
+        js_object *proxy_ctor_obj =
+            mkctor(ctx, bi_proxy_ctor, "Proxy", 2, ctx->proto[P_PROXY]);
+        if (!proxy_ctor_obj)
+            return 0;
+        DEFN(proxy_ctor_obj, "revocable", bi_proxy_revocable, 2);
+    }
+
+    /* ---- Reflect ---- */
+    {
+        js_object *r = js_obj_alloc(ctx, JS_CLASS_OBJECT, ctx->proto[P_OBJECT]);
+        if (!r) return 0;
+        DEFN(r, "get", bi_reflect_get, 2);
+        DEFN(r, "set", bi_reflect_set, 3);
+        DEFN(r, "has", bi_reflect_has, 2);
+        DEFN(r, "deleteProperty", bi_reflect_delete, 2);
+        DEFN(r, "apply", bi_reflect_apply, 3);
+        DEFN(r, "construct", bi_reflect_construct, 2);
+        DEFN(r, "ownKeys", bi_reflect_ownkeys, 1);
+        DEFN(r, "getPrototypeOf", bi_object_getproto, 1);
+        DEFN(r, "setPrototypeOf", bi_reflect_setproto, 2);
+        DEFN(r, "defineProperty", bi_reflect_defineprop, 3);
+        DEFN(r, "getOwnPropertyDescriptor", bi_object_getdesc, 2);
+        DEFV(g, "Reflect", js_object_value(r));
+    }
+
     return 1;
 }

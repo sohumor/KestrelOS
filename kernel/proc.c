@@ -15,6 +15,7 @@
 #include "spinlock.h"
 #include "flight.h"
 #include "mission.h"
+#include "slipstream.h"
 
 bool sched_active;
 
@@ -422,6 +423,7 @@ void task_exit(int code)
     /* Before the address space goes away: the compositor clears its own
      * PTEs and returns the pixel frames itself. */
     wm_cleanup_task(current->pid);
+    slipstream_on_task_exit(current->pid);
 
     /* Nothing else references these handles, and the task struct itself is
      * about to be freed — a ring-3 fault must not leak them. */

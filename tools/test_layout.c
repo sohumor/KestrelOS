@@ -76,6 +76,9 @@ void css_style_initial(struct computed_style *cs)
     cs->color_scheme = CSS_COLORSCHEME_NORMAL;
     cs->font_weight = 400;
     cs->opacity = 1000;
+    cs->filter_brightness = 100;
+    cs->filter_contrast = 100;
+    cs->filter_opacity = 100;
     cs->font_size = 16;
     cs->z_auto = 1;
     cs->flex_shrink = 1000;
@@ -240,6 +243,23 @@ static struct computed_style *st_block(struct tctx *t)
     struct computed_style *cs = st(t);
 
     cs->display = CSS_DISPLAY_BLOCK;
+    return cs;
+}
+
+/* Allocate an element style plus the contiguous pseudo-element slots used
+ * by style.c. Only the base pointer is pooled, because one free() releases
+ * the whole allocation. */
+static struct computed_style *st_with_pseudos(struct tctx *t)
+{
+    struct computed_style *cs = calloc(3, sizeof(*cs));
+    int i;
+
+    for (i = 0; i < 3; i++)
+        css_style_initial(cs + i);
+    cs->display = CSS_DISPLAY_BLOCK;
+    cs->pseudo_mask = CSS_PM_BEFORE | CSS_PM_AFTER;
+    if (t->npool < POOL_MAX)
+        t->pool[t->npool++] = cs;
     return cs;
 }
 
@@ -411,6 +431,14 @@ static struct lay_box *nth_text(struct lay_box *b, int idx)
         if (n == b) return 0;
         n = n->next;
     }
+}
+
+static int text_is(const struct lay_box *b, const char *s)
+{
+    size_t n = strlen(s);
+
+    return b && b->kind == LAY_BOX_TEXT && b->text_len == n &&
+           b->text && memcmp(b->text, s, n) == 0;
 }
 
 /* ================================================================== *
@@ -2224,7 +2252,89 @@ static void test_inline_block(void)
 }
 
 /* ================================================================== *
- * 10  painting
+ * 10  generated content
+ * ================================================================== */
+
+static struct paint_target mk_target(int w, int h);
+static long count_color(const struct paint_target *t, uint32_t c);
+
+static void test_generated_content(void)
+{
+    struct tctx *t = tnew();
+    struct computed_style *cs = st_with_pseudos(t);
+    struct computed_style *before, *after;
+    struct dom_node *d;
+    struct lay_document *L;
+    struct lay_box *b, *t0, *t1, *t2;
+    struct paint_target tg;
+    struct paint_opts o;
+
+    GROUP("generated content: order, paint, none and restyle");
+
+    before = (struct computed_style *)css_pseudo_style(cs, CSS_PE_BEFORE);
+    after = (struct computed_style *)css_pseudo_style(cs, CSS_PE_AFTER);
+    before->content_kind = CSS_CONTENT_STRING;
+    before->content = "[";
+    before->color = CSS_RGB(0xFF, 0, 0);
+    after->content_kind = CSS_CONTENT_STRING;
+    after->content = "]";
+    after->color = CSS_RGB(0, 0x80, 0);
+    cs->color = CSS_RGB(0, 0, 0);
+
+    d = el(t, 0, "div", cs);
+    txt(t, d, "M");
+    L = run(t, d, 200, 60);
+    b = box_nth(L, d, 0);
+    t0 = nth_text(b, 0);
+    t1 = nth_text(b, 1);
+    t2 = nth_text(b, 2);
+
+    CHECK(text_is(t0, "["));
+    CHECK(text_is(t1, "M"));
+    CHECK(text_is(t2, "]"));
+    CHECK_EQ(count_lines(b), 1);
+    CHECK(t0->x < t1->x);
+    CHECK(t1->x < t2->x);
+    CHECK_EQ(t0->w, 8);
+    CHECK_EQ(t1->w, 8);
+    CHECK_EQ(t2->w, 8);
+    CHECK(t0->node == d && t2->node == d);
+
+    tg = mk_target(200, 60);
+    paint_opts_init(&o);
+    o.canvas = CSS_RGB(0xFF, 0xFF, 0xFF);
+    lay_paint(L, &tg, lay_mkrect(0, 0, 200, 60), &o, 0);
+    CHECK(count_color(&tg, 0xFF0000) > 0);   /* ::before glyph ink */
+    CHECK(count_color(&tg, 0x000000) > 0);   /* originating text ink */
+    CHECK(count_color(&tg, 0x008000) > 0);   /* ::after glyph ink */
+    free(tg.px);
+    lay_free(L);
+
+    /* content:none and display:none suppress generated text on a rebuild. */
+    before->content_kind = CSS_CONTENT_NONE;
+    after->display = CSS_DISPLAY_NONE;
+    L = run(t, d, 200, 60);
+    b = box_nth(L, d, 0);
+    CHECK(text_is(nth_text(b, 0), "M"));
+    CHECK(nth_text(b, 1) == 0);
+    lay_free(L);
+
+    /* Changing the computed pseudo styles and rerunning layout is the
+     * layout-side half of dynamic restyle: generated boxes are rebuilt from
+     * the current values rather than cached in the DOM or old box tree. */
+    before->content_kind = CSS_CONTENT_STRING;
+    after->display = CSS_DISPLAY_INLINE;
+    L = run(t, d, 200, 60);
+    b = box_nth(L, d, 0);
+    CHECK(text_is(nth_text(b, 0), "["));
+    CHECK(text_is(nth_text(b, 1), "M"));
+    CHECK(text_is(nth_text(b, 2), "]"));
+    lay_free(L);
+    tfree(t);
+}
+
+/* ================================================================== *
+ * 11  painting
  * ================================================================== */
 
 static struct paint_target mk_target(int w, int h)
@@ -2437,6 +2547,84 @@ static void test_paint_basics(void)
     tfree(t);
 }
 
+static void test_paint_radial_and_filter(void)
+{
+    struct tctx *t = tnew();
+    struct computed_style *rad = st_block(t), *inv = st_block(t);
+    struct computed_style *gray = st_block(t);
+    struct dom_node *d;
+    struct lay_document *L;
+    struct paint_target tg = mk_target(120, 40);
+    struct paint_opts o;
+
+    GROUP("paint: radial-gradient and integer CSS filters");
+
+    rad->position = CSS_POSITION_ABSOLUTE;
+    rad->offset[CSS_LEFT] = LPX(0);
+    rad->offset[CSS_TOP] = LPX(0);
+    rad->width = LPX(40);
+    rad->height = LPX(40);
+    rad->has_gradient = 1;
+    rad->grad_is_radial = 1;
+    rad->grad_nstops = 3;
+    rad->grad_colors[0] = CSS_RGB(0xFF, 0x00, 0x00);
+    rad->grad_pos[0] = 0;
+    rad->grad_colors[1] = CSS_RGB(0xFF, 0x00, 0x00);
+    rad->grad_pos[1] = 100;
+    rad->grad_colors[2] = CSS_RGB(0x00, 0x00, 0xFF);
+    rad->grad_pos[2] = 500;
+
+    inv->position = CSS_POSITION_ABSOLUTE;
+    inv->offset[CSS_LEFT] = LPX(40);
+    inv->offset[CSS_TOP] = LPX(0);
+    inv->width = LPX(40);
+    inv->height = LPX(40);
+    inv->background_color = CSS_RGB(0, 0, 0);
+    inv->has_filter = 1;
+    inv->filter_invert = 100;
+    inv->filter_brightness = 100;
+    inv->filter_contrast = 100;
+    inv->filter_opacity = 100;
+
+    gray->position = CSS_POSITION_ABSOLUTE;
+    gray->offset[CSS_LEFT] = LPX(80);
+    gray->offset[CSS_TOP] = LPX(0);
+    gray->width = LPX(40);
+    gray->height = LPX(40);
+    gray->background_color = CSS_RGB(0xFF, 0, 0);
+    gray->has_filter = 1;
+    gray->filter_grayscale = 100;
+    gray->filter_brightness = 100;
+    gray->filter_contrast = 100;
+    gray->filter_opacity = 100;
+
+    {
+        struct computed_style *root = st_block(t);
+        root->position = CSS_POSITION_RELATIVE;
+        root->width = LPX(120);
+        root->height = LPX(40);
+        d = el(t, 0, "div", root);
+    }
+    (void)el(t, d, "div", rad);
+    (void)el(t, d, "div", inv);
+    (void)el(t, d, "div", gray);
+    L = run(t, d, 120, 40);
+    paint_opts_init(&o);
+    o.canvas = CSS_RGB(0xFF, 0xFF, 0xFF);
+    lay_paint(L, &tg, lay_mkrect(0, 0, 120, 40), &o, 0);
+
+    CHECK_EQ(px_at(&tg, 20, 20), 0xFF0000);
+    CHECK_EQ(px_at(&tg, 20, 0), 0x0000FF);
+    CHECK(px_at(&tg, 20, 20) != px_at(&tg, 0, 0));
+
+    CHECK_EQ(px_at(&tg, 60, 20), 0xFFFFFF);
+    CHECK_EQ(px_at(&tg, 100, 20), 0x4C4C4C);
+
+    free(tg.px);
+    lay_free(L);
+    tfree(t);
+}
+
 static void test_paint_clip(void)
 {
     struct tctx *t = tnew();
@@ -2537,6 +2725,216 @@ static void test_paint_selection_caret(void)
     free(tg.px);
     lay_free(L);
     tfree(t);
+}
+
+/* Antialiased web text.  lay_font_for() hands the painter the coverage
+ * faces, so glyph edges blend into whatever the page painted underneath
+ * while full-coverage cores still land exactly on the foreground colour.
+ * The coverage faces share the bitmap's cell metrics, which is why every
+ * geometric assertion elsewhere in this file is unaffected; what is
+ * pinned here is the ink itself.  Counts are deliberately inequalities:
+ * the exact fringe population belongs to the typeface art in
+ * libgui/mkfont_user.py, not to the painting pipeline. */
+static int aa_sel_hook(void *ctx, const struct lay_box *tb,
+                       uint32_t *s0, uint32_t *s1, uint32_t *fg, uint32_t *bg)
+{
+    (void)ctx;
+    (void)tb;
+    *s0 = 2;
+    *s1 = 5;
+    *fg = 0xFFFFFFFFu;
+    *bg = 0;                          /* the painter's default highlight */
+    return 1;
+}
+
+static void test_paint_text_aa(void)
+{
+    struct tctx *t = tnew();
+    struct computed_style *p = st_block(t);
+    struct computed_style *sized;
+    struct dom_node *d;
+    struct lay_document *L;
+    struct paint_target tg = mk_target(200, 60);
+    struct paint_opts o;
+    struct lay_box *tb;
+    const struct font *f;
+    int x, y, k;
+    int core = 0, fringe = 0, non_gray = 0;
+
+    GROUP("paint: antialiased web text blends into any background");
+
+    p->width = LPX(200);
+    p->color = CSS_RGB(0, 0, 0);
+    d = el(t, 0, "div", p);
+    txt(t, d, "Aajy cde");
+    L = run(t, d, 200, 60);
+    tb = first_text(box_nth(L, d, 0));
+
+    /* The migration invariant: web text is measured and painted with a
+     * coverage face whose cell metrics are the bitmap's own. */
+    CHECK(tb && tb->font);
+    CHECK(tb->font->cov != 0);
+    CHECK_EQ(tb->w, 8 * 8);           /* 8 chars at the 8x16 advance */
+    CHECK_EQ(tb->h, 16);
+
+    paint_opts_init(&o);
+    o.canvas = CSS_RGB(0xFF, 0xFF, 0xFF);
+    lay_paint(L, &tg, lay_mkrect(0, 0, 200, 60), &o, 0);
+    for (y = tb->y; y < tb->y + tb->h; y++)
+        for (x = tb->x; x < tb->x + tb->w; x++) {
+            uint32_t px = px_at(&tg, x, y);
+            int r = (px >> 16) & 0xFF, g = (px >> 8) & 0xFF, b = px & 0xFF;
+
+            if (px == 0x000000)
+                core++;
+            else if (px != 0xFFFFFF) {
+                fringe++;
+                if (r != g || g != b)
+                    non_gray++;
+            }
+        }
+    /* A binary blit produces the cores but not one fringe pixel. */
+    CHECK(core > 0);
+    CHECK(fringe > 0);
+    /* Black over white blends onto the gray ramp exactly. */
+    CHECK_EQ(non_gray, 0);
+    free(tg.px);
+
+    /* Selection: white cores stay legible on the highlight and the
+     * fringe blends towards the highlight's blue rather than the page,
+     * so nothing inside the highlight is a page-colored gray. */
+    {
+        struct paint_target t2 = mk_target(200, 60);
+        int wcore = 0, wfringe = 0, gray = 0, blueish = 0;
+        int x0 = tb->x + 2 * tb->font->w, x1 = tb->x + 5 * tb->font->w;
+
+        paint_opts_init(&o);
+        o.canvas = CSS_RGB(0xFF, 0xFF, 0xFF);
+        o.selection = aa_sel_hook;
+        lay_paint(L, &t2, lay_mkrect(0, 0, 200, 60), &o, 0);
+        for (y = tb->y; y < tb->y + tb->h; y++)
+            for (x = x0; x < x1; x++) {
+                uint32_t px = px_at(&t2, x, y);
+                int r = (px >> 16) & 0xFF, g = (px >> 8) & 0xFF, b = px & 0xFF;
+
+                if (px == 0xFFFFFF)
+                    wcore++;
+                else if (px != 0x5BA3D0) {
+                    wfringe++;
+                    if (r == g && g == b)
+                        gray++;
+                    if (b > r + 8)
+                        blueish++;
+                }
+            }
+        CHECK(wcore > 0);
+        CHECK(wfringe > 0);
+        CHECK_EQ(gray, 0);
+        CHECK(blueish > 0);
+        free(t2.px);
+    }
+    lay_free(L);
+    tfree(t);
+
+    /* A coloured background: the fringe is black blended into red, so
+     * the green and blue channels stay exactly zero -- the glyph melts
+     * into the painted background, not onto some implicit white. */
+    t = tnew();
+    p = st_block(t);
+    p->width = LPX(200);
+    p->color = CSS_RGB(0, 0, 0);
+    p->background_color = CSS_RGB(0xFF, 0, 0);
+    d = el(t, 0, "div", p);
+    txt(t, d, "Aajy");
+    L = run(t, d, 200, 60);
+    tb = first_text(box_nth(L, d, 0));
+    {
+        struct paint_target t3 = mk_target(200, 60);
+        int black = 0, darkred = 0, other = 0;
+
+        paint_opts_init(&o);
+        o.canvas = CSS_RGB(0xFF, 0xFF, 0xFF);
+        lay_paint(L, &t3, lay_mkrect(0, 0, 200, 60), &o, 0);
+        for (y = tb->y; y < tb->y + tb->h; y++)
+            for (x = tb->x; x < tb->x + tb->w; x++) {
+                uint32_t px = px_at(&t3, x, y);
+                int r = (px >> 16) & 0xFF, g = (px >> 8) & 0xFF, b = px & 0xFF;
+
+                if (px == 0x000000)
+                    black++;
+                else if (px != 0xFF0000) {
+                    if (g == 0 && b == 0 && r > 0 && r < 255)
+                        darkred++;
+                    else
+                        other++;
+                }
+            }
+        CHECK(black > 0);
+        CHECK(darkred > 0);
+        CHECK_EQ(other, 0);
+        free(t3.px);
+    }
+    lay_free(L);
+    tfree(t);
+
+    /* Bold is the coverage smear rather than a second bitmap: strictly
+     * more ink than regular at the same advance, still antialiased. */
+    {
+        int ink[2];
+
+        for (k = 0; k < 2; k++) {
+            struct paint_target t4 = mk_target(200, 60);
+
+            t = tnew();
+            p = st_block(t);
+            p->width = LPX(200);
+            p->color = CSS_RGB(0, 0, 0);
+            if (k)
+                p->font_weight = 700;
+            d = el(t, 0, "div", p);
+            txt(t, d, "iiii");
+            L = run(t, d, 200, 60);
+            tb = first_text(box_nth(L, d, 0));
+            paint_opts_init(&o);
+            o.canvas = CSS_RGB(0xFF, 0xFF, 0xFF);
+            lay_paint(L, &t4, lay_mkrect(0, 0, 200, 60), &o, 0);
+            ink[k] = 0;
+            core = 0;
+            for (y = tb->y; y < tb->y + tb->h; y++)
+                for (x = tb->x; x < tb->x + tb->w; x++) {
+                    uint32_t px = px_at(&t4, x, y);
+
+                    if (px != 0xFFFFFF)
+                        ink[k]++;
+                    if (px == 0x000000)
+                        core++;
+                }
+            CHECK(tb->font->cov != 0);
+            CHECK(core > 0);
+            if (k)
+                CHECK_EQ(tb->font->smear, 1);
+            free(t4.px);
+            lay_free(L);
+            tfree(t);
+        }
+        CHECK(ink[1] > ink[0]);
+    }
+
+    /* Every size class resolves to a coverage face, so <small>, body
+     * text, and headings all paint antialiased through the one path. */
+    {
+        const int sizes[4] = { 12, 16, 24, 32 };
+
+        t = tnew();
+        for (k = 0; k < 4; k++) {
+            sized = st(t);
+            sized->font_size = sizes[k];
+            f = lay_font_for(sized);
+            CHECK(f != 0);
+            CHECK(f->cov != 0);
+        }
+        tfree(t);
+    }
 }
 
 /* ================================================================== *
@@ -3832,6 +4230,125 @@ static void test_paint_svg_modern(void)
     tfree(t);
 }
 
+static void test_paint_svg_arcs_transforms(void)
+{
+    struct tctx *t = tnew();
+    struct computed_style *cs = st_block(t);
+    struct dom_node *svg, *arc, *arc_small, *gt, *tr, *gr, *rr, *gs, *sr;
+    struct dom_node *svg_direct, *elip, *pth;
+    struct lay_document *L;
+    struct paint_target tg;
+    struct paint_opts o;
+
+    GROUP("paint: SVG elliptical arcs and transform lists");
+
+    svg = el(t, 0, "svg", cs);
+    dom_set_attr(svg, "width", "100");
+    dom_set_attr(svg, "height", "80");
+    dom_set_attr(svg, "viewBox", "0 0 100 80");
+
+    /* Semicircle with the large-arc/sweep flags packed as "01".  The
+     * positive sweep from the left endpoint bulges upward, away from the
+     * straight chord at y=40. */
+    arc = el(t, svg, "path", cs);
+    dom_set_attr(arc, "d", "M 20 40 A 20 20 0 0160 40");
+    dom_set_attr(arc, "fill", "none");
+    dom_set_attr(arc, "stroke", "#FF0000");
+    dom_set_attr(arc, "stroke-width", "1");
+
+    /* The radius here is half the required chord radius, so F.6.6 scales
+     * it up until the endpoints are reachable: this is also a semicircle. */
+    arc_small = el(t, svg, "path", cs);
+    dom_set_attr(arc_small, "d", "M 10 60 A 10 10 0 0 1 50 60");
+    dom_set_attr(arc_small, "fill", "none");
+    dom_set_attr(arc_small, "stroke", "#008000");
+    dom_set_attr(arc_small, "stroke-width", "1");
+
+    gt = el(t, svg, "g", cs);
+    dom_set_attr(gt, "transform", "translate(20,10)");
+    tr = el(t, gt, "rect", cs);
+    dom_set_attr(tr, "x", "0");
+    dom_set_attr(tr, "y", "0");
+    dom_set_attr(tr, "width", "10");
+    dom_set_attr(tr, "height", "10");
+    dom_set_attr(tr, "fill", "#00FF00");
+
+    /* A thin horizontal rectangle rotated 45 degrees about its center:
+     * ink moves onto the down-right diagonal and leaves the original
+     * horizontal axis empty. */
+    gr = el(t, svg, "g", cs);
+    dom_set_attr(gr, "transform", "rotate(45 80 20)");
+    rr = el(t, gr, "rect", cs);
+    dom_set_attr(rr, "x", "70");
+    dom_set_attr(rr, "y", "19");
+    dom_set_attr(rr, "width", "20");
+    dom_set_attr(rr, "height", "2");
+    dom_set_attr(rr, "fill", "#0000FF");
+
+    /* Transform lists concatenate left-to-right as nested coordinate
+     * systems: the rectangle is scaled in its local space, then moved by
+     * the unscaled outer translate. */
+    gs = el(t, svg, "g", cs);
+    dom_set_attr(gs, "transform", "translate(70,55) scale(0.5)");
+    sr = el(t, gs, "rect", cs);
+    dom_set_attr(sr, "x", "0");
+    dom_set_attr(sr, "y", "0");
+    dom_set_attr(sr, "width", "20");
+    dom_set_attr(sr, "height", "20");
+    dom_set_attr(sr, "fill", "#FF00FF");
+
+    L = run(t, svg, 100, 80);
+    tg = mk_target(100, 80);
+    paint_opts_init(&o);
+    o.canvas = CSS_RGB(0xFF, 0xFF, 0xFF);
+    lay_paint(L, &tg, lay_mkrect(0, 0, 100, 80), &o, 0);
+
+    CHECK_EQ(px_at(&tg, 40, 20), 0xFF0000);
+    CHECK_EQ(px_at(&tg, 40, 40), 0xFFFFFF);
+    CHECK_EQ(px_at(&tg, 30, 40), 0x008000);
+    CHECK_EQ(px_at(&tg, 25, 15), 0x00FF00);
+    CHECK_EQ(px_at(&tg, 5, 5), 0xFFFFFF);
+    CHECK_EQ(px_at(&tg, 84, 24), 0x0000FF);
+    CHECK_EQ(px_at(&tg, 84, 20), 0xFFFFFF);
+    CHECK_EQ(px_at(&tg, 75, 60), 0xFF00FF);
+    CHECK_EQ(px_at(&tg, 40, 32), 0xFFFFFF);
+
+    free(tg.px);
+    lay_free(L);
+
+    /* Shape-local transforms use the same inherited matrix stack: the
+     * ellipse center/radii move with translate(), and a transformed path
+     * rotates its flattened points before viewBox mapping. */
+    svg_direct = el(t, 0, "svg", cs);
+    dom_set_attr(svg_direct, "width", "60");
+    dom_set_attr(svg_direct, "height", "60");
+    elip = el(t, svg_direct, "ellipse", cs);
+    dom_set_attr(elip, "cx", "10");
+    dom_set_attr(elip, "cy", "10");
+    dom_set_attr(elip, "rx", "10");
+    dom_set_attr(elip, "ry", "5");
+    dom_set_attr(elip, "transform", "translate(20,20)");
+    dom_set_attr(elip, "fill", "#00FFFF");
+    pth = el(t, svg_direct, "path", cs);
+    dom_set_attr(pth, "d", "M 0 0 L 10 0");
+    dom_set_attr(pth, "transform", "translate(40,40) rotate(90)");
+    dom_set_attr(pth, "fill", "none");
+    dom_set_attr(pth, "stroke", "#FF0000");
+    dom_set_attr(pth, "stroke-width", "1");
+
+    L = run(t, svg_direct, 60, 60);
+    tg = mk_target(60, 60);
+    lay_paint(L, &tg, lay_mkrect(0, 0, 60, 60), &o, 0);
+    CHECK_EQ(px_at(&tg, 30, 30), 0x00FFFF);
+    CHECK_EQ(px_at(&tg, 10, 10), 0xFFFFFF);
+    CHECK_EQ(px_at(&tg, 40, 45), 0xFF0000);
+    CHECK_EQ(px_at(&tg, 45, 40), 0xFFFFFF);
+
+    free(tg.px);
+    lay_free(L);
+    tfree(t);
+}
+
 /* ================================================================== *
  * Wave 7 modern CSS3 layout, alignment, sizing & paint tests
  * ================================================================== */
@@ -4476,6 +4993,84 @@ static void test_transform_layout(void)
     tfree(t);
 }
 
+static void test_animation_values_layout_paint(void)
+{
+    struct tctx *t = tnew();
+    struct computed_style *root = st_block(t);
+    struct computed_style *small = st_block(t);
+    struct computed_style *large = st_block(t);
+    struct computed_style *fade = st_block(t);
+    struct dom_node *d, *ns, *nl, *nf;
+    struct lay_document *L;
+    struct lay_box *ls, *ll;
+
+    GROUP("animation values: font-size endpoints in layout, opacity in paint");
+
+    root->width = LPX(200);
+    root->height = LPX(100);
+    root->overflow = CSS_OVERFLOW_HIDDEN;
+    small->font_size = 10;       /* keyframe t=0 endpoint */
+    large->font_size = 20;       /* keyframe t=100% endpoint */
+
+    d = el(t, 0, "div", root);
+    ns = el(t, d, "div", small);
+    txt(t, ns, "abcd");
+    nl = el(t, d, "div", large);
+    txt(t, nl, "abcd");
+
+    L = run(t, d, 200, 100);
+    ls = first_line(lay_box_for_node(L, ns));
+    ll = first_line(lay_box_for_node(L, nl));
+    CHECK(ls && ll);
+    CHECK_EQ(ls->w, 4 * 6);      /* FONT_SMALL is 6x12 */
+    CHECK_EQ(ls->h, 12);
+    CHECK_EQ(ll->w, 4 * 8);      /* FONT_BODY is 8x16 */
+    CHECK_EQ(ll->h, 16);
+    CHECK(lay_box_for_node(L, nl)->y >= 12);
+    lay_free(L);
+
+    /* Opacity is deliberately mutable in computed_style: the layout boxes
+     * share the pointer, so ticking a transition does not require relayout
+     * unless font-size (a layout input) is the property being animated. */
+    nf = el(t, d, "div", fade);
+    (void)nf;
+    fade->position = CSS_POSITION_ABSOLUTE;
+    fade->offset[CSS_LEFT] = LPX(0);
+    fade->offset[CSS_TOP] = LPX(60);
+    fade->width = LPX(20);
+    fade->height = LPX(20);
+    fade->background_color = CSS_RGB(0, 0, 0);
+    fade->opacity = 0;
+    root->background_color = CSS_RGB(255, 255, 255);
+    L = run(t, d, 200, 100);
+    {
+        struct paint_target tg = mk_target(200, 100);
+        struct paint_opts o;
+        uint32_t mid;
+        paint_opts_init(&o);
+        o.canvas = CSS_RGB(255, 255, 255);
+        lay_paint(L, &tg, lay_mkrect(0, 0, 200, 100), &o, 0);
+        CHECK_EQ(px_at(&tg, 10, 70), 0xFFFFFF);
+        free(tg.px);
+        fade->opacity = 1000;
+        tg = mk_target(200, 100);
+        lay_paint(L, &tg, lay_mkrect(0, 0, 200, 100), &o, 0);
+        CHECK_EQ(px_at(&tg, 10, 70), 0x000000);
+        free(tg.px);
+        fade->opacity = 500;     /* the transition midpoint representation */
+        tg = mk_target(200, 100);
+        lay_paint(L, &tg, lay_mkrect(0, 0, 200, 100), &o, 0);
+        mid = px_at(&tg, 10, 70);
+        CHECK(mid != 0xFFFFFF && mid != 0x000000);
+        CHECK(CSS_COLOR_R(mid) >= 110 && CSS_COLOR_R(mid) <= 145);
+        CHECK(CSS_COLOR_G(mid) >= 110 && CSS_COLOR_G(mid) <= 145);
+        CHECK(CSS_COLOR_B(mid) >= 110 && CSS_COLOR_B(mid) <= 145);
+        free(tg.px);
+    }
+    lay_free(L);
+    tfree(t);
+}
+
 /* ================================================================== *
  * main
  * ================================================================== */
@@ -4570,11 +5165,15 @@ int main(int argc, char **argv)
     test_hit_test();
     test_scroll_to_id();
 
+    test_generated_content();
+
     test_paint_svg();
     test_paint_basics();
+    test_paint_radial_and_filter();
     test_paint_clip();
     test_paint_text_and_scroll();
     test_paint_selection_caret();
+    test_paint_text_aa();
 
     test_box_sizing_and_calc();
     test_flex_complete();
@@ -4582,6 +5181,7 @@ int main(int argc, char **argv)
     test_fixed_and_sticky_paint_hit();
     test_paint_modern_effects();
     test_paint_svg_modern();
+    test_paint_svg_arcs_transforms();
 
     test_aspect_ratio_layout();
     test_object_fit_paint();
@@ -4590,6 +5190,7 @@ int main(int argc, char **argv)
     test_text_modern_layout();
     test_word_spacing();
     test_transform_layout();
+    test_animation_values_layout_paint();
 
     render_pages();
     test_pathological();

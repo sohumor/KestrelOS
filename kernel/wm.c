@@ -11,6 +11,12 @@
 #include "timer.h"
 #include "uproc.h"
 #include "wm.h"
+#include "wm_anim.h"
+#include "wm_bindings.h"
+#include "wm_caption.h"
+#include "wm_formation.h"
+#include "wm_metrics.h"
+#include "wm_scratchpad.h"
 
 #include "pulse.h"
 #include "hangar_fmt.h"
@@ -18,8 +24,10 @@
 /* KestrelOS window manager / compositor.
  *
  * A window is a kernel object that owns one contiguous run of physical
- * frames holding 0x00RRGGBB pixels, width*height, no row padding. The run
- * is mapped into the creating process at USER_WIN_BASE + wid*USER_WIN_STRIDE
+ * frames holding 0x00RRGGBB pixels, width*height with no row padding. The
+ * allocation is a high-water capacity so resizes never leave a hole in the
+ * user mapping; only the current width*height prefix is logical image data.
+ * The run is mapped into the creating process at USER_WIN_BASE + wid*USER_WIN_STRIDE
  * with PTE_U|PTE_W, so an application draws by writing memory and then
  * tells the compositor which window changed with SYS_WIN_FLUSH. Nothing is
  * copied on the syscall path; the only copy is the one the compositor makes
@@ -28,7 +36,7 @@
  * Compositing is damage driven. Everything that can change a pixel --- a
  * flush, a move, a raise, a focus change, a create, a destroy, the pointer
  * moving --- calls damage() with the screen rectangle it invalidated. Once
- * per tick (~50 Hz, from the housekeeper thread) wm_tick() takes the damage
+ * per tick (100 Hz, from the housekeeper thread) wm_tick() takes the damage
  * list, repaints only those rectangles into fb_back(), and publishes them
  * with fb_flush_rect(). A quiet desktop costs nothing; a moving pointer
  * costs two 12x19 rectangles.
@@ -59,12 +67,10 @@
 #define WM_MAX_H        WM_WINDOW_MAX_H
 #define WM_EVQ          32                    /* per-window events */
 
-#define WM_TITLE_H      30
-#define WM_BORDER       1
-#define WM_BUTTON_SZ    18
-#define WM_BUTTON_GAP   6
-#define WM_BUTTON_PAD   7                     /* gap right of the close box */
-#define WM_TITLE_PAD    10                    /* gap left of the title text */
+/* Historical fixed decoration measurements now live in wm_metrics.h as
+ * normal-scale baselines; runtime access goes through the scale-aware
+ * helpers so FREE hit-testing, painting, placement and tiling cannot drift
+ * apart. */
 
 /* Frames the compositor refuses to eat into, so a huge window request
  * fails instead of starving the kernel (pmm_alloc*() panics when dry). */
@@ -75,7 +81,8 @@
 #define WM_HEAL_TICKS   50                    /* ~1 s at 50 Hz */
 
 #define WM_MAX_DAMAGE   8
-#define WM_SHADOW_PX    5
+#define WM_SHADOW_PX    8
+#define WM_WS_SLIDE_PX  36
 
 /* ---------------------------------------------------------------- theme */
 
@@ -147,7 +154,9 @@ struct rect {
 
 struct window {
     bool      used;          /* slot allocated */
-    bool      dying;         /* unlinked; frames not released yet */
+    bool      dying;         /* dead to clients/input; frames not released yet */
+    bool      closing;       /* dying fade-out ghost still present in zord */
+    bool      frames_detached;/* user PTEs are down; PMM frames are compositor-owned */
     uint32_t  wid;           /* == slot index, the compositor's id */
     uint32_t  uwid;          /* id the owner uses; fixes the user VA */
     int       pid;           /* owning process */
@@ -162,11 +171,23 @@ struct window {
     bool      minimized;     /* linked but omitted from hit-test/paint */
     bool      maximized;     /* toggled by title [+] or K_WIN_CTL_MAXIMIZE */
     bool      pinned;        /* visible on every workspace */
+    bool      floating;      /* exempt from tiling formations */
+    bool      fullscreen;    /* covers the whole framebuffer */
+    bool      scratchpad;    /* belongs to the hidden scratchpad set */
+    bool      scratchpad_shown; /* currently shown floating from scratchpad */
+    int32_t   scratch_seq;   /* signed MRU/cycling key; zero when inactive */
+    bool      anim_active;   /* cur_x/cur_y are easing toward x/y */
+    int       cur_x, cur_y;  /* animated client-area origin */
+    int       anim_x0, anim_y0;
+    uint64_t  anim_start;    /* timer tick at animation start */
+    uint64_t  anim_dur;      /* animation length in timer ticks */
+    struct wm_fx_state fx;   /* whole-window opacity/geometry effect */
+    bool      fx_focus_on_done; /* deferred activation for animated restore */
     uint8_t   workspace;     /* 0 .. K_WM_MAX_WORKSPACES - 1 */
     char      title[64];
 
     uint64_t  phys;          /* first frame of the pixel run */
-    int       npages;
+    int       npages;        /* allocated and mapped high-water capacity */
     uint32_t *pix;           /* kernel view of the pixels (direct map) */
     uint64_t  uva;           /* user view */
 
@@ -188,6 +209,7 @@ static spinlock_t window_event_lock = SPINLOCK_INIT;
  * windows are kept as a block at the bottom and never leave it. */
 static uint8_t zord[WM_MAX_WINDOWS];
 static int     nz;
+static struct wm_scratchpad_clock scratch_clock;
 
 static bool     active;              /* compositor owns the framebuffer */
 static bool     restore_console;     /* wm_tick must repaint the console */
@@ -199,6 +221,17 @@ static int      current_ws = 0;      /* active workspace 0..3 */
 static int      dragging = -1;       /* slot being dragged by the title bar */
 static int      drag_dx, drag_dy;    /* pointer offset inside the window */
 static int      press_grab = -1;     /* slot that owns the button press */
+static int      resizing = -1;       /* slot being interactively resized */
+static int      resize_mode;         /* HIT_RESIZE_* while resizing */
+static int      resize_w, resize_h;  /* live resize preview dimensions */
+static int      resize_start_w, resize_start_h;
+static int      resize_start_x, resize_start_y;
+static uint8_t  ws_formation[K_WM_MAX_WORKSPACES];
+static uint32_t ws_cascade_seq[K_WM_MAX_WORKSPACES];
+static struct k_wm_config wm_cfg = {
+    K_WM_FORM_FREE, 10, 10, 2, 8, K_WM_TITLE_FULL, 60, 1, 0,
+    34, 60, 110, 0, 0, K_WM_FONT_SCALE_NORMAL
+};
 
 static int      ptr_x, ptr_y;        /* where the cursor is drawn */
 static uint32_t tickno;
@@ -362,27 +395,137 @@ static inline bool win_decorated(const struct window *win)
     return !(win->flags & (K_WIN_NODECOR | K_WIN_DESKTOP));
 }
 
+static inline bool win_scratchpad_hidden(const struct window *win)
+{
+    return wm_scratchpad_hidden(win->scratchpad, win->scratchpad_shown);
+}
+
+/* Captionless shell surfaces are normally workspace-global. A scratchpad
+ * window is the exception even if it is NODECOR: while shown it belongs to
+ * exactly one workspace (unless explicitly pinned), and while hidden it is
+ * not on any workspace at all. */
+static inline bool win_workspace_visible(const struct window *win)
+{
+    return (win->flags & (K_WIN_DESKTOP | K_WIN_NODECOR)) ||
+           win->pinned || (int)win->workspace == current_ws;
+}
+
 static inline bool win_visible(const struct window *win)
 {
     return win->used && !win->dying && !win->minimized &&
-           ((win->flags & (K_WIN_DESKTOP | K_WIN_NODECOR)) ||
-            win->pinned || (int)win->workspace == current_ws);
+           !win_scratchpad_hidden(win) && win_workspace_visible(win);
+}
+
+/* A closing window is dead to input, listings and focus, but remains in the
+ * stacking order for a few ticks so the compositor can fade its final pixels
+ * out at the correct z position. */
+static inline bool win_close_ghost(const struct window *win)
+{
+    return win->used && win->dying && win->closing &&
+           !win_scratchpad_hidden(win) && win_workspace_visible(win);
+}
+
+/* Minimized windows are logically hidden (and therefore impossible to hit
+ * or focus), but the compositor may still paint their collapsing/expanding
+ * frame for a few ticks. This is deliberately simpler than close ghosts:
+ * the window and its user mapping stay alive, so no ownership transfer is
+ * needed. */
+static inline bool win_min_fx_active(const struct window *win)
+{
+    return win->fx.kind == WM_FX_MINIMIZE || win->fx.kind == WM_FX_RESTORE;
+}
+
+static inline bool win_min_fx_visible(const struct window *win)
+{
+    return win->used && !win->dying && win->minimized &&
+           win_min_fx_active(win) && win_workspace_visible(win);
+}
+
+static inline int win_title_h(const struct window *win)
+{
+    if (!win_decorated(win) || win->fullscreen)
+        return 0;
+    return wm_title_height(wm_cfg.titlebar_mode, wm_cfg.font_scale);
+}
+
+static inline int wm_button_size(void)
+{
+    return wm_decor_button_size(wm_cfg.font_scale);
+}
+
+static inline int wm_button_gap(void)
+{
+    return wm_decor_button_gap(wm_cfg.font_scale);
+}
+
+static inline int wm_button_pad(void)
+{
+    return wm_decor_button_pad(wm_cfg.font_scale);
+}
+
+static inline int wm_title_pad(void)
+{
+    return wm_decor_title_pad(wm_cfg.font_scale);
+}
+
+static inline int win_border_w(const struct window *win)
+{
+    if (!win_decorated(win) || win->fullscreen)
+        return 0;
+    return (int)wm_cfg.border_width;
+}
+
+static inline int win_draw_x(const struct window *win)
+{
+    if (win_min_fx_active(win))
+        return win->fx.cur_x;
+    return win->anim_active ? win->cur_x : win->x;
+}
+
+static inline int win_draw_y(const struct window *win)
+{
+    if (win_min_fx_active(win))
+        return win->fx.cur_y;
+    return win->anim_active ? win->cur_y : win->y;
+}
+
+/* Minimize/restore compression changes only the visible frame height. The
+ * logical client size and pixel allocation never change, so application
+ * rendering and resize semantics are completely unaffected. */
+static inline int win_draw_h(const struct window *win)
+{
+    int h;
+
+    if (!win_min_fx_active(win))
+        return win->h;
+    /* A client-initiated resize may legitimately race the visual effect in
+     * syscall order. Never let the cosmetic height overread the smaller
+     * pixel allocation; the effect endpoint itself remains logical geometry. */
+    h = win->fx.cur_h;
+    if (h < 0)
+        return 0;
+    return imin(h, win->h);
 }
 
 /* Outer rectangle including decorations. */
 static void win_frame(const struct window *win, struct rect *out)
 {
     if (!win_decorated(win)) {
-        out->x = win->x;
-        out->y = win->y;
+        out->x = win_draw_x(win);
+        out->y = win_draw_y(win);
         out->w = win->w;
-        out->h = win->h;
+        out->h = win_draw_h(win);
         return;
     }
-    out->x = win->x - WM_BORDER;
-    out->y = win->y - WM_BORDER - WM_TITLE_H;
-    out->w = win->w + 2 * WM_BORDER;
-    out->h = win->h + 2 * WM_BORDER + WM_TITLE_H;
+    int bw = win_border_w(win);
+    int th = win_title_h(win);
+    int dx = win_draw_x(win);
+    int dy = win_draw_y(win);
+
+    out->x = dx - bw;
+    out->y = dy - bw - th;
+    out->w = win->w + 2 * bw;
+    out->h = win_draw_h(win) + 2 * bw + th;
 }
 
 /* Outer bounding rectangle including decorations and drop shadow, for damage(). */
@@ -401,37 +544,46 @@ static void win_title_rects(const struct window *win, struct rect *bar,
                             struct rect *maximize, struct rect *minimize,
                             struct rect *close)
 {
-    bar->x = win->x;
-    bar->y = win->y - WM_TITLE_H;
+    int th = win_title_h(win);
+    int bsz = wm_button_size();
+    int gap = wm_button_gap();
+    int pad = wm_button_pad();
+
+    bar->x = win_draw_x(win);
+    bar->y = win_draw_y(win) - th;
     bar->w = win->w;
-    bar->h = WM_TITLE_H;
+    bar->h = th;
 
-    close->x = bar->x + bar->w - WM_BUTTON_SZ - WM_BUTTON_PAD;
-    close->y = bar->y + (WM_TITLE_H - WM_BUTTON_SZ) / 2;
-    close->w = WM_BUTTON_SZ;
-    close->h = WM_BUTTON_SZ;
+    close->x = bar->x + bar->w - bsz - pad;
+    close->y = bar->y + (th - bsz) / 2;
+    close->w = bsz;
+    close->h = bsz;
 
-    minimize->x = close->x - WM_BUTTON_GAP - WM_BUTTON_SZ;
+    minimize->x = close->x - gap - bsz;
     minimize->y = close->y;
-    minimize->w = WM_BUTTON_SZ;
-    minimize->h = WM_BUTTON_SZ;
+    minimize->w = bsz;
+    minimize->h = bsz;
 
-    maximize->x = minimize->x - WM_BUTTON_GAP - WM_BUTTON_SZ;
+    maximize->x = minimize->x - gap - bsz;
     maximize->y = close->y;
-    maximize->w = WM_BUTTON_SZ;
-    maximize->h = WM_BUTTON_SZ;
+    maximize->w = bsz;
+    maximize->h = bsz;
 
-    if (bar->w < 3 * WM_BUTTON_SZ + 2 * WM_BUTTON_GAP +
-                 2 * WM_BUTTON_PAD) {
+    if (th <= 0) {
+        maximize->w = maximize->h = 0;
+        minimize->w = minimize->h = 0;
+        close->w = close->h = 0;
+        return;
+    }
+    if (bar->w < 3 * bsz + 2 * gap + 2 * pad) {
         maximize->w = 0;
         maximize->h = 0;
     }
-    if (bar->w < 2 * WM_BUTTON_SZ + WM_BUTTON_GAP +
-                 2 * WM_BUTTON_PAD) {
+    if (bar->w < 2 * bsz + gap + 2 * pad) {
         minimize->w = 0;
         minimize->h = 0;
     }
-    if (bar->w < WM_BUTTON_SZ + 2 * WM_BUTTON_PAD) {
+    if (bar->w < bsz + 2 * pad) {
         close->w = 0;
         close->h = 0;
     }
@@ -442,13 +594,16 @@ static void win_title_rects(const struct window *win, struct rect *bar,
 static void win_park_rect(const struct window *win, const struct rect *maximize,
                           struct rect *park)
 {
-    park->x = maximize->x - WM_BUTTON_GAP - WM_BUTTON_SZ;
+    int bsz = wm_button_size();
+    int gap = wm_button_gap();
+    int pad = wm_button_pad();
+
+    park->x = maximize->x - gap - bsz;
     park->y = maximize->y;
-    park->w = WM_BUTTON_SZ;
-    park->h = WM_BUTTON_SZ;
+    park->w = bsz;
+    park->h = bsz;
     if (!maximize->w || (win->flags & K_WIN_DESKTOP) ||
-        win->w < 4 * WM_BUTTON_SZ + 3 * WM_BUTTON_GAP +
-                 2 * WM_BUTTON_PAD + 96) {
+        win->w < 4 * bsz + 3 * gap + 2 * pad + 96) {
         park->w = 0;
         park->h = 0;
     }
@@ -460,12 +615,25 @@ static void win_park_rect(const struct window *win, const struct rect *maximize,
 static void win_clamp(struct window *win)
 {
     struct rect f;
+    bool was_animating;
+    uint8_t fx_kind;
     int sw = (int)fb_width(), sh = (int)fb_height();
+
+    /* Clamping is a logical-position operation. Minimize/restore compression
+     * is visual-only, so hide it for the duration of this measurement just
+     * like a translation-in-progress. */
+    was_animating = win->anim_active;
+    fx_kind = win->fx.kind;
+    win->anim_active = false;
+    if (win_min_fx_active(win))
+        win->fx.kind = WM_FX_NONE;
     int lo, hi, dx = 0, dy = 0;
 
     if (win->flags & K_WIN_DESKTOP) {
         win->x = 0;
         win->y = 0;
+        win->anim_active = was_animating;
+        win->fx.kind = fx_kind;
         return;
     }
 
@@ -487,6 +655,8 @@ static void win_clamp(struct window *win)
 
     win->x += dx;
     win->y += dy;
+    win->anim_active = was_animating;
+    win->fx.kind = fx_kind;
 }
 
 /* ------------------------------------------------------ stacking order */
@@ -581,6 +751,24 @@ static void evq_push(struct window *win, uint32_t type, int x, int y,
         }
     }
 
+    /* Accumulate a run of wheel steps at the same position. Wheel input is
+     * the same class of high-frequency delta stream as pointer motion: a
+     * client that is behind should see fewer, larger steps rather than a
+     * backlog of single notches (which repaint-loops would otherwise answer
+     * with one full repaint each, lagging further every tick). Direction
+     * reversal cancels out arithmetically; any interleaved event or a change
+     * in position breaks the run, so ordering semantics are preserved. */
+    if (type == KEV_MOUSE_WHEEL && win->ev_head != win->ev_tail) {
+        unsigned last = (win->ev_head + WM_EVQ - 1) % WM_EVQ;
+        if (win->evq[last].type == KEV_MOUSE_WHEEL &&
+            win->evq[last].x == x && win->evq[last].y == y) {
+            win->evq[last].key += key;
+            win->evq[last].buttons = buttons;
+            irq_restore(f);
+            return;
+        }
+    }
+
     unsigned next = (win->ev_head + 1) % WM_EVQ;
     if (next == win->ev_tail)
         win->ev_tail = (win->ev_tail + 1) % WM_EVQ;   /* drop the oldest */
@@ -648,14 +836,146 @@ static void set_focus(int idx)
  * and writes nothing outside it: the shadow buffer must stay identical to
  * the device everywhere that is not about to be flushed. */
 
+static uint32_t blend_px(uint32_t bg, uint32_t fg, unsigned alpha)
+{
+    unsigned br = (bg >> 16) & 0xFFU, bgc = (bg >> 8) & 0xFFU;
+    unsigned bb = bg & 0xFFU;
+    unsigned fr = (fg >> 16) & 0xFFU, fg2 = (fg >> 8) & 0xFFU;
+    unsigned fb = fg & 0xFFU;
+    unsigned inv = 255U - alpha;
+
+    return (((br * inv + fr * alpha) / 255U) << 16) |
+           (((bgc * inv + fg2 * alpha) / 255U) << 8) |
+           ((bb * inv + fb * alpha) / 255U);
+}
+
+static unsigned alpha_mul(unsigned alpha, unsigned global_alpha)
+{
+    return (alpha * global_alpha) / 255U;
+}
+
+/* Fill with whole-window opacity. The opaque case keeps the rectangular fast
+ * path; translucent fills blend over whatever the bottom-up paint pass has
+ * already composed underneath this window. */
+static void fill_clip_alpha(const struct rect *clip, int x, int y, int w, int h,
+                            uint32_t rgb, unsigned global_alpha)
+{
+    uint32_t *back;
+    struct rect r, o;
+    int stride;
+
+    if (!global_alpha)
+        return;
+    r.x = x; r.y = y; r.w = w; r.h = h;
+    if (!rect_isect(&r, clip, &o))
+        return;
+    if (global_alpha == 255) {
+        fb_fill_rect(o.x, o.y, o.w, o.h, rgb);
+        return;
+    }
+
+    back = fb_back();
+    if (!back)
+        return;
+    stride = (int)fb_width();
+    for (int row = 0; row < o.h; row++) {
+        int py = o.y + row;
+        uint32_t *dst = back + (uint64_t)py * (uint64_t)stride;
+        for (int col = 0; col < o.w; col++) {
+            int px = o.x + col;
+            dst[px] = blend_px(dst[px], rgb, global_alpha);
+        }
+    }
+}
+
 static void fill_clip(const struct rect *clip, int x, int y, int w, int h,
                       uint32_t rgb)
 {
-    struct rect r, o;
+    fill_clip_alpha(clip, x, y, w, h, rgb, 255);
+}
 
+static int rounded_radius(const struct window *win)
+{
+    int r = (int)wm_cfg.corner_radius;
+    struct rect frame;
+
+    if (r <= 0 || win->fullscreen || !win_decorated(win))
+        return 0;
+    win_frame(win, &frame);
+    if (r > 12)
+        r = 12;
+    if (r * 2 > frame.w)
+        r = frame.w / 2;
+    if (r * 2 > frame.h)
+        r = frame.h / 2;
+    return r;
+}
+
+static unsigned frame_corner_alpha(const struct rect *frame, int r,
+                                   int x, int y)
+{
+    int cx = 0, cy = 0, dx, dy, d2, r2;
+
+    if (r <= 0)
+        return 255;
+    if (x < frame->x + r) {
+        cx = frame->x + r;
+        dx = cx - x;
+    } else if (x >= frame->x + frame->w - r) {
+        cx = frame->x + frame->w - r - 1;
+        dx = x - cx;
+    } else {
+        return 255;
+    }
+    if (y < frame->y + r) {
+        cy = frame->y + r;
+        dy = cy - y;
+    } else if (y >= frame->y + frame->h - r) {
+        cy = frame->y + frame->h - r - 1;
+        dy = y - cy;
+    } else {
+        return 255;
+    }
+    d2 = dx * dx + dy * dy;
+    r2 = r * r;
+    if (d2 > r2)
+        return 0;
+    if (r > 1 && d2 > (r - 1) * (r - 1))
+        return 128;
+    return 255;
+}
+
+static void fill_round_clip(const struct rect *clip, const struct rect *frame,
+                            int radius, int x, int y, int w, int h,
+                            uint32_t rgb, unsigned global_alpha)
+{
+    uint32_t *back = fb_back();
+    struct rect r, o;
+    int stride;
+
+    if (!global_alpha)
+        return;
+    if (!back || radius <= 0) {
+        fill_clip_alpha(clip, x, y, w, h, rgb, global_alpha);
+        return;
+    }
     r.x = x; r.y = y; r.w = w; r.h = h;
-    if (rect_isect(&r, clip, &o))
-        fb_fill_rect(o.x, o.y, o.w, o.h, rgb);
+    if (!rect_isect(&r, clip, &o))
+        return;
+    stride = (int)fb_width();
+    for (int row = 0; row < o.h; row++) {
+        int py = o.y + row;
+        uint32_t *dst = back + (uint64_t)py * (uint64_t)stride;
+        for (int col = 0; col < o.w; col++) {
+            int px = o.x + col;
+            unsigned alpha = alpha_mul(
+                frame_corner_alpha(frame, radius, px, py), global_alpha);
+            if (alpha == 255)
+                dst[px] = rgb;
+            else if (alpha)
+                dst[px] = blend_px(dst[px], rgb, alpha);
+        }
+    }
 }
 
 static void blit_clip(const struct rect *clip, int x, int y, int w, int h,
@@ -672,80 +992,187 @@ static void blit_clip(const struct rect *clip, int x, int y, int w, int h,
             src + (uint64_t)(o.y - y) * (uint64_t)stride + (o.x - x), stride);
 }
 
-static void glyph_clip(const struct rect *clip, int x, int y, char c,
-                       uint32_t fg, uint32_t bg)
+/* Generated non-normal caption faces.  They live in bss rather than
+ * kernel.bin and are re-sampled lazily from the one canonical 8x16 bitmap
+ * the first time a scale tier needs them, so the normal boot path carries
+ * neither the table-embedding cost nor a generation pause. */
+static uint8_t caption_cov6x12[WM_CAPTION_GLYPHS * 6 * 12 / 2];
+static uint8_t caption_cov12x24[WM_CAPTION_GLYPHS * 12 * 24 / 2];
+static uint8_t caption_cov16x32[WM_CAPTION_GLYPHS * 16 * 32 / 2];
+static bool caption_ready_small, caption_ready_large, caption_ready_huge;
+
+struct caption_face {
+    const uint8_t *cov;
+    int w, h;
+    bool bitmap_anchor;
+};
+
+static void caption_face_get(struct caption_face *out)
+{
+    struct wm_caption_face_spec spec;
+    uint8_t *data = 0;
+    bool *ready = 0;
+    uint32_t scale = wm_ui_scale_normalize(wm_cfg.font_scale);
+
+    out->bitmap_anchor = false;
+    switch (scale) {
+    case K_WM_FONT_SCALE_SMALL:
+        spec = (struct wm_caption_face_spec)WM_CAPTION_FACE_6X12;
+        data = caption_cov6x12;
+        ready = &caption_ready_small;
+        break;
+    case K_WM_FONT_SCALE_LARGE:
+        spec = (struct wm_caption_face_spec)WM_CAPTION_FACE_12X24;
+        data = caption_cov12x24;
+        ready = &caption_ready_large;
+        break;
+    case K_WM_FONT_SCALE_HUGE:
+        spec = (struct wm_caption_face_spec)WM_CAPTION_FACE_16X32;
+        data = caption_cov16x32;
+        ready = &caption_ready_huge;
+        break;
+    default:
+        out->cov = font8x16_cov;
+        out->w = FONT_W;
+        out->h = FONT_H;
+        out->bitmap_anchor = true;
+        return;
+    }
+
+    if (!*ready) {
+        wm_caption_build_face(font8x16, font8x16_fallback, &spec, data);
+        *ready = true;
+    }
+    out->cov = data;
+    out->w = spec.w;
+    out->h = spec.h;
+}
+
+/* Coverage 0..255 of one pixel in the selected caption face.  The normal
+ * 8x16 face keeps its historical bitmap anchoring exactly; scaled faces are
+ * pure coverage, like the corresponding libgui faces. */
+static unsigned caption_cov_at(const struct caption_face *face,
+                               unsigned char c, int x, int y)
+{
+    unsigned gi = c < FONT_FIRST || c > FONT_LAST ? 95u
+                                                 : (unsigned)(c - FONT_FIRST);
+    unsigned b, n;
+
+    if (x < 0 || y < 0 || x >= face->w || y >= face->h)
+        return 0;
+    if (face->bitmap_anchor) {
+        const uint8_t *bits = gi == 95u ? font8x16_fallback : font8x16[gi];
+        if (bits[y] & (0x80u >> x))
+            return 255u;
+    }
+
+    b = face->cov[gi * (unsigned)(face->w * face->h / 2) +
+                  (unsigned)(y * face->w + x) / 2u];
+    n = (x & 1) ? (b >> 4) : (b & 0x0Fu);
+    return n * 17u;
+}
+
+/* Antialiased caption glyph.  Unlike the console renderer this does not
+ * repaint the cell background: the title bar has already been painted (and
+ * softly graduated), so blending into the existing pixels keeps both the
+ * gradient and the coverage edges intact. */
+static void glyph_clip_aa(const struct rect *clip,
+                          const struct caption_face *face,
+                          int x, int y, char c,
+                          uint32_t fg, unsigned global_alpha)
 {
     uint32_t *back = fb_back();
-    const uint8_t *gl;
     struct rect g, o;
     int stride;
 
-    if (!back)
+    if (!back || !global_alpha)
         return;
-    g.x = x; g.y = y; g.w = FONT_W; g.h = FONT_H;
+    g.x = x; g.y = y; g.w = face->w; g.h = face->h;
     if (!rect_isect(&g, clip, &o))
         return;
 
-    gl = font_glyph((unsigned char)c);
     stride = (int)fb_width();
     for (int r = 0; r < o.h; r++) {
         int py = o.y + r;
-        uint8_t bits = gl[py - y];
         uint32_t *row = back + (uint64_t)py * (uint64_t)stride;
         for (int cx = 0; cx < o.w; cx++) {
             int px = o.x + cx;
-            row[px] = (bits & (0x80u >> (px - x))) ? fg : bg;
+            unsigned alpha = alpha_mul(
+                caption_cov_at(face, (unsigned char)c, px - x, py - y),
+                global_alpha);
+
+            if (alpha >= 255)
+                row[px] = fg;
+            else if (alpha)
+                row[px] = blend_px(row[px], fg, alpha);
         }
     }
 }
 
-static void text_clip(const struct rect *clip, int x, int y, const char *s,
-                      uint32_t fg, uint32_t bg)
+static void text_clip_aa(const struct rect *clip, int x, int y, const char *s,
+                         uint32_t fg, unsigned global_alpha)
 {
+    struct caption_face face;
+
     if (!s)
         return;
-    for (; *s; s++, x += FONT_W) {
+    caption_face_get(&face);
+    for (; *s; s++, x += face.w) {
         if (x >= clip->x + clip->w)
             break;
-        glyph_clip(clip, x, y, *s, fg, bg);
+        glyph_clip_aa(clip, &face, x, y, *s, fg, global_alpha);
     }
 }
 
 /* A compact rounded caption button. The compositor has no alpha channel, so
  * the corners are shaped with short horizontal spans over the title colour. */
 static void caption_button(const struct rect *clip, const struct rect *r,
-                           uint32_t bg)
+                           uint32_t bg, unsigned global_alpha)
 {
-    fill_clip(clip, r->x + 3, r->y, r->w - 6, r->h, bg);
-    fill_clip(clip, r->x + 1, r->y + 2, r->w - 2, r->h - 4, bg);
-    fill_clip(clip, r->x, r->y + 4, r->w, r->h - 8, bg);
+    int base = WM_METRICS_BUTTON_SZ;
+    int c3 = wm_prop_dim(3, r->w, base);
+    int c1 = wm_prop_dim(1, r->w, base);
+    int c2 = wm_prop_dim(2, r->w, base);
+    int c4 = wm_prop_dim(4, r->w, base);
+
+    fill_clip_alpha(clip, r->x + c3, r->y, r->w - 2 * c3, r->h, bg,
+                    global_alpha);
+    fill_clip_alpha(clip, r->x + c1, r->y + c2, r->w - 2 * c1,
+                    r->h - 2 * c2, bg, global_alpha);
+    fill_clip_alpha(clip, r->x, r->y + c4, r->w, r->h - 2 * c4, bg,
+                    global_alpha);
+}
+
+/* Scale one icon sub-rectangle whose coordinates were designed inside the
+ * historical 18x18 caption button.  At normal size every coordinate reduces
+ * exactly to the old constant geometry. */
+static void icon_part(const struct rect *clip, const struct rect *r,
+                      int xoff, int yoff, int w, int h,
+                      uint32_t fg, unsigned global_alpha)
+{
+    int base = WM_METRICS_BUTTON_SZ;
+    int x = r->x + wm_prop_dim(xoff, r->w, base);
+    int y = r->y + wm_prop_dim(yoff, r->h, base);
+    int ww = wm_prop_dim_min1(w, r->w, base);
+    int hh = wm_prop_dim_min1(h, r->h, base);
+
+    fill_clip_alpha(clip, x, y, ww, hh, fg, global_alpha);
 }
 
 /* ---------------------------------------------------------- compositing */
 
-static inline uint32_t darken_shadow_px(uint32_t p, int d)
-{
-    switch (d) {
-    case 0:  return p - ((p >> 2) & 0x3F3F3FU) - ((p >> 4) & 0x0F0F0FU);
-    case 1:  return p - ((p >> 2) & 0x3F3F3FU);
-    case 2:  return p - ((p >> 3) & 0x1F1F1FU) - ((p >> 4) & 0x0F0F0FU);
-    case 3:  return p - ((p >> 3) & 0x1F1F1FU);
-    default: return p - ((p >> 4) & 0x0F0F0FU);
-    }
-}
-
-static void paint_shadow(const struct window *win, const struct rect *clip)
+static void paint_shadow(const struct window *win, const struct rect *clip,
+                         unsigned global_alpha)
 {
     uint32_t *back = fb_back();
     struct rect frame, bot, right, o;
     int stride;
 
-    if (!back)
+    if (!back || !global_alpha)
         return;
     win_frame(win, &frame);
     stride = (int)fb_width();
 
-    /* Bottom shadow band: (wx-1..wx+w+5, wy+h+1..wy+h+6) */
     bot.x = frame.x;
     bot.y = frame.y + frame.h;
     bot.w = frame.w + WM_SHADOW_PX;
@@ -759,35 +1186,53 @@ static void paint_shadow(const struct window *win, const struct rect *clip)
                 int px = o.x + c;
                 int dx = px - (frame.x + frame.w);
                 int d = dx > dy ? dx : dy;
-                row[px] = darken_shadow_px(row[px], d);
+                int rem = WM_SHADOW_PX - d;
+                unsigned alpha;
+                if (d < 0 || d >= WM_SHADOW_PX)
+                    continue;
+                alpha = (unsigned)(rem * rem * 96) /
+                        (unsigned)(WM_SHADOW_PX * WM_SHADOW_PX);
+                alpha = alpha_mul(alpha, global_alpha);
+                if (alpha)
+                    row[px] = blend_px(row[px], 0, alpha);
             }
         }
     }
 
-    /* Right shadow band: (wx+w+1..wx+w+6, frame.y+2..wy+h+1) */
-    if (frame.h > 2) {
-        right.x = frame.x + frame.w;
-        right.y = frame.y + 2;
-        right.w = WM_SHADOW_PX;
-        right.h = frame.h - 2;
-        if (rect_isect(&right, clip, &o)) {
-            for (int r = 0; r < o.h; r++) {
-                int py = o.y + r;
-                uint32_t *row = back + (uint64_t)py * (uint64_t)stride;
-                for (int c = 0; c < o.w; c++) {
-                    int px = o.x + c;
-                    row[px] = darken_shadow_px(row[px], px - right.x);
-                }
+    right.x = frame.x + frame.w;
+    right.y = frame.y + 2;
+    right.w = WM_SHADOW_PX;
+    right.h = frame.h - 2;
+    if (frame.h > 2 && rect_isect(&right, clip, &o)) {
+        for (int r = 0; r < o.h; r++) {
+            int py = o.y + r;
+            uint32_t *row = back + (uint64_t)py * (uint64_t)stride;
+            for (int c = 0; c < o.w; c++) {
+                int px = o.x + c;
+                int d = px - right.x;
+                int rem = WM_SHADOW_PX - d;
+                unsigned alpha = (unsigned)(rem * rem * 96) /
+                                 (unsigned)(WM_SHADOW_PX * WM_SHADOW_PX);
+                alpha = alpha_mul(alpha, global_alpha);
+                if (alpha)
+                    row[px] = blend_px(row[px], 0, alpha);
             }
         }
     }
 }
 
-static void paint_decor(const struct window *win, const struct rect *clip)
+static void paint_decor(const struct window *win, const struct rect *clip,
+                         unsigned global_alpha)
 {
     struct rect frame, bar, maximize, minimize, close, tclip, o, park;
     bool foc = (focus == win_index(win));
-    uint32_t border = foc ? wm_theme.border_active : wm_theme.border_inactive;
+    uint32_t active_rgb = wm_cfg.border_active_rgb
+                        ? wm_cfg.border_active_rgb : wm_theme.accent;
+    uint32_t inactive_rgb = wm_cfg.border_inactive_rgb
+                          ? wm_cfg.border_inactive_rgb
+                          : wm_theme.border_inactive;
+    uint32_t border = foc ? active_rgb : inactive_rgb;
+    int bw = win_border_w(win);
     uint32_t barbg  = foc ? wm_theme.title_active  : wm_theme.title_inactive;
     uint32_t edge   = foc ? wm_theme.accent        : wm_theme.border_inactive;
     uint32_t text   = foc ? wm_theme.text_active   : wm_theme.text_inactive;
@@ -796,89 +1241,179 @@ static void paint_decor(const struct window *win, const struct rect *clip)
 
     win_frame(win, &frame);
 
-    /* 1px border, drawn as four bars so the client area is never touched */
-    fill_clip(clip, frame.x, frame.y, frame.w, WM_BORDER, border);
-    fill_clip(clip, frame.x, frame.y + frame.h - WM_BORDER, frame.w,
-              WM_BORDER, border);
-    fill_clip(clip, frame.x, frame.y, WM_BORDER, frame.h, border);
-    fill_clip(clip, frame.x + frame.w - WM_BORDER, frame.y, WM_BORDER,
-              frame.h, border);
+    /* Configurable border ring, drawn as four bars so the client area is
+     * never touched. The accent ring remains visible in borderless-title
+     * layouts, which is how focus is communicated there. */
+    {
+        int radius = rounded_radius(win);
+        if (bw > 0) {
+            fill_round_clip(clip, &frame, radius, frame.x, frame.y,
+                            frame.w, bw, border, global_alpha);
+            fill_round_clip(clip, &frame, radius, frame.x,
+                            frame.y + frame.h - bw, frame.w, bw, border, global_alpha);
+            fill_round_clip(clip, &frame, radius, frame.x, frame.y,
+                            bw, frame.h, border, global_alpha);
+            fill_round_clip(clip, &frame, radius,
+                            frame.x + frame.w - bw, frame.y, bw,
+                            frame.h, border, global_alpha);
+        }
+    }
 
     win_title_rects(win, &bar, &maximize, &minimize, &close);
     win_park_rect(win, &maximize, &park);
-    fill_clip(clip, bar.x, bar.y, bar.w, bar.h, barbg);
-    fill_clip(clip, bar.x, bar.y + bar.h - 2, bar.w, 2, edge);
+    if (bar.h <= 0)
+        return;
+    for (int yy = 0; yy < bar.h; yy++) {
+        unsigned alpha = bar.h > 1 ?
+                         30U - (unsigned)yy * 30U / (unsigned)(bar.h - 1) : 0;
+        fill_round_clip(clip, &frame, rounded_radius(win), bar.x, bar.y + yy,
+                        bar.w, 1, blend_px(barbg, 0xFFFFFFU, alpha), global_alpha);
+    }
+    fill_round_clip(clip, &frame, rounded_radius(win), bar.x, bar.y,
+                    bar.w, 1, blend_px(barbg, 0xFFFFFFU, 72), global_alpha);
+    fill_round_clip(clip, &frame, rounded_radius(win), bar.x,
+                    bar.y + bar.h - 2, bar.w, 2, edge, global_alpha);
 
     /* Title text, clipped to the space left of the caption buttons so a
      * long name is cut off rather than scribbled over the buttons. */
-    tclip.x = bar.x + WM_TITLE_PAD;
-    tclip.y = bar.y;
-    tclip.h = bar.h - 1;
-    tclip.w = (park.w ? park.x - 8 :
-               maximize.w ? maximize.x - 8 :
-               minimize.w ? minimize.x - 8 :
-               close.w ? close.x - 8 : bar.x + bar.w - 4) - tclip.x;
-    if (tclip.w > 0 && rect_isect(&tclip, clip, &o))
-        text_clip(&o, tclip.x, bar.y + (WM_TITLE_H - FONT_H) / 2,
-                  win->title, text, barbg);
+    {
+        struct caption_face capface;
+        int before_buttons = wm_scale_dim(8, wm_cfg.font_scale);
+        int no_button_end = wm_scale_dim(4, wm_cfg.font_scale);
+
+        caption_face_get(&capface);
+        tclip.x = bar.x + wm_title_pad();
+        tclip.y = bar.y;
+        tclip.h = bar.h - 1;
+        tclip.w = (park.w ? park.x - before_buttons :
+                   maximize.w ? maximize.x - before_buttons :
+                   minimize.w ? minimize.x - before_buttons :
+                   close.w ? close.x - before_buttons :
+                   bar.x + bar.w - no_button_end) - tclip.x;
+        if (tclip.w > 0 && rect_isect(&tclip, clip, &o))
+            text_clip_aa(&o, tclip.x,
+                         bar.y + (bar.h - capface.h) / 2,
+                         win->title, text, global_alpha);
+    }
 
     if (maximize.w) {
-        caption_button(clip, &maximize, mbg);
+        caption_button(clip, &maximize, mbg, global_alpha);
         if (win->maximized) {
-            fill_clip(clip, maximize.x + 7, maximize.y + 4, 7, 1, mfg);
-            fill_clip(clip, maximize.x + 13, maximize.y + 4, 1, 7, mfg);
-            fill_clip(clip, maximize.x + 4, maximize.y + 7, 7, 2, mfg);
-            fill_clip(clip, maximize.x + 4, maximize.y + 13, 7, 1, mfg);
-            fill_clip(clip, maximize.x + 4, maximize.y + 7, 1, 7, mfg);
-            fill_clip(clip, maximize.x + 10, maximize.y + 7, 1, 7, mfg);
+            icon_part(clip, &maximize, 7, 4, 7, 1, mfg, global_alpha);
+            icon_part(clip, &maximize, 13, 4, 1, 7, mfg, global_alpha);
+            icon_part(clip, &maximize, 4, 7, 7, 2, mfg, global_alpha);
+            icon_part(clip, &maximize, 4, 13, 7, 1, mfg, global_alpha);
+            icon_part(clip, &maximize, 4, 7, 1, 7, mfg, global_alpha);
+            icon_part(clip, &maximize, 10, 7, 1, 7, mfg, global_alpha);
         } else {
-            fill_clip(clip, maximize.x + 5, maximize.y + 5, 8, 2, mfg);
-            fill_clip(clip, maximize.x + 5, maximize.y + 12, 8, 1, mfg);
-            fill_clip(clip, maximize.x + 5, maximize.y + 5, 1, 8, mfg);
-            fill_clip(clip, maximize.x + 12, maximize.y + 5, 1, 8, mfg);
+            icon_part(clip, &maximize, 5, 5, 8, 2, mfg, global_alpha);
+            icon_part(clip, &maximize, 5, 12, 8, 1, mfg, global_alpha);
+            icon_part(clip, &maximize, 5, 5, 1, 8, mfg, global_alpha);
+            icon_part(clip, &maximize, 12, 5, 1, 8, mfg, global_alpha);
         }
     }
 
     if (park.w) {
         /* Hangar: an arrow settling onto a bay floor. */
-        int cx = park.x + park.w / 2;
-
-        caption_button(clip, &park, mbg);
-        fill_clip(clip, cx - 1, park.y + 4, 2, park.h - 10, mfg);
-        for (int i = 1; i <= 3; i++)
-            fill_clip(clip, cx - 1 - i, park.y + park.h - 7 - i,
-                      2 + 2 * i, 1, mfg);
-        fill_clip(clip, park.x + 4, park.y + park.h - 4, park.w - 8, 1, mfg);
-        fill_clip(clip, park.x + 4, park.y + park.h - 7, 1, 3, mfg);
-        fill_clip(clip, park.x + park.w - 5, park.y + park.h - 7, 1, 3, mfg);
+        caption_button(clip, &park, mbg, global_alpha);
+        icon_part(clip, &park, 8, 4, 2, 8, mfg, global_alpha);
+        icon_part(clip, &park, 7, 10, 4, 1, mfg, global_alpha);
+        icon_part(clip, &park, 6, 9, 6, 1, mfg, global_alpha);
+        icon_part(clip, &park, 5, 8, 8, 1, mfg, global_alpha);
+        icon_part(clip, &park, 4, 14, 10, 1, mfg, global_alpha);
+        icon_part(clip, &park, 4, 11, 1, 3, mfg, global_alpha);
+        icon_part(clip, &park, 13, 11, 1, 3, mfg, global_alpha);
     }
 
     if (minimize.w) {
-        caption_button(clip, &minimize, mbg);
-        fill_clip(clip, minimize.x + 5, minimize.y + minimize.h - 6,
-                  minimize.w - 10, 2, mfg);
+        caption_button(clip, &minimize, mbg, global_alpha);
+        icon_part(clip, &minimize, 5, 12, 8, 2, mfg, global_alpha);
     }
 
     if (close.w) {
         uint32_t cbg = foc ? wm_theme.close_bg : wm_theme.border_inactive;
         uint32_t cfg = foc ? wm_theme.close_fg : wm_theme.text_inactive;
+        int inset = wm_prop_dim(5, close.w, WM_METRICS_BUTTON_SZ);
+        int segw = wm_prop_dim_min1(2, close.w, WM_METRICS_BUTTON_SZ);
+        int segh = wm_prop_dim_min1(1, close.h, WM_METRICS_BUTTON_SZ);
 
-        caption_button(clip, &close, cbg);
-        for (int i = 5; i < close.w - 5; i++) {
-            fill_clip(clip, close.x + i, close.y + i, 2, 1, cfg);
-            fill_clip(clip, close.x + i,
-                      close.y + close.h - 1 - i, 2, 1, cfg);
+        caption_button(clip, &close, cbg, global_alpha);
+        for (int i = inset; i < close.w - inset; i++) {
+            fill_clip_alpha(clip, close.x + i, close.y + i, segw, segh,
+                            cfg, global_alpha);
+            fill_clip_alpha(clip, close.x + i,
+                            close.y + close.h - segh - i, segw, segh,
+                            cfg, global_alpha);
         }
     }
 }
 
+static void blit_client_clip(const struct window *win,
+                             const struct rect *clip, unsigned global_alpha)
+{
+    uint32_t *back = fb_back();
+    struct rect frame, r, o;
+    int radius, stride, x, y, draw_h;
+
+    if (!global_alpha)
+        return;
+    draw_h = win_draw_h(win);
+    if (!back) {
+        if (global_alpha == 255)
+            blit_clip(clip, win_draw_x(win), win_draw_y(win), win->w, draw_h,
+                      win->pix, win->w);
+        return;
+    }
+    radius = rounded_radius(win);
+    if (!radius && global_alpha == 255) {
+        blit_clip(clip, win_draw_x(win), win_draw_y(win), win->w, draw_h,
+                  win->pix, win->w);
+        return;
+    }
+    win_frame(win, &frame);
+    x = win_draw_x(win);
+    y = win_draw_y(win);
+    r.x = x; r.y = y; r.w = win->w; r.h = draw_h;
+    if (!rect_isect(&r, clip, &o))
+        return;
+    stride = (int)fb_width();
+    for (int row = 0; row < o.h; row++) {
+        int py = o.y + row;
+        const uint32_t *srcrow = win->pix +
+            (uint64_t)(py - y) * (uint64_t)win->w;
+        uint32_t *dstrow = back + (uint64_t)py * (uint64_t)stride;
+        for (int col = 0; col < o.w; col++) {
+            int px = o.x + col;
+            uint32_t pxv = srcrow[px - x];
+            unsigned alpha = radius ?
+                alpha_mul(frame_corner_alpha(&frame, radius, px, py),
+                          global_alpha) : global_alpha;
+            if (alpha == 255)
+                dstrow[px] = pxv;
+            else if (alpha)
+                dstrow[px] = blend_px(dstrow[px], pxv, alpha);
+        }
+    }
+}
+
+static unsigned win_paint_alpha(const struct window *win)
+{
+    if (win->fx.kind != WM_FX_NONE)
+        return win->fx.alpha;
+    return 255;
+}
+
 static void paint_window(const struct window *win, const struct rect *clip)
 {
+    unsigned alpha = win_paint_alpha(win);
+
+    if (!alpha)
+        return;
     if (win_decorated(win)) {
-        paint_shadow(win, clip);
-        paint_decor(win, clip);
+        paint_shadow(win, clip, alpha);
+        paint_decor(win, clip, alpha);
     }
-    blit_clip(clip, win->x, win->y, win->w, win->h, win->pix, win->w);
+    blit_client_clip(win, clip, alpha);
 }
 
 static void paint_cursor(const struct rect *clip)
@@ -894,6 +1429,21 @@ static void paint_cursor(const struct rect *clip)
         return;
 
     stride = (int)fb_width();
+    for (int r = 0; r < o.h; r++) {
+        const char *row = wm_cursor[o.y - ptr_y + r];
+        int py = o.y + r + 1;
+        for (int c = 0; c < o.w; c++) {
+            char ch = row[o.x - ptr_x + c];
+            int px = o.x + c + 1;
+            uint32_t *dst;
+            if (ch == ' ' || px >= (int)fb_width() || py >= (int)fb_height() ||
+                px < clip->x || py < clip->y ||
+                px >= clip->x + clip->w || py >= clip->y + clip->h)
+                continue;
+            dst = back + (uint64_t)py * (uint64_t)stride;
+            dst[px] = blend_px(dst[px], 0, 72);
+        }
+    }
     for (int r = 0; r < o.h; r++) {
         const char *row = wm_cursor[o.y - ptr_y + r];
         uint32_t *dst = back + (uint64_t)(o.y + r) * (uint64_t)stride;
@@ -934,9 +1484,26 @@ static void compose_rect(const struct rect *clip)
 
     for (int i = 0; i < nz; i++) {
         struct window *win = &wins[zord[i]];
-        if (!win_visible(win) || !win->pix)
+        if ((!win_visible(win) && !win_close_ghost(win) &&
+             !win_min_fx_visible(win)) || !win->pix)
             continue;
         paint_window(win, clip);
+    }
+
+    if (resizing >= 0 && resizing < WM_MAX_WINDOWS &&
+        wins[resizing].used && !wins[resizing].dying) {
+        struct window *win = &wins[resizing];
+        int bw = win_border_w(win);
+        int th = win_title_h(win);
+        int x = win->x - bw - 1;
+        int y = win->y - th - bw - 1;
+        int w = resize_w + 2 * bw + 2;
+        int h = resize_h + th + 2 * bw + 2;
+        uint32_t c = wm_theme.accent;
+        fill_clip(clip, x, y, w, 2, c);
+        fill_clip(clip, x, y + h - 2, w, 2, c);
+        fill_clip(clip, x, y + 2, 2, h - 4, c);
+        fill_clip(clip, x + w - 2, y + 2, 2, h - 4, c);
     }
 
     paint_cursor(clip);
@@ -953,6 +1520,9 @@ enum {
     HIT_MINIMIZE,
     HIT_CLOSE,
     HIT_FRAME,
+    HIT_RESIZE_R,
+    HIT_RESIZE_B,
+    HIT_RESIZE_BR,
 };
 
 /* Topmost window under (mx,my), with the region it was hit in. */
@@ -972,7 +1542,26 @@ static int hit_test(int mx, int my, int *region)
         if (!rect_contains(&frame, mx, my))
             continue;
 
-        client.x = win->x; client.y = win->y;
+        if (win_decorated(win)) {
+            int grab = 6, corner = 10;
+            int edge_x = frame.x + frame.w - grab;
+            int edge_y = frame.y + frame.h - grab;
+            int corner_x = frame.x + frame.w - corner;
+            int corner_y = frame.y + frame.h - corner;
+            if (mx >= corner_x && my >= corner_y) {
+                *region = HIT_RESIZE_BR;
+                return idx;
+            }
+            if (mx >= edge_x && my >= frame.y + win_title_h(win)) {
+                *region = HIT_RESIZE_R;
+                return idx;
+            }
+            if (my >= edge_y && mx >= frame.x) {
+                *region = HIT_RESIZE_B;
+                return idx;
+            }
+        }
+        client.x = win_draw_x(win); client.y = win_draw_y(win);
         client.w = win->w; client.h = win->h;
         if (rect_contains(&client, mx, my)) {
             *region = HIT_CLIENT;
@@ -1008,19 +1597,262 @@ static int hit_test(int mx, int my, int *region)
     return -1;
 }
 
+static int wm_resize_window(int slot, int nw, int nh);
+static void move_window(int idx, int nx, int ny);
+static void move_window_animated(int idx, int nx, int ny);
+static void sync_window_visibility(int idx);
+static void scratchpad_hide_window(int idx, bool rotate);
+static int scratchpad_find_shown(void);
+
+/* Caller holds wm_lock(). Arrange the visible decorated windows on one
+ * workspace into its active flight formation. Slot zero follows the focused
+ * window when possible; the rest follow top-down stacking order. BSP is a
+ * stateless balanced solver rather than a persistent leaf tree: a newly
+ * created window is raised+focused and therefore enters as slot zero,
+ * rebalancing the layout instead of splitting the previously focused leaf.
+ * That is deterministic and overlap-free (host-tested); it is not meant to
+ * emulate bspwm's insertion history. */
+static void apply_formation(int ws)
+{
+    int slots[WM_MAX_WINDOWS];
+    struct wm_form_rect rects[WM_MAX_WINDOWS];
+    int n = 0;
+
+    if (ws < 0 || ws >= K_WM_MAX_WORKSPACES ||
+        ws_formation[ws] == K_WM_FORM_FREE)
+        return;
+    if (focus >= 0 && focus < WM_MAX_WINDOWS) {
+        struct window *fw = &wins[focus];
+        if (fw->used && !fw->dying && !fw->minimized && win_decorated(fw) &&
+            !fw->floating && !fw->fullscreen &&
+            !wm_scratchpad_tiling_excluded(fw->scratchpad,
+                                           fw->scratchpad_shown) &&
+            (int)fw->workspace == ws)
+            slots[n++] = focus;
+    }
+    for (int zi = nz - 1; zi >= 0 && n < WM_MAX_WINDOWS; zi--) {
+        int idx = zord[zi];
+        struct window *win = &wins[idx];
+        if (idx == focus || !win->used || win->dying || win->minimized ||
+            !win_decorated(win) || win->floating || win->fullscreen ||
+            wm_scratchpad_tiling_excluded(win->scratchpad,
+                                          win->scratchpad_shown) ||
+            (int)win->workspace != ws)
+            continue;
+        slots[n++] = idx;
+    }
+    if (!n)
+        return;
+    struct wm_form_params params = {
+        ws_formation[ws], (int)fb_width(), (int)fb_height(),
+        (int)wm_cfg.top_inset, (int)wm_cfg.bottom_inset,
+        wm_title_height(wm_cfg.titlebar_mode, wm_cfg.font_scale),
+        (int)wm_cfg.border_width, (int)wm_cfg.gaps_inner,
+        (int)wm_cfg.gaps_outer, (int)wm_cfg.master_ratio_pct
+    };
+    if (!wm_formation_solve_ex(&params, n, rects))
+        return;
+    for (int i = 0; i < n; i++) {
+        struct window *win = &wins[slots[i]];
+        if (win->maximized)
+            win->maximized = false;
+        if (wm_resize_window(slots[i], rects[i].w, rects[i].h) == 0)
+            move_window_animated(slots[i], rects[i].x, rects[i].y);
+    }
+}
+
+static const char *formation_name(unsigned mode)
+{
+    switch (mode) {
+    case K_WM_FORM_WINGMAN: return "wingman";
+    case K_WM_FORM_GRID:    return "grid";
+    case K_WM_FORM_DECK:    return "deck";
+    case K_WM_FORM_BSP:     return "bsp";
+    case K_WM_FORM_MONOCLE: return "monocle";
+    default:                return "free";
+    }
+}
+
 /* ------------------------------------------------------- input routing */
 
 static int wm_resize_window(int slot, int nw, int nh);
+static void finish_close_animation(struct window *win);
+
+static uint64_t anim_ticks(uint32_t ms)
+{
+    uint64_t ticks = ((uint64_t)ms * TIMER_HZ + 999) / 1000;
+
+    return ticks ? ticks : 1;
+}
+
+/* Caller has already stored the logical destination in x/y. cur_x/cur_y are
+ * the visible position and glide back to that destination under wm_tick(). */
+static void begin_translation_animation(struct window *win, int sx, int sy,
+                                        uint64_t duration)
+{
+    win->anim_x0 = sx;
+    win->anim_y0 = sy;
+    win->cur_x = sx;
+    win->cur_y = sy;
+    win->anim_start = timer_ticks();
+    win->anim_dur = duration ? duration : 1;
+    win->anim_active = (sx != win->x || sy != win->y);
+    if (!win->anim_active) {
+        win->cur_x = win->x;
+        win->cur_y = win->y;
+    }
+}
+
+/* Opening uses opacity rather than pixel scaling: the bottom-up compositor
+ * already has the correct underneath pixels in the backbuffer, so fading the
+ * frame, decorations and client together is both exact at completion and
+ * inexpensive compared with resampling the client image. */
+static void start_open_animation(struct window *win)
+{
+    if (!wm_cfg.anim_ms || (win->flags & K_WIN_DESKTOP) || !win_visible(win))
+        return;
+    wm_fx_start(&win->fx, WM_FX_OPEN, timer_ticks(),
+                anim_ticks(wm_cfg.anim_ms));
+}
+
+/* Minimize uses the cheap half of a genie effect: the decorated frame keeps
+ * its width, loses visible client rows, sinks slightly, and fades out. The
+ * client image is clipped, never resampled; the logical window size remains
+ * untouched. This is intentionally the simple fade+vertical-compression
+ * design rather than a long flight to an exact dock icon, which the shell
+ * (not the compositor) owns. */
+static void minimized_pose(const struct window *win, int base_x, int base_y,
+                           int *out_x, int *out_y, int *out_h)
+{
+    int end_h = imin(win->h, wm_minimized_visible_rows(wm_cfg.font_scale));
+    int loss = win->h - end_h;
+
+    *out_x = base_x;
+    *out_y = base_y + loss / 2 + wm_minimized_sink_px(wm_cfg.font_scale);
+    *out_h = end_h;
+}
+
+static void capture_effect_pose(const struct window *win, int *x, int *y,
+                                int *h, uint32_t *alpha)
+{
+    if (win_min_fx_active(win)) {
+        *x = win->fx.cur_x;
+        *y = win->fx.cur_y;
+        *h = win->fx.cur_h;
+        *alpha = win->fx.alpha;
+    } else {
+        *x = win_draw_x(win);
+        *y = win_draw_y(win);
+        *h = win->h;
+        *alpha = 255;
+    }
+}
+
+static bool start_minimize_animation(struct window *win)
+{
+    int sx, sy, sh, ex, ey, eh;
+    uint32_t alpha;
+    bool reversing_restore = win->fx.kind == WM_FX_RESTORE;
+
+    if (!wm_cfg.anim_ms || (win->flags & K_WIN_DESKTOP) || !win->pix)
+        return false;
+    if (!win_visible(win) && !reversing_restore)
+        return false;
+
+    capture_effect_pose(win, &sx, &sy, &sh, &alpha);
+    /* The endpoint is anchored to the logical restore rectangle, not to a
+     * possibly mid-flight visual position, so minimize/restore/minimize
+     * sequences cannot accumulate downward drift. */
+    minimized_pose(win, win->x, win->y, &ex, &ey, &eh);
+
+    /* A formation/maximize translation and a minimize compression must not
+     * fight over cur_x/cur_y. The compression effect owns visible geometry
+     * until it completes; logical x/y remain the restore destination. */
+    win->anim_active = false;
+    win->cur_x = win->x;
+    win->cur_y = win->y;
+    win->fx_focus_on_done = false;
+    wm_fx_start_geometry(&win->fx, WM_FX_MINIMIZE, timer_ticks(),
+                         anim_ticks(wm_cfg.anim_ms), sx, sy, sh,
+                         ex, ey, eh);
+    win->fx.alpha0 = alpha;
+    win->fx.alpha = alpha;
+    return true;
+}
+
+/* Begin the reverse compression. `use_pose` supplies the live midpoint when
+ * a minimize is reversed before completion; otherwise start from the same
+ * compressed pose the minimize animation would have ended in. */
+static bool start_restore_animation(struct window *win, bool use_pose,
+                                    int sx, int sy, int sh,
+                                    uint32_t start_alpha)
+{
+    if (!wm_cfg.anim_ms || (win->flags & K_WIN_DESKTOP) || !win->pix)
+        return false;
+    if (!win->pinned && (int)win->workspace != current_ws)
+        return false;
+
+    if (!use_pose)
+        minimized_pose(win, win->x, win->y, &sx, &sy, &sh);
+
+    /* The restore effect itself travels from the compressed pose to the
+     * final logical position, so no separate formation translation may be
+     * left running underneath it. Other windows in the reflow still glide. */
+    win->anim_active = false;
+    win->cur_x = win->x;
+    win->cur_y = win->y;
+    wm_fx_start_geometry(&win->fx, WM_FX_RESTORE, timer_ticks(),
+                         anim_ticks(wm_cfg.anim_ms), sx, sy, sh,
+                         win->x, win->y, win->h);
+    if (use_pose) {
+        win->fx.alpha0 = start_alpha;
+        win->fx.alpha = start_alpha;
+    }
+    return true;
+}
+
+/* Incoming ordinary windows arrive from a small horizontal offset. The
+ * outgoing workspace has no off-screen trajectory (it is simply removed by
+ * the workspace visibility rule), so keeping the offset small avoids the
+ * illusion of a full-screen pager while still making direction legible. */
+static void workspace_slide_in(int old_ws, int new_ws)
+{
+    int offset = new_ws > old_ws ? WM_WS_SLIDE_PX : -WM_WS_SLIDE_PX;
+    uint64_t duration;
+
+    if (!wm_cfg.anim_ms)
+        return;
+    duration = anim_ticks(wm_cfg.anim_ms);
+    for (int i = 0; i < WM_MAX_WINDOWS; i++) {
+        struct window *win = &wins[i];
+
+        if (!win->used || win->dying || win->minimized ||
+            !win_decorated(win) || win->pinned || win->fullscreen ||
+            (int)win->workspace != new_ws)
+            continue;
+        begin_translation_animation(win, win->x + offset, win->y, duration);
+    }
+}
 
 static void switch_workspace(int ws)
 {
+    int old_ws;
+
     if (ws < 0 || ws >= K_WM_MAX_WORKSPACES)
         return;
     if (current_ws == ws)
         return;
+    old_ws = current_ws;
     current_ws = ws;
+    {
+        int shown = scratchpad_find_shown();
+        if (shown >= 0)
+            scratchpad_hide_window(shown, false);
+    }
     dragging = -1;
     press_grab = -1;
+    resizing = -1;
+    workspace_slide_in(old_ws, ws);
     set_focus(z_top_focusable());
     damage_all();
     pulse_emit(K_TOPIC_WIN, K_PULSE_WIN_WS, (uint32_t)current_ws, 0, "ws");
@@ -1032,9 +1864,12 @@ static void move_window(int idx, int nx, int ny)
     struct rect before, after;
 
     win_bounds(win, &before);
+    win->anim_active = false;
     win->x = nx;
     win->y = ny;
     win_clamp(win);
+    win->cur_x = win->x;
+    win->cur_y = win->y;
     win_bounds(win, &after);
 
     if (before.x == after.x && before.y == after.y)
@@ -1043,45 +1878,407 @@ static void move_window(int idx, int nx, int ny)
     damage(after.x, after.y, after.w, after.h);
 }
 
-static void minimize_window(int idx)
+/* Formation moves use the logical x/y as their destination immediately,
+ * while cur_x/cur_y glide there under wm_tick(). Direct mouse drags still
+ * use move_window() above and therefore remain instantaneous. */
+static void move_window_animated(int idx, int nx, int ny)
 {
     struct window *win = &wins[idx];
+    struct rect before, after;
+    int sx, sy;
+
+    if (!wm_cfg.anim_ms) {
+        move_window(idx, nx, ny);
+        return;
+    }
+    win_bounds(win, &before);
+    sx = win->anim_active ? win->cur_x : win->x;
+    sy = win->anim_active ? win->cur_y : win->y;
+    win->x = nx;
+    win->y = ny;
+    win_clamp(win);
+    begin_translation_animation(win, sx, sy, anim_ticks(wm_cfg.anim_ms));
+    win_bounds(win, &after);
+    damage(before.x, before.y, before.w, before.h);
+    damage(after.x, after.y, after.w, after.h);
+}
+
+/* Translation uses the shared integer cubic ease-out: fast at departure,
+ * soft at arrival, and exact on the final tick. Opacity effects are stepped
+ * independently so a formation move and an open/close fade can overlap. */
+static void step_window_animations(void)
+{
+    uint64_t now = timer_ticks();
+
+    for (int i = 0; i < WM_MAX_WINDOWS; i++) {
+        struct window *win = &wins[i];
+        struct rect before, after;
+
+        if (win->used && !win->dying && win->anim_active) {
+            uint64_t el = now - win->anim_start;
+
+            win_bounds(win, &before);
+            if (el >= win->anim_dur) {
+                win->anim_active = false;
+                win->cur_x = win->x;
+                win->cur_y = win->y;
+            } else {
+                uint32_t ratio = wm_anim_ease_out_q10(el, win->anim_dur);
+                win->cur_x = wm_anim_lerp(win->anim_x0, win->x, ratio);
+                win->cur_y = wm_anim_lerp(win->anim_y0, win->y, ratio);
+            }
+            win_bounds(win, &after);
+            damage(before.x, before.y, before.w, before.h);
+            damage(after.x, after.y, after.w, after.h);
+        }
+
+        if (win->used && win->fx.kind != WM_FX_NONE &&
+            (!win->dying || win->closing)) {
+            uint8_t kind = win->fx.kind;
+            bool done;
+
+            win_bounds(win, &before);
+            done = wm_fx_step(&win->fx, now);
+            if (win->closing && done) {
+                finish_close_animation(win);
+                continue;
+            }
+
+            /* Alpha effects invalidate their static frame once per tick.
+             * Minimize/restore additionally change the frame rectangle, so
+             * invalidate both the old and new compressed geometry. */
+            win_bounds(win, &after);
+            damage(before.x, before.y, before.w, before.h);
+            damage(after.x, after.y, after.w, after.h);
+
+            if (done && kind == WM_FX_RESTORE) {
+                bool take_focus = win->fx_focus_on_done;
+
+                /* Input and hit-testing stay disabled until this exact tick:
+                 * minimized remains set for the whole reverse animation. */
+                win->minimized = false;
+                win->fx_focus_on_done = false;
+                win_bounds(win, &after);
+                damage(after.x, after.y, after.w, after.h);
+                if (take_focus)
+                    set_focus(win_index(win));
+            }
+        }
+    }
+}
+
+/* ---------------------------------------------------------- scratchpad */
+
+static void scratchpad_cancel_effects(struct window *win)
+{
+    win->anim_active = false;
+    win->cur_x = win->x;
+    win->cur_y = win->y;
+    win->fx.kind = WM_FX_NONE;
+    win->fx.alpha = 255;
+    win->fx_focus_on_done = false;
+}
+
+static bool scratchpad_window_live(int idx)
+{
+    return idx >= 0 && idx < WM_MAX_WINDOWS && wins[idx].used &&
+           !wins[idx].dying && !(wins[idx].flags & K_WIN_DESKTOP);
+}
+
+/* Hide a shown scratchpad window without minimizing it. Rotation is part of
+ * the scratchpad-show cycling state machine: a window hidden by that toggle
+ * becomes the least-recent entry, so the next press reaches the next window. */
+static void scratchpad_hide_window(int idx, bool rotate)
+{
+    struct window *win;
     struct rect bounds;
 
-    if (win->minimized || (win->flags & K_WIN_DESKTOP))
+    if (!scratchpad_window_live(idx))
         return;
+    win = &wins[idx];
+    if (!win->scratchpad || !win->scratchpad_shown)
+        return;
+
     win_bounds(win, &bounds);
+    win->scratchpad_shown = false;
+    scratchpad_cancel_effects(win);
+    if (dragging == idx)
+        dragging = -1;
+    if (resizing == idx)
+        resizing = -1;
+    if (press_grab == idx)
+        press_grab = -1;
     if (focus == idx)
         set_focus(-1);
-    win->minimized = true;
+    if (rotate)
+        win->scratch_seq = wm_scratchpad_mark_hidden(&scratch_clock);
     damage(bounds.x, bounds.y, bounds.w, bounds.h);
     if (focus < 0)
         set_focus(z_top_focusable());
 }
 
+static void scratchpad_move_window(int idx)
+{
+    struct window *win;
+
+    if (!scratchpad_window_live(idx))
+        return;
+    win = &wins[idx];
+    if (!win_decorated(win))
+        return;
+
+    /* Re-moving an already shown scratchpad window is the explicit command
+     * to put it back. Either way the command makes it the most-recent entry. */
+    win->scratch_seq = wm_scratchpad_mark_moved(&scratch_clock);
+    if (win->scratchpad) {
+        if (win->scratchpad_shown)
+            scratchpad_hide_window(idx, false);
+        return;
+    }
+
+    /* Install the state atomically under the WM lock, then reuse the normal
+     * scratchpad hide path for damage, focus, grabs, and effect cancellation.
+     * The transient shown bit can never be observed by the compositor. */
+    win->scratchpad = true;
+    win->scratchpad_shown = true;
+    win->floating = true;
+    win->fullscreen = false;
+    win->maximized = false;
+    win->minimized = false;
+    scratchpad_hide_window(idx, false);
+    apply_formation((int)win->workspace);
+}
+
+static int scratchpad_find_shown(void)
+{
+    for (int i = 0; i < WM_MAX_WINDOWS; i++)
+        if (scratchpad_window_live(i) && wins[i].scratchpad &&
+            wins[i].scratchpad_shown)
+            return i;
+    return -1;
+}
+
+static int scratchpad_next_window(void)
+{
+    int best = -1;
+
+    for (int i = 0; i < WM_MAX_WINDOWS; i++) {
+        if (!scratchpad_window_live(i) || !wins[i].scratchpad)
+            continue;
+        if (best < 0 || wins[i].scratch_seq > wins[best].scratch_seq)
+            best = i;
+    }
+    return best;
+}
+
+static void scratchpad_show_window(int idx)
+{
+    struct window *win;
+    struct rect bounds;
+    int x, y, w, h;
+
+    if (!scratchpad_window_live(idx))
+        return;
+    win = &wins[idx];
+    if (!win->scratchpad)
+        return;
+
+    /* Shown scratchpad windows live on the current workspace and obey the
+     * same focus/raise rules as other floating windows. They are nevertheless
+     * formation-exempt because the scratchpad bit itself excludes them. */
+    win->workspace = (uint8_t)current_ws;
+    win->scratchpad_shown = true;
+    win->floating = true;
+    win->fullscreen = false;
+    win->maximized = false;
+    win->minimized = false;
+    scratchpad_cancel_effects(win);
+
+    wm_scratchpad_geometry((int)fb_width(), (int)fb_height(),
+                           (int)wm_cfg.top_inset, (int)wm_cfg.bottom_inset,
+                           win_title_h(win), win_border_w(win),
+                           &x, &y, &w, &h);
+    (void)wm_resize_window(idx, w, h);
+    move_window(idx, x, y);
+    z_raise(idx);
+    start_open_animation(win);
+    set_focus(idx);
+    win_bounds(win, &bounds);
+    damage(bounds.x, bounds.y, bounds.w, bounds.h);
+}
+
+static void scratchpad_show_action(void)
+{
+    int shown = scratchpad_find_shown();
+    int idx;
+
+    if (shown >= 0) {
+        scratchpad_hide_window(shown, true);
+        return;
+    }
+    idx = scratchpad_next_window();
+    if (idx >= 0)
+        scratchpad_show_window(idx);
+}
+
+static void minimize_window(int idx)
+{
+    struct window *win = &wins[idx];
+    struct rect bounds, start;
+    bool reversing_restore, animated;
+
+    if (!win->used || win->dying || (win->flags & K_WIN_DESKTOP))
+        return;
+    if (win->scratchpad) {
+        if (win->scratchpad_shown)
+            scratchpad_hide_window(idx, true);
+        return;
+    }
+    reversing_restore = win->minimized && win->fx.kind == WM_FX_RESTORE;
+    if (win->minimized && !reversing_restore)
+        return;
+
+    win_bounds(win, &bounds);
+    animated = start_minimize_animation(win);
+    if (focus == idx)
+        set_focus(-1);
+    win->minimized = true;
+    win->fx_focus_on_done = false;
+
+    /* Once the collapse starts the window is logically minimized, so none
+     * of the input grabs that existed before the button/policy request may
+     * continue to move, resize, or deliver pointer events to it. */
+    if (dragging == idx)
+        dragging = -1;
+    if (resizing == idx)
+        resizing = -1;
+    if (press_grab == idx)
+        press_grab = -1;
+
+    if (!animated) {
+        win->anim_active = false;
+        win->cur_x = win->x;
+        win->cur_y = win->y;
+        win->fx.kind = WM_FX_NONE;
+        win->fx.alpha = 255;
+    }
+
+    damage(bounds.x, bounds.y, bounds.w, bounds.h);
+    if (animated) {
+        win_bounds(win, &start);
+        damage(start.x, start.y, start.w, start.h);
+    }
+    if (focus < 0)
+        set_focus(z_top_focusable());
+    apply_formation((int)win->workspace);
+}
+
 static void restore_window(int idx, bool activate)
 {
     struct window *win = &wins[idx];
-    struct rect bounds;
+    struct rect final_bounds, start_bounds;
+    bool was_minimized, reversing_minimize, animated;
+    int sx = 0, sy = 0, sh = 0;
+    uint32_t start_alpha = 0;
 
-    if (win->flags & K_WIN_DESKTOP)
+    if (!win->used || win->dying || (win->flags & K_WIN_DESKTOP))
         return;
+    /* A second click/Alt-Tab during the reverse animation must not restart
+     * it (and particularly must not pop alpha or geometry back to zero). */
+    if (win->minimized && win->fx.kind == WM_FX_RESTORE) {
+        struct rect bounds;
+
+        if (activate)
+            win->fx_focus_on_done = true;
+        if (z_raise(idx)) {
+            win_bounds(win, &bounds);
+            damage(bounds.x, bounds.y, bounds.w, bounds.h);
+        }
+        return;
+    }
+
+    reversing_minimize = win->minimized && win->fx.kind == WM_FX_MINIMIZE;
+    if (reversing_minimize)
+        capture_effect_pose(win, &sx, &sy, &sh, &start_alpha);
+
     if (activate && win_decorated(win) && !win->pinned &&
         (int)win->workspace != current_ws)
         switch_workspace(win->workspace);
+
+    was_minimized = win->minimized;
+    if (!was_minimized) {
+        struct rect bounds;
+
+        z_raise(idx);
+        win_bounds(win, &bounds);
+        damage(bounds.x, bounds.y, bounds.w, bounds.h);
+        if (activate)
+            set_focus(idx);
+        apply_formation((int)win->workspace);
+        return;
+    }
+
+    /* Make the window logically visible long enough for formation placement
+     * to assign its final tile. The compositor lock is held throughout, so
+     * no frame can catch this temporary state before the restore effect (or
+     * the instant path below) is installed. */
     win->minimized = false;
     z_raise(idx);
-    win_bounds(win, &bounds);
-    damage(bounds.x, bounds.y, bounds.w, bounds.h);
-    if (activate)
-        set_focus(idx);
+    apply_formation((int)win->workspace);
+
+    win->anim_active = false;
+    win->cur_x = win->x;
+    win->cur_y = win->y;
+    win_bounds(win, &final_bounds);
+
+    animated = start_restore_animation(win, reversing_minimize,
+                                       sx, sy, sh, start_alpha);
+    if (animated) {
+        win->minimized = true;     /* hit tests and keyboard stay off */
+        win->fx_focus_on_done = activate;
+        win_bounds(win, &start_bounds);
+        damage(start_bounds.x, start_bounds.y, start_bounds.w,
+               start_bounds.h);
+        damage(final_bounds.x, final_bounds.y, final_bounds.w,
+               final_bounds.h);
+    } else {
+        win->fx.kind = WM_FX_NONE;
+        win->fx.alpha = 255;
+        win->fx_focus_on_done = false;
+        damage(final_bounds.x, final_bounds.y, final_bounds.w,
+               final_bounds.h);
+        if (activate)
+            set_focus(idx);
+    }
+}
+
+static void maximized_client_geometry(const struct window *win,
+                                      int *wx, int *wy, int *ww, int *wh)
+{
+    int sw = (int)fb_width(), sh = (int)fb_height();
+
+    *wx = 0;
+    *wy = win_decorated(win)
+        ? win_title_h(win) + (int)wm_cfg.top_inset
+        : (int)wm_cfg.top_inset;
+    *ww = sw;
+    *wh = sh - *wy - (int)wm_cfg.bottom_inset;
+
+    if (*wh < 48) {
+        *wy = win_decorated(win) ? win_title_h(win) + win_border_w(win) : 0;
+        *wh = sh - *wy - win_border_w(win);
+    }
+    if (*ww < 64) *ww = 64;
+    if (*ww > WM_MAX_W) *ww = WM_MAX_W;
+    if (*wh < 48) *wh = 48;
+    if (*wh > WM_MAX_H) *wh = WM_MAX_H;
 }
 
 static int toggle_maximize(int slot)
 {
     struct window *win;
     struct rect bounds;
-    int sw = (int)fb_width(), sh = (int)fb_height();
+    int wx, wy, ww, wh;
 
     if (slot < 0 || slot >= WM_MAX_WINDOWS)
         return -1;
@@ -1090,19 +2287,7 @@ static int toggle_maximize(int slot)
         return -1;
 
     if (!win->maximized) {
-        int wx = 0;
-        int wy = win_decorated(win) ? (WM_DECOR_TITLE_H + 34) : 34;
-        int ww = sw;
-        int wh = sh - wy - 58;
-
-        if (wh < 48) {
-            wy = win_decorated(win) ? (WM_DECOR_TITLE_H + WM_BORDER) : 0;
-            wh = sh - wy - (win_decorated(win) ? WM_BORDER : 0);
-        }
-        if (ww < 64) ww = 64;
-        if (ww > WM_MAX_W) ww = WM_MAX_W;
-        if (wh < 48) wh = 48;
-        if (wh > WM_MAX_H) wh = WM_MAX_H;
+        maximized_client_geometry(win, &wx, &wy, &ww, &wh);
 
         win->orig_x = win->x;
         win->orig_y = win->y;
@@ -1112,7 +2297,7 @@ static int toggle_maximize(int slot)
         if (wm_resize_window(slot, ww, wh) < 0)
             return -1;
         win->maximized = true;
-        move_window(slot, wx, wy);
+        move_window_animated(slot, wx, wy);
         win_bounds(win, &bounds);
         damage(bounds.x, bounds.y, bounds.w, bounds.h);
     } else {
@@ -1122,7 +2307,7 @@ static int toggle_maximize(int slot)
         if (wm_resize_window(slot, rw, rh) < 0)
             return -1;
         win->maximized = false;
-        move_window(slot, win->orig_x, win->orig_y);
+        move_window_animated(slot, win->orig_x, win->orig_y);
         win_bounds(win, &bounds);
         damage(bounds.x, bounds.y, bounds.w, bounds.h);
     }
@@ -1151,21 +2336,181 @@ static void focus_next_window(void)
         idx = zord[pos];
         if (wins[idx].used && !wins[idx].dying &&
             !(wins[idx].flags & (K_WIN_DESKTOP | K_WIN_OVERLAY)) &&
-            ((wins[idx].flags & K_WIN_NODECOR) || wins[idx].pinned ||
-             (int)wins[idx].workspace == current_ws)) {
+            !win_scratchpad_hidden(&wins[idx]) &&
+            win_workspace_visible(&wins[idx])) {
             restore_window(idx, true);
             return;
         }
     }
 }
 
-static void route_to_desktop(uint32_t key)
+static void focus_direction(int forward)
+{
+    int start = nz - 1;
+
+    if (!nz)
+        return;
+    if (!forward) {
+        focus_next_window();
+        return;
+    }
+    for (int i = 0; i < nz; i++)
+        if (zord[i] == (uint8_t)focus) {
+            start = i + 1;
+            break;
+        }
+    for (int pass = 0; pass < nz; pass++) {
+        int pos = (start + pass) % nz;
+        int idx = zord[pos];
+
+        if (wins[idx].used && !wins[idx].dying &&
+            !(wins[idx].flags & (K_WIN_DESKTOP | K_WIN_OVERLAY)) &&
+            !win_scratchpad_hidden(&wins[idx]) &&
+            win_workspace_visible(&wins[idx])) {
+            restore_window(idx, true);
+            return;
+        }
+    }
+}
+
+static void master_delta(int delta)
+{
+    int ratio = (int)wm_cfg.master_ratio_pct + delta;
+
+    if (ratio < 35)
+        ratio = 35;
+    if (ratio > 80)
+        ratio = 80;
+    if ((uint32_t)ratio == wm_cfg.master_ratio_pct)
+        return;
+    wm_cfg.master_ratio_pct = (uint32_t)ratio;
+    apply_formation(current_ws);
+    pulse_emit(K_TOPIC_WIN, K_PULSE_WM_CONFIG, 0, wm_cfg.master_ratio_pct,
+               "master_ratio");
+}
+
+static void toggle_floating(int idx)
+{
+    struct window *win;
+    struct rect bounds;
+
+    if (idx < 0 || idx >= WM_MAX_WINDOWS)
+        return;
+    win = &wins[idx];
+    if (!win->used || win->dying || (win->flags & K_WIN_DESKTOP))
+        return;
+    win_bounds(win, &bounds);
+    win->floating = !win->floating;
+    /* i3 treats a shown scratchpad window as an ordinary floating window:
+     * toggling it back to tiling is also the way to remove it from the
+     * scratchpad set. Hidden scratchpad windows are always floating, so the
+     * same policy escape works if one is targeted through K_WIN_CTL. */
+    if (win->scratchpad && !win->floating) {
+        win->scratchpad = false;
+        win->scratchpad_shown = false;
+        win->scratch_seq = 0;
+    }
+    if (win->floating)
+        z_raise(idx);
+    damage(bounds.x, bounds.y, bounds.w, bounds.h);
+    apply_formation((int)win->workspace);
+}
+
+/* Center the complete decorated frame in the usable work area. x/y remain
+ * client-area coordinates, so the title bar and border thickness are added
+ * back after positioning the frame itself. */
+static void center_window(int idx)
+{
+    struct window *win;
+    int bw, th, frame_w, frame_h, area_y, area_h, nx, ny;
+
+    if (idx < 0 || idx >= WM_MAX_WINDOWS)
+        return;
+    win = &wins[idx];
+    if (!win->used || win->dying || (win->flags & K_WIN_DESKTOP))
+        return;
+
+    bw = win_border_w(win);
+    th = win_title_h(win);
+    frame_w = win->w + 2 * bw;
+    frame_h = win->h + th + 2 * bw;
+    area_y = (int)wm_cfg.top_inset;
+    area_h = (int)fb_height() - area_y - (int)wm_cfg.bottom_inset;
+    if (area_h < 1) {
+        area_y = 0;
+        area_h = (int)fb_height();
+    }
+
+    nx = ((int)fb_width() - frame_w) / 2 + bw;
+    ny = area_y + (area_h - frame_h) / 2 + th + bw;
+    move_window(idx, nx, ny);
+}
+
+static void toggle_fullscreen(int idx)
+{
+    struct window *win;
+    struct rect bounds;
+    int sw, sh;
+
+    if (idx < 0 || idx >= WM_MAX_WINDOWS)
+        return;
+    win = &wins[idx];
+    if (!win->used || win->dying || (win->flags & K_WIN_DESKTOP))
+        return;
+    sw = (int)fb_width();
+    sh = (int)fb_height();
+    win_bounds(win, &bounds);
+    damage(bounds.x, bounds.y, bounds.w, bounds.h);
+    if (!win->fullscreen) {
+        win->orig_x = win->x;
+        win->orig_y = win->y;
+        win->orig_w = win->w;
+        win->orig_h = win->h;
+        if (wm_resize_window(idx, sw, sh) == 0) {
+            win->fullscreen = true;
+            win->maximized = false;
+            move_window(idx, 0, 0);
+        }
+    } else {
+        int rw = imax(64, imin(WM_MAX_W, win->orig_w));
+        int rh = imax(48, imin(WM_MAX_H, win->orig_h));
+
+        win->fullscreen = false;
+        if (wm_resize_window(idx, rw, rh) == 0)
+            move_window_animated(idx, win->orig_x, win->orig_y);
+    }
+    win_bounds(win, &bounds);
+    damage(bounds.x, bounds.y, bounds.w, bounds.h);
+    apply_formation((int)win->workspace);
+}
+
+static void move_focused_workspace(int ws)
+{
+    int oldws;
+
+    if (focus < 0 || focus >= WM_MAX_WINDOWS || ws < 0 ||
+        ws >= K_WM_MAX_WORKSPACES)
+        return;
+    if (!wins[focus].used || wins[focus].dying ||
+        (wins[focus].flags & K_WIN_DESKTOP))
+        return;
+    oldws = wins[focus].workspace;
+    if (oldws == ws)
+        return;
+    wins[focus].workspace = (uint8_t)ws;
+    sync_window_visibility(focus);
+    apply_formation(oldws);
+    apply_formation(ws);
+    damage_all();
+}
+
+static void route_to_desktop(uint32_t key, uint32_t data)
 {
     for (int i = nz - 1; i >= 0; i--) {
         struct window *win = &wins[zord[i]];
 
         if (win->used && !win->dying && (win->flags & K_WIN_DESKTOP)) {
-            evq_push(win, KEV_KEY, 0, 0, key, 0);
+            evq_push(win, KEV_KEY, (int)data, 0, key, 0);
             return;
         }
     }
@@ -1214,6 +2559,20 @@ static void on_press(int mx, int my, uint32_t buttons)
         if (buttons & K_MOUSE_LEFT)
             minimize_window(idx);
         break;
+    case HIT_RESIZE_R:
+    case HIT_RESIZE_B:
+    case HIT_RESIZE_BR:
+        if (buttons & K_MOUSE_LEFT) {
+            resizing = idx;
+            resize_mode = region;
+            resize_start_w = win->w;
+            resize_start_h = win->h;
+            resize_w = win->w;
+            resize_h = win->h;
+            resize_start_x = mx;
+            resize_start_y = my;
+        }
+        break;
     case HIT_TITLE:
         if (buttons & K_MOUSE_LEFT) {
             dragging = idx;
@@ -1234,6 +2593,26 @@ static void on_move(int mx, int my, uint32_t buttons)
 {
     int region, idx;
 
+    if (resizing >= 0) {
+        struct window *win = &wins[resizing];
+        if (!win->used || win->dying) {
+            resizing = -1;
+            return;
+        }
+        damage(win->x - 3, win->y - win_title_h(win) - 3,
+               resize_w + 10, resize_h + win_title_h(win) + 10);
+        if (resize_mode != HIT_RESIZE_B)
+            resize_w = resize_start_w + mx - resize_start_x;
+        if (resize_mode != HIT_RESIZE_R)
+            resize_h = resize_start_h + my - resize_start_y;
+        if (resize_w < 64) resize_w = 64;
+        if (resize_h < 48) resize_h = 48;
+        if (resize_w > WM_MAX_W) resize_w = WM_MAX_W;
+        if (resize_h > WM_MAX_H) resize_h = WM_MAX_H;
+        damage(win->x - 3, win->y - win_title_h(win) - 3,
+               resize_w + 10, resize_h + win_title_h(win) + 10);
+        return;
+    }
     if (dragging >= 0) {
         if (wins[dragging].used && !wins[dragging].dying)
             move_window(dragging, mx - drag_dx, my - drag_dy);
@@ -1252,6 +2631,9 @@ static void on_move(int mx, int my, uint32_t buttons)
     }
 
     idx = hit_test(mx, my, &region);
+    if (wm_cfg.focus_follows_mouse && idx >= 0 && idx != focus &&
+        !(wins[idx].flags & K_WIN_DESKTOP))
+        set_focus(idx);
     if (idx >= 0 && region == HIT_CLIENT)
         evq_push(&wins[idx], KEV_MOUSE_MOVE, mx - wins[idx].x,
                  my - wins[idx].y, 0, buttons);
@@ -1263,6 +2645,15 @@ static void on_release(int mx, int my, uint32_t buttons)
 
     if (dragging >= 0 && left_up)
         dragging = -1;
+
+    if (resizing >= 0 && left_up) {
+        int idx = resizing;
+        resizing = -1;
+        if (wins[idx].used && !wins[idx].dying) {
+            wins[idx].maximized = false;
+            wm_resize_window(idx, resize_w, resize_h);
+        }
+    }
 
     if (press_grab >= 0) {
         struct window *win = &wins[press_grab];
@@ -1319,6 +2710,90 @@ static void pump_mouse(void)
     }
 }
 
+static void set_workspace_formation(unsigned mode)
+{
+    if (mode >= K_WM_FORM_COUNT)
+        return;
+    ws_formation[current_ws] = (uint8_t)mode;
+    apply_formation(current_ws);
+    pulse_emit(K_TOPIC_WIN, K_PULSE_WIN_FORM, (uint32_t)current_ws,
+               mode, formation_name(mode));
+}
+
+static void dispatch_wm_action(const struct input_event *ev)
+{
+    uint32_t key = 0;
+    uint32_t data = 0;
+
+    switch (ev->action) {
+    case K_WM_BIND_ACT_FOCUS_CYCLE:
+        focus_next_window();
+        return;
+    case K_WM_BIND_ACT_FOCUS_PREV:
+    case K_WM_BIND_ACT_FOCUS_NEXT:
+        focus_direction(ev->action == K_WM_BIND_ACT_FOCUS_NEXT);
+        return;
+    case K_WM_BIND_ACT_CLOSE:
+        if (focus >= 0 && wins[focus].used && !wins[focus].dying)
+            evq_push(&wins[focus], KEV_CLOSE, 0, 0, 0, 0);
+        return;
+    case K_WM_BIND_ACT_FORMATION_CYCLE:
+        set_workspace_formation((ws_formation[current_ws] + 1) % K_WM_FORM_COUNT);
+        return;
+    case K_WM_BIND_ACT_FORMATION_SET:
+        set_workspace_formation(ev->arg);
+        return;
+    case K_WM_BIND_ACT_WORKSPACE_SWITCH:
+        switch_workspace((int)ev->arg);
+        return;
+    case K_WM_BIND_ACT_WORKSPACE_MOVE:
+        move_focused_workspace((int)ev->arg);
+        return;
+    case K_WM_BIND_ACT_MASTER_INC:
+    case K_WM_BIND_ACT_MASTER_DEC:
+        master_delta(ev->action == K_WM_BIND_ACT_MASTER_DEC ? -5 : 5);
+        return;
+    case K_WM_BIND_ACT_SWAP_MASTER:
+        if (focus >= 0) {
+            z_raise(focus);
+            apply_formation(current_ws);
+        }
+        return;
+    case K_WM_BIND_ACT_TOGGLE_FLOAT:
+        toggle_floating(focus);
+        return;
+    case K_WM_BIND_ACT_TOGGLE_FULLSCREEN:
+        toggle_fullscreen(focus);
+        return;
+    case K_WM_BIND_ACT_SCRATCHPAD_MOVE:
+        if (focus >= 0)
+            scratchpad_move_window(focus);
+        return;
+    case K_WM_BIND_ACT_SCRATCHPAD_SHOW:
+        scratchpad_show_action();
+        return;
+    case K_WM_BIND_ACT_LAUNCHER:
+        key = KEY_LAUNCHER;
+        break;
+    case K_WM_BIND_ACT_MISSION_CONTROL:
+        key = KEY_MISSION;
+        break;
+    case K_WM_BIND_ACT_RELOAD_CONFIG:
+        key = KEY_WM_RELOAD;
+        break;
+    case K_WM_BIND_ACT_EXEC_TERMINAL:
+        key = KEY_WM_TERM;
+        break;
+    case K_WM_BIND_ACT_EXEC:
+        key = KEY_WM_EXEC;
+        data = ev->binding;
+        break;
+    default:
+        return;
+    }
+    route_to_desktop(key, data);
+}
+
 /* Keystrokes are only taken from the shared console buffer while the
  * compositor is up AND a window has focus. Anything else and the text
  * console and the shell keep every byte, exactly as without a compositor. */
@@ -1326,29 +2801,23 @@ static void pump_keyboard(void)
 {
     for (int i = 0; i < 64; i++) {
         bool focused = (focus >= 0 && wins[focus].used && !wins[focus].dying);
-        int c = focused ? input_trygetc() : input_trygetc_wm_hotkey();
-        if (c < 0)
+        struct input_event ev;
+
+        if (focused) {
+            if (input_tryget_event(&ev) < 0)
+                return;
+        } else if (input_tryget_wm_action(&ev) < 0) {
             return;
-        if (c == KEY_WM_NEXT) {
-            focus_next_window();
+        }
+        if (ev.type == INPUT_EVENT_WM_ACTION) {
+            dispatch_wm_action(&ev);
             continue;
         }
-        if (c == KEY_WM_CLOSE) {
-            if (focus >= 0 && wins[focus].used && !wins[focus].dying)
-                evq_push(&wins[focus], KEV_CLOSE, 0, 0, 0, 0);
+        if (!focused)
             continue;
-        }
-        if (c >= KEY_WM_WS1 && c <= KEY_WM_WS4) {
-            switch_workspace(c - KEY_WM_WS1);
-            continue;
-        }
-        if (c == KEY_LAUNCHER || c == KEY_MISSION) {
-            route_to_desktop((uint32_t)c);
-            continue;
-        }
         if (focus < 0 || !wins[focus].used || wins[focus].dying)
             continue;
-        evq_push(&wins[focus], KEV_KEY, 0, 0, (uint32_t)c, 0);
+        evq_push(&wins[focus], KEV_KEY, 0, 0, ev.key, 0);
     }
 }
 
@@ -1389,13 +2858,19 @@ static bool owner_space_alive(const struct window *win)
     return task_address_space_matches(win->pid, win->pml4);
 }
 
-/* Slow half of a destroy: drop the user mapping, return the frames, free
- * the slot. Never called with the compositor mid-pass. */
+/* Slow half of a destroy: drop the user mapping unless it was already
+ * detached for a close fade, return the frames, and free the slot. Never
+ * called with the compositor mid-pass. */
 static void win_release(struct window *win)
 {
     uint64_t f;
 
-    if (win->phys && win->npages > 0 && owner_space_alive(win)) {
+    if (win->phys && win->npages > 0 && win->frames_detached) {
+        /* A fade-out ghost is pure kernel-owned memory: its user PTEs were
+         * cleared up front, so later process teardown cannot reclaim the
+         * frames underneath the compositor. */
+        pmm_free_contig(win->phys, win->npages);
+    } else if (win->phys && win->npages > 0 && owner_space_alive(win)) {
         unmap_run(win->pml4, win->uva, win->npages);
         pmm_free_contig(win->phys, win->npages);
     }
@@ -1408,7 +2883,46 @@ static void win_release(struct window *win)
     irq_restore(f);
 }
 
-/* Caller holds wm_lock(). Dynamically reallocate and remap the pixel buffer. */
+/* Repack the live rectangle after a size change that still fits in the
+ * allocation. Rows move toward the front when the stride shrinks and toward
+ * the back when it grows; copying in that order (with memmove inside a row)
+ * keeps overlapping source rows intact. Areas not inherited from the old
+ * image are zeroed, matching a freshly allocated pixel run. */
+static void repack_pixels(uint32_t *pix, int old_w, int old_h,
+                          int new_w, int new_h)
+{
+    int copy_w = imin(old_w, new_w);
+    int copy_h = imin(old_h, new_h);
+    int row;
+
+    if (new_w <= old_w) {
+        for (row = 0; row < copy_h; row++)
+            memmove(pix + (uint64_t)row * (uint64_t)new_w,
+                    pix + (uint64_t)row * (uint64_t)old_w,
+                    (size_t)copy_w * sizeof(uint32_t));
+    } else {
+        for (row = copy_h - 1; row >= 0; row--)
+            memmove(pix + (uint64_t)row * (uint64_t)new_w,
+                    pix + (uint64_t)row * (uint64_t)old_w,
+                    (size_t)copy_w * sizeof(uint32_t));
+    }
+
+    for (row = 0; row < copy_h; row++) {
+        if (copy_w < new_w)
+            memset(pix + (uint64_t)row * (uint64_t)new_w + copy_w, 0,
+                   (size_t)(new_w - copy_w) * sizeof(uint32_t));
+    }
+    for (row = copy_h; row < new_h; row++)
+        memset(pix + (uint64_t)row * (uint64_t)new_w, 0,
+               (size_t)new_w * sizeof(uint32_t));
+}
+
+/* Caller holds wm_lock(). Resize the logical pixel buffer without ever
+ * making its user mapping not-present underneath a client that has not yet
+ * received KEV_RESIZE. Shrinks (and same-capacity shape changes) reuse the
+ * high-water allocation; growth atomically replaces PTEs one at a time while
+ * the old frames are still allocated, so every write lands in either the old
+ * or the new backing store. */
 static int wm_resize_window(int slot, int nw, int nh)
 {
     struct window *win;
@@ -1416,6 +2930,7 @@ static int wm_resize_window(int slot, int nw, int nh)
     uint64_t need, new_phys, old_phys, f;
     uint32_t *new_pix;
     int new_npages, old_npages, copy_w, copy_h;
+    bool grow;
 
     if (slot < 0 || slot >= WM_MAX_WINDOWS)
         return -1;
@@ -1435,41 +2950,50 @@ static int wm_resize_window(int slot, int nw, int nh)
     if (!owner_space_alive(win))
         return -1;
 
-    need = (uint64_t)new_npages + (uint64_t)new_npages / 512 + 8 +
-           WM_PMM_RESERVE;
-    if (pmm_free_pages() < need)
-        return -1;
-
-    new_phys = pmm_alloc_contig(new_npages);
-    new_pix = (uint32_t *)P2V(new_phys);
-
-    copy_w = imin(win->w, nw);
-    copy_h = imin(win->h, nh);
-    for (int row = 0; row < copy_h; row++) {
-        memcpy(new_pix + (uint64_t)row * (uint64_t)nw,
-               win->pix + (uint64_t)row * (uint64_t)win->w,
-               (size_t)copy_w * sizeof(uint32_t));
-    }
-
     win_bounds(win, &old_bounds);
     old_phys = win->phys;
     old_npages = win->npages;
+    grow = new_npages > old_npages;
+    copy_w = imin(win->w, nw);
+    copy_h = imin(win->h, nh);
 
-    unmap_run(win->pml4, win->uva, old_npages);
-    for (int i = 0; i < new_npages; i++)
-        vmm_map_page(win->pml4, win->uva + (uint64_t)i * PAGE_SIZE,
-                     new_phys + (uint64_t)i * PAGE_SIZE, PTE_U | PTE_W);
+    if (grow) {
+        need = (uint64_t)new_npages + (uint64_t)new_npages / 512 + 8 +
+               WM_PMM_RESERVE;
+        if (pmm_free_pages() < need)
+            return -1;
+
+        new_phys = pmm_alloc_contig(new_npages);
+        new_pix = (uint32_t *)P2V(new_phys);
+        for (int row = 0; row < copy_h; row++) {
+            memcpy(new_pix + (uint64_t)row * (uint64_t)nw,
+                   win->pix + (uint64_t)row * (uint64_t)win->w,
+                   (size_t)copy_w * sizeof(uint32_t));
+        }
+
+        /* vmm_map_page() replaces an existing leaf with one aligned 64-bit
+         * store. Do not unmap first: at every instant each page in the slot
+         * is present and backed by either the old or the new run. */
+        for (int i = 0; i < new_npages; i++)
+            vmm_map_page(win->pml4, win->uva + (uint64_t)i * PAGE_SIZE,
+                         new_phys + (uint64_t)i * PAGE_SIZE, PTE_U | PTE_W);
+    } else {
+        repack_pixels(win->pix, win->w, win->h, nw, nh);
+        new_phys = old_phys;
+        new_pix = win->pix;
+    }
 
     f = irq_save();
     win->w = nw;
     win->h = nh;
     win->phys = new_phys;
-    win->npages = new_npages;
+    if (grow)
+        win->npages = new_npages;
     win->pix = new_pix;
     bool can_free = !compositing;
     irq_restore(f);
 
-    if (can_free && old_phys && old_npages > 0)
+    if (grow && can_free && old_phys && old_npages > 0)
         pmm_free_contig(old_phys, old_npages);
 
     win_clamp(win);
@@ -1480,13 +3004,13 @@ static int wm_resize_window(int slot, int nw, int nh)
     return 0;
 }
 
-/* Fast half: take the window out of every list that the compositor and the
- * input router walk, so nothing can reach it again. Interrupts off. */
+/* Fast half: make the window unreachable to clients, focus and input. The
+ * caller decides whether to remove it from zord immediately or keep it there
+ * as a non-interactive close ghost. Interrupts off. */
 static void win_unlink(struct window *win)
 {
     int idx = win_index(win);
 
-    z_remove(idx);
     win->dying = true;
     window_events[idx].generation++;
     evq_notify(idx);
@@ -1494,6 +3018,8 @@ static void win_unlink(struct window *win)
         __atomic_store_n(&focus, -1, __ATOMIC_RELEASE);
     if (dragging == idx)
         dragging = -1;
+    if (resizing == idx)
+        resizing = -1;
     if (press_grab == idx)
         press_grab = -1;
 }
@@ -1508,43 +3034,116 @@ static int live_window_count(void)
     return n;
 }
 
+/* Move pixel-frame ownership entirely into the compositor by removing the
+ * user mapping while leaving the contiguous PMM allocation intact. This is
+ * what makes a deferred close fade memory-safe even if the owner exits and
+ * its address space is destroyed before the animation completes. */
+static bool detach_window_frames(struct window *win)
+{
+    if (win->frames_detached)
+        return true;
+    if (!win->phys || win->npages <= 0 || !owner_space_alive(win))
+        return false;
+    unmap_run(win->pml4, win->uva, win->npages);
+    win->frames_detached = true;
+    return true;
+}
+
+/* End a fade-out ghost: remove the dead stack entry, invalidate its final
+ * rectangle once, and release the detached pixel frames. */
+static void finish_close_animation(struct window *win)
+{
+    struct rect bounds;
+    uint64_t f;
+    int idx = win_index(win);
+
+    if (!win->used || !win->dying || !win->closing)
+        return;
+    win_bounds(win, &bounds);
+    f = irq_save();
+    z_remove(idx);
+    irq_restore(f);
+    damage(bounds.x, bounds.y, bounds.w, bounds.h);
+    win_release(win);
+}
+
+/* Close effects are deliberately shorter than open/reflow effects: enough
+ * to read as a fade, not long enough to feel like the close request is being
+ * ignored. The effect is offered only when the window is currently visible
+ * and its frames can be detached from the user address space up front. */
+static bool start_close_animation(struct window *win)
+{
+    uint32_t close_ms;
+
+    if (!wm_cfg.anim_ms || (win->flags & K_WIN_DESKTOP) ||
+        !win_visible(win) || !win->pix)
+        return false;
+    if (!detach_window_frames(win))
+        return false;
+
+    close_ms = (wm_cfg.anim_ms * 3U) / 4U;
+    if (!close_ms)
+        close_ms = 1;
+    wm_fx_start(&win->fx, WM_FX_CLOSE, timer_ticks(), anim_ticks(close_ms));
+    return true;
+}
+
 static void win_destroy(struct window *win)
 {
     struct rect bounds;
     char title[24];
     uint32_t wid = win->wid;
     uint32_t pid = (uint32_t)win->pid;
-    bool defer;
+    bool fade, defer;
     uint64_t f;
+    int idx = win_index(win);
 
     strncpy(title, win->title, sizeof(title) - 1);
     title[sizeof(title) - 1] = '\0';
     win_bounds(win, &bounds);
 
+    /* Detachment must happen while the recorded address space is known to
+     * be alive. After this point process teardown cannot free the pixel
+     * frames behind the compositor's back. */
+    fade = start_close_animation(win);
+
     f = irq_save();
+    if (!fade)
+        z_remove(idx);
     win_unlink(win);
+    if (fade)
+        win->closing = true;
     defer = compositing;
     irq_restore(f);
 
     damage(bounds.x, bounds.y, bounds.w, bounds.h);
     pulse_emit(K_TOPIC_WIN, K_PULSE_WIN_CLOSE, wid, pid, title);
 
-    /* Focus follows the stack: hand it to whatever is now on top. */
+    /* Focus follows the stack: hand it to whatever is now on top. The ghost
+     * is dying and therefore cannot receive focus or input during its fade. */
     if (focus < 0)
         set_focus(z_top_focusable());
+    apply_formation((int)win->workspace);
 
-    if (!defer)
+    if (!fade && !defer)
         win_release(win);
 
     if (live_window_count() == 0)
         restore_console = true;
 }
 
-static void reap_dying(void)
+static void reap_dying(bool force)
 {
-    for (int i = 0; i < WM_MAX_WINDOWS; i++)
-        if (wins[i].used && wins[i].dying)
+    for (int i = 0; i < WM_MAX_WINDOWS; i++) {
+        if (!wins[i].used || !wins[i].dying)
+            continue;
+        if (wins[i].closing) {
+            if (force)
+                finish_close_animation(&wins[i]);
+        } else {
             win_release(&wins[i]);
+        }
+    }
 }
 
 /* -------------------------------------------------------- public entry */
@@ -1564,6 +3163,10 @@ void wm_init(void)
     wm_theme = wm_theme_default;
     dragging = -1;
     press_grab = -1;
+    resizing = -1;
+    memset(ws_formation, 0, sizeof(ws_formation));
+    memset(ws_cascade_seq, 0, sizeof(ws_cascade_seq));
+    wm_scratchpad_reset(&scratch_clock);
     ptr_x = ptr_y = 0;
     tickno = 0;
 
@@ -1600,7 +3203,7 @@ void wm_tick(void)
         ndmg = 0;
         full_repaint = false;
         irq_restore(f);
-        reap_dying();
+        reap_dying(true);
         console_init();
         wm_unlock();
         return;
@@ -1613,6 +3216,7 @@ void wm_tick(void)
 
     pump_mouse();
     pump_keyboard();
+    step_window_animations();
 
     if (++tickno % WM_HEAL_TICKS == 0)
         damage_all();
@@ -1633,7 +3237,7 @@ void wm_tick(void)
     irq_restore(f);
 
     if (ntodo == 0) {
-        reap_dying();
+        reap_dying(false);
         wm_unlock();
         return;
     }
@@ -1644,16 +3248,27 @@ void wm_tick(void)
         fb_flush_rect(todo[i].x, todo[i].y, todo[i].w, todo[i].h);
 
     compositing = false;
-    reap_dying();
+    reap_dying(false);
     wm_unlock();
 }
 
 void wm_cleanup_task(int pid)
 {
     wm_lock();
-    for (int i = 0; i < WM_MAX_WINDOWS; i++)
-        if (wins[i].used && !wins[i].dying && wins[i].pid == pid)
+    for (int i = 0; i < WM_MAX_WINDOWS; i++) {
+        if (!wins[i].used || wins[i].pid != pid)
+            continue;
+        if (!wins[i].dying) {
             win_destroy(&wins[i]);
+        } else if (wins[i].closing && !wins[i].frames_detached) {
+            /* This should be unreachable because close ghosts detach before
+             * becoming visible, but never let a cosmetic path outlive the
+             * address-space ownership rule it depends on. */
+            finish_close_animation(&wins[i]);
+        }
+        /* Detached close ghosts are kernel-owned until their few remaining
+         * frames complete; vmm_destroy_user() can no longer reclaim them. */
+    }
     wm_unlock();
 }
 
@@ -1710,6 +3325,19 @@ static void sanitize_title(char *dst, const char *src)
         dst[i] = (c >= 0x20 && c <= 0x7E) ? (char)c : '?';
     }
     dst[i] = '\0';
+}
+
+/* Caller holds wm_lock(). When a desktop shell for this uid exists it owns
+ * focus policy and explicitly focuses new clients after applying wm.conf
+ * rules. Without a shell (serial/kiosk-style use), preserve the traditional
+ * focus-on-open behavior in the compositor. */
+static bool uid_has_desktop(uint32_t uid)
+{
+    for (int i = 0; i < WM_MAX_WINDOWS; i++)
+        if (wins[i].used && !wins[i].dying &&
+            (wins[i].flags & K_WIN_DESKTOP) && wins[i].uid == uid)
+            return true;
+    return false;
 }
 
 long wm_sys_create(uint64_t ureq, uint64_t uout)
@@ -1806,12 +3434,29 @@ long wm_sys_create(uint64_t ureq, uint64_t uout)
     win->uva = USER_WIN_BASE + (uint64_t)win->uwid * USER_WIN_STRIDE;
     win->x = req.x;
     win->y = req.y;
+
+    /* In FREE formation the application x/y is a base hint, not a promise
+     * that every instance may stack on top of the previous one. Ordinary
+     * decorated windows receive a bounded diagonal cascade slot; shell
+     * surfaces (NODECOR/DESKTOP) keep exact coordinates, and tiling
+     * formations immediately supersede this placement in apply_formation(). */
+    if (win_decorated(win) && ws_formation[current_ws] == K_WM_FORM_FREE) {
+        unsigned sequence = ws_cascade_seq[current_ws]++;
+
+        wm_formation_free_place((int)fb_width(), (int)fb_height(),
+                                (int)wm_cfg.bottom_inset, win_title_h(win),
+                                win_border_w(win), req.x, req.y,
+                                win->w, win->h, sequence,
+                                &win->x, &win->y);
+    }
     sanitize_title(win->title, req.title);
     win_clamp(win);
     win->orig_x = win->x;
     win->orig_y = win->y;
     win->orig_w = win->w;
     win->orig_h = win->h;
+    win->cur_x = win->x;
+    win->cur_y = win->y;
     win->maximized = false;
     win->pinned = false;
     win->workspace = (uint8_t)current_ws;
@@ -1852,11 +3497,14 @@ long wm_sys_create(uint64_t ureq, uint64_t uout)
     z_insert(slot);
     irq_restore(f);
 
+    start_open_animation(win);
     pulse_emit(K_TOPIC_WIN, K_PULSE_WIN_OPEN, win->wid,
                   (uint32_t)win->pid, win->title);
-    set_focus(slot);
+    if (!uid_has_desktop(win->uid))
+        set_focus(slot);
     win_bounds(win, &frame);
     damage(frame.x, frame.y, frame.w, frame.h);
+    apply_formation(win->workspace);
     wm_unlock();
     return 0;
 }
@@ -1884,7 +3532,7 @@ long wm_sys_flush(uint64_t wid)
         wm_unlock();
         return -1;
     }
-    damage(win->x, win->y, win->w, win->h);
+    damage(win_draw_x(win), win_draw_y(win), win->w, win->h);
     wm_unlock();
     return 0;
 }
@@ -1975,6 +3623,21 @@ static bool caller_is_desktop(void)
     return false;
 }
 
+/* Shell-control policy: the desktop itself, root, or a same-user WM-capable
+ * utility such as kctl may adjust shared window-manager policy. */
+static bool caller_can_wm_policy(void)
+{
+    if (!current)
+        return false;
+    if (current->uid == 0 || caller_is_desktop())
+        return true;
+    for (int i = 0; i < WM_MAX_WINDOWS; i++)
+        if (wins[i].used && !wins[i].dying &&
+            (wins[i].flags & K_WIN_DESKTOP) && wins[i].uid == current->uid)
+            return true;
+    return false;
+}
+
 long wm_sys_list(uint64_t index, uint64_t uout)
 {
     struct k_winsummary out;
@@ -2012,10 +3675,18 @@ long wm_sys_list(uint64_t index, uint64_t uout)
             out.state |= K_WIN_STATE_PINNED;
         if (win->maximized)
             out.state |= K_WIN_STATE_MAXIMIZED;
+        if (win->floating)
+            out.state |= K_WIN_STATE_FLOATING;
+        if (win->scratchpad)
+            out.state |= K_WIN_STATE_SCRATCHPAD;
+        if (win->scratchpad_shown)
+            out.state |= K_WIN_STATE_SCRATCHPAD_SHOWN;
         out.state |= ((uint32_t)(win->workspace & K_WIN_STATE_WS_MASK)
                       << K_WIN_STATE_WS_SHIFT);
         out.state |= ((uint32_t)(current_ws & K_WIN_STATE_WS_MASK)
                       << K_WIN_STATE_ACTIVE_WS_SHIFT);
+        out.state |= ((uint32_t)(ws_formation[current_ws] & K_WIN_STATE_FORM_MASK)
+                      << K_WIN_STATE_FORM_SHIFT);
         strncpy(out.title, win->title, sizeof(out.title) - 1);
         wm_unlock();
         return copy_to_user((void *)uout, &out, sizeof(out)) < 0 ? -1 : 0;
@@ -2029,6 +3700,9 @@ static void sync_window_visibility(int idx)
     struct window *win = &wins[idx];
     struct rect bounds;
 
+    if (!win->pinned && (int)win->workspace != current_ws &&
+        win->scratchpad_shown)
+        scratchpad_hide_window(idx, false);
     if (!win->minimized) {
         win_bounds(win, &bounds);
         damage(bounds.x, bounds.y, bounds.w, bounds.h);
@@ -2055,11 +3729,75 @@ long wm_sys_ctl(uint64_t wid, uint64_t action)
     }
     if (action == K_WIN_CTL_SWITCH_WS) {
         if (wid >= K_WM_MAX_WORKSPACES ||
-            (!caller_is_desktop() && current->uid != 0 && !wm_active())) {
+            (!caller_can_wm_policy() && !wm_active())) {
             wm_unlock();
             return -1;
         }
         switch_workspace((int)wid);
+        wm_unlock();
+        return 0;
+    }
+    if ((action & 0xFFU) == K_WIN_CTL_SET_FORMATION ||
+        (action & 0xFFU) == K_WIN_CTL_CYCLE_FORMATION) {
+        unsigned ws, mode;
+        if (wid >= K_WM_MAX_WORKSPACES ||
+            !caller_can_wm_policy()) {
+            wm_unlock();
+            return -1;
+        }
+        ws = (unsigned)wid;
+        if ((action & 0xFFU) == K_WIN_CTL_SET_FORMATION)
+            mode = (unsigned)(action >> 8);
+        else
+            mode = (ws_formation[ws] + 1) % K_WM_FORM_COUNT;
+        if (mode >= K_WM_FORM_COUNT) {
+            wm_unlock();
+            return -1;
+        }
+        ws_formation[ws] = (uint8_t)mode;
+        if ((int)ws == current_ws)
+            apply_formation((int)ws);
+        pulse_emit(K_TOPIC_WIN, K_PULSE_WIN_FORM, ws, mode,
+                   formation_name(mode));
+        wm_unlock();
+        return 0;
+    }
+    if ((action == K_WIN_CTL_FOCUS_DIR || action == K_WIN_CTL_MASTER_DELTA ||
+         ((action == K_WIN_CTL_SWAP_MASTER ||
+           action == K_WIN_CTL_TOGGLE_FLOAT ||
+           action == K_WIN_CTL_TOGGLE_FULLSCREEN) && wid == 0xFFFFFFFFU)) &&
+        !caller_can_wm_policy()) {
+        wm_unlock();
+        return -1;
+    }
+    if (action == K_WIN_CTL_FOCUS_DIR) {
+        if (wid > 1) {
+            wm_unlock();
+            return -1;
+        }
+        focus_direction((int)wid == 0);
+        wm_unlock();
+        return 0;
+    }
+    if (action == K_WIN_CTL_MASTER_DELTA) {
+        master_delta((int)(int32_t)(uint32_t)wid);
+        wm_unlock();
+        return 0;
+    }
+    if ((action == K_WIN_CTL_SWAP_MASTER || action == K_WIN_CTL_TOGGLE_FLOAT ||
+         action == K_WIN_CTL_TOGGLE_FULLSCREEN) && wid == 0xFFFFFFFFU) {
+        if (focus < 0) {
+            wm_unlock();
+            return -1;
+        }
+        if (action == K_WIN_CTL_SWAP_MASTER) {
+            z_raise(focus);
+            apply_formation(current_ws);
+        } else if (action == K_WIN_CTL_TOGGLE_FLOAT) {
+            toggle_floating(focus);
+        } else {
+            toggle_fullscreen(focus);
+        }
         wm_unlock();
         return 0;
     }
@@ -2083,8 +3821,25 @@ long wm_sys_ctl(uint64_t wid, uint64_t action)
         }
         win->workspace = (uint8_t)ws;
         sync_window_visibility(idx);
+        apply_formation((int)ws);
+        apply_formation(current_ws);
         wm_unlock();
         return 0;
+    }
+
+    if ((action & 0xFFU) == K_WIN_CTL_SET_SIZE) {
+        unsigned nw = (unsigned)((action >> 8) & 0xFFFU);
+        unsigned nh = (unsigned)((action >> 20) & 0xFFFU);
+        long rc = wm_resize_window(idx, (int)nw, (int)nh);
+
+        if (rc == 0) {
+            win->maximized = false;
+            win->fullscreen = false;
+            if (!win->floating)
+                apply_formation((int)win->workspace);
+        }
+        wm_unlock();
+        return rc;
     }
 
     switch (action) {
@@ -2110,11 +3865,171 @@ long wm_sys_ctl(uint64_t wid, uint64_t action)
         win->pinned = !win->pinned;
         sync_window_visibility(idx);
         break;
+    case K_WIN_CTL_SWAP_MASTER:
+        z_raise(idx);
+        apply_formation((int)win->workspace);
+        break;
+    case K_WIN_CTL_TOGGLE_FLOAT:
+        toggle_floating(idx);
+        break;
+    case K_WIN_CTL_CENTER:
+        center_window(idx);
+        break;
+    case K_WIN_CTL_TOGGLE_FULLSCREEN:
+        toggle_fullscreen(idx);
+        break;
     default:
         wm_unlock();
         return -1;
     }
     wm_unlock();
+    return 0;
+}
+
+static uint32_t clamp_u32(uint32_t v, uint32_t lo, uint32_t hi)
+{
+    if (v < lo)
+        return lo;
+    if (v > hi)
+        return hi;
+    return v;
+}
+
+long wm_sys_config(uint64_t op, uint64_t ucfg)
+{
+    struct k_wm_config cfg;
+    unsigned oldform;
+    uint32_t oldscale;
+
+    if (!current)
+        return -1;
+
+    if (op == K_WM_CFG_BIND_GET || op == K_WM_CFG_BIND_SET) {
+        struct k_wm_bind_table table, clean;
+        bool allowed;
+
+        if (!user_range_ok((const void *)ucfg, sizeof(table)))
+            return -1;
+        if (op == K_WM_CFG_BIND_GET) {
+            wm_bindings_get(&table);
+            return copy_to_user((void *)ucfg, &table, sizeof(table)) < 0 ? -1 : 0;
+        }
+        wm_lock();
+        allowed = caller_can_wm_policy();
+        wm_unlock();
+        if (!allowed)
+            return -1;
+        if (copy_from_user(&table, (const void *)ucfg, sizeof(table)) < 0)
+            return -1;
+        if (wm_bind_table_sanitize(&table, &clean) < 0)
+            return -1;
+        wm_bindings_set(&clean);
+        pulse_emit(K_TOPIC_WIN, K_PULSE_WM_CONFIG, 0, clean.count, "wm binds");
+        return 0;
+    }
+
+    if (!user_range_ok((const void *)ucfg, sizeof(cfg)))
+        return -1;
+
+    wm_lock();
+    if (op == K_WM_CFG_GET) {
+        cfg = wm_cfg;
+        wm_unlock();
+        return copy_to_user((void *)ucfg, &cfg, sizeof(cfg)) < 0 ? -1 : 0;
+    }
+    if (op != K_WM_CFG_SET) {
+        wm_unlock();
+        return -1;
+    }
+    if (!caller_can_wm_policy()) {
+        wm_unlock();
+        return -1;
+    }
+    if (copy_from_user(&cfg, (const void *)ucfg, sizeof(cfg)) < 0) {
+        wm_unlock();
+        return -1;
+    }
+    if (cfg.default_formation >= K_WM_FORM_COUNT ||
+        cfg.titlebar_mode > K_WM_TITLE_NONE) {
+        wm_unlock();
+        return -1;
+    }
+
+    oldform = wm_cfg.default_formation;
+    oldscale = wm_ui_scale_normalize(wm_cfg.font_scale);
+    cfg.font_scale = wm_ui_scale_normalize(cfg.font_scale);
+    cfg.gaps_inner = clamp_u32(cfg.gaps_inner, 0, 64);
+    cfg.gaps_outer = clamp_u32(cfg.gaps_outer, 0, 64);
+    cfg.border_width = clamp_u32(cfg.border_width, 0, 8);
+    cfg.corner_radius = clamp_u32(cfg.corner_radius, 0, 32);
+    cfg.anim_ms = clamp_u32(cfg.anim_ms, 0, 1000);
+    cfg.master_ratio_pct = clamp_u32(cfg.master_ratio_pct, 35, 80);
+    cfg.focus_follows_mouse = cfg.focus_follows_mouse != 0;
+    cfg.hide_dock = cfg.hide_dock != 0;
+    cfg.top_inset = clamp_u32(cfg.top_inset, 0, 240);
+    cfg.bottom_inset = clamp_u32(cfg.bottom_inset, 0, 240);
+    wm_cfg = cfg;
+
+    if (oldform != cfg.default_formation) {
+        ws_formation[current_ws] = (uint8_t)cfg.default_formation;
+        pulse_emit(K_TOPIC_WIN, K_PULSE_WIN_FORM, (uint32_t)current_ws,
+                   cfg.default_formation,
+                   formation_name(cfg.default_formation));
+    }
+    for (int i = 0; i < WM_MAX_WINDOWS; i++)
+        if (wins[i].used && wins[i].dying && wins[i].closing)
+            finish_close_animation(&wins[i]);
+    for (int i = 0; i < WM_MAX_WINDOWS; i++) {
+        if (wins[i].used && !wins[i].dying) {
+            /* Configuration reloads cancel effects atomically. A restore in
+             * flight must complete logically rather than leave the window in
+             * the input-proof minimized state whose effect was just removed. */
+            if (wins[i].minimized && wins[i].fx.kind == WM_FX_RESTORE)
+                wins[i].minimized = false;
+            wins[i].anim_active = false;
+            wins[i].cur_x = wins[i].x;
+            wins[i].cur_y = wins[i].y;
+            wins[i].fx.kind = WM_FX_NONE;
+            wins[i].fx.alpha = 255;
+            wins[i].fx_focus_on_done = false;
+        }
+    }
+
+    if (oldscale != cfg.font_scale) {
+        /* Decorations scale around the client surface: x/y/w/h remain the
+         * same for ordinary windows and only the frame extents change.
+         * Maximized windows are the exception because maximization is itself
+         * a layout contract, so re-solve that contract against the new title
+         * height.  Everything is then re-clamped and tiling formations are
+         * re-run below; animation/effect endpoints have already been cancelled
+         * above, so no stale pre-scale geometry can be retained. */
+        for (int i = 0; i < WM_MAX_WINDOWS; i++) {
+            struct window *win = &wins[i];
+
+            if (!win->used || win->dying || (win->flags & K_WIN_DESKTOP))
+                continue;
+            if (win->maximized && !win->fullscreen) {
+                int wx, wy, ww, wh;
+
+                maximized_client_geometry(win, &wx, &wy, &ww, &wh);
+                if (wm_resize_window(i, ww, wh) == 0) {
+                    win->x = wx;
+                    win->y = wy;
+                    win->cur_x = wx;
+                    win->cur_y = wy;
+                }
+            } else {
+                win_clamp(win);
+                win->cur_x = win->x;
+                win->cur_y = win->y;
+            }
+        }
+    }
+    apply_formation(current_ws);
+    damage_all();
+    wm_unlock();
+    pulse_emit(K_TOPIC_WIN, K_PULSE_WM_CONFIG, 0, cfg.default_formation,
+               "wm config");
     return 0;
 }
 
@@ -2271,6 +4186,8 @@ uint32_t *wm_hangar_restore(const struct hangar_win *meta, int *slot_out)
     win->orig_h = meta->orig_h;
     win->maximized = meta->maximized;
     win->pinned = meta->pinned;
+    win->cur_x = win->x;
+    win->cur_y = win->y;
     win->workspace = meta->workspace < K_WM_MAX_WORKSPACES
                    ? meta->workspace : (uint8_t)current_ws;
 
@@ -2314,12 +4231,24 @@ void wm_hangar_show(int slot, bool minimized)
     }
     z_insert(slot);
     irq_restore(f);
+    if (!minimized)
+        start_open_animation(win);
     pulse_emit(K_TOPIC_WIN, K_PULSE_WIN_OPEN, win->wid,
                (uint32_t)win->pid, win->title);
     sync_window_visibility(slot);
-    if (minimized)
+    if (minimized) {
         minimize_window(slot);
-    else if (win->workspace == current_ws || win->pinned)
+        /* Restoring a parked-but-minimized window is state reconstruction,
+         * not a user minimize action. Cancel the cosmetic collapse inside
+         * the same lock hold so no frame ever flashes a window that was
+         * never visible. */
+        win->anim_active = false;
+        win->cur_x = win->x;
+        win->cur_y = win->y;
+        win->fx.kind = WM_FX_NONE;
+        win->fx.alpha = 255;
+        win->fx_focus_on_done = false;
+    } else if (win->workspace == current_ws || win->pinned)
         set_focus(slot);
     win_bounds(win, &frame);
     damage(frame.x, frame.y, frame.w, frame.h);

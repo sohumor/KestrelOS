@@ -55,6 +55,8 @@ int css_stylesheet_prefers_dark(const struct css_stylesheet *ss);
 #define CSS_RAW_FONT       10
 #define CSS_RAW_LIST_STYLE 11
 #define CSS_RAW_OUTLINE    12
+#define CSS_RAW_ANIMATION  13
+#define CSS_RAW_TRANSITION 14
 
 struct cascade_slot {
     uint8_t  used;
@@ -106,6 +108,8 @@ struct style_engine {
     int in_tree_walk;
     int has_customs;
     int prefers_dark;
+    unsigned pseudo_mask;       /* CSS_PM_* rules seen for current element */
+    int collect_pseudo;         /* CSS_PE_* while gathering a pseudo cascade */
 
     struct str_node *str_pool;
     unsigned long str_pool_bytes;
@@ -358,6 +362,16 @@ void css_style_initial(struct computed_style *cs)
     cs->translate_y = len_px(0);
     cs->scale_x = 1000;
     cs->scale_y = 1000;
+    cs->filter_brightness = 100;
+    cs->filter_contrast = 100;
+    cs->filter_opacity = 100;
+    cs->animation_name = 0;
+    cs->animation_duration_ms = 0;
+    cs->animation_delay_ms = 0;
+    cs->animation_iteration_count = 1000;
+    cs->animation_timing = CSS_TIMING_EASE;
+    cs->animation_direction = CSS_ANIM_DIR_NORMAL;
+    /* zero transition counts encode the initial lists: all / 0ms / 0ms / ease */
 }
 
 /* ================================================================== *
@@ -416,6 +430,10 @@ static void copy_prop(struct computed_style *d, const struct computed_style *s,
     case CSS_PROP_FONT_WEIGHT:    d->font_weight = s->font_weight; break;
     case CSS_PROP_FONT_STYLE:     d->font_style = s->font_style; break;
     case CSS_PROP_COLOR:          d->color = s->color; break;
+    case CSS_PROP_CONTENT:
+        d->content_kind = s->content_kind;
+        d->content = s->content;
+        break;
     case CSS_PROP_COLOR_SCHEME:   d->color_scheme = s->color_scheme; break;
     case CSS_PROP_OPACITY:        d->opacity = s->opacity; break;
     case CSS_PROP_BACKGROUND_COLOR: d->background_color = s->background_color; break;
@@ -424,10 +442,20 @@ static void copy_prop(struct computed_style *d, const struct computed_style *s,
         d->has_gradient = s->has_gradient;
         d->grad_nstops = s->grad_nstops;
         d->grad_angle_deg = s->grad_angle_deg;
+        d->grad_is_radial = s->grad_is_radial;
         for (i = 0; i < CSS_GRAD_MAX_STOPS; i++) {
             d->grad_colors[i] = s->grad_colors[i];
             d->grad_pos[i] = s->grad_pos[i];
         }
+        break;
+    case CSS_PROP_FILTER:
+        d->has_filter = s->has_filter;
+        d->filter_grayscale = s->filter_grayscale;
+        d->filter_invert = s->filter_invert;
+        d->filter_sepia = s->filter_sepia;
+        d->filter_opacity = s->filter_opacity;
+        d->filter_brightness = s->filter_brightness;
+        d->filter_contrast = s->filter_contrast;
         break;
     case CSS_PROP_BOX_SHADOW:
         d->has_shadow = s->has_shadow;
@@ -512,6 +540,32 @@ static void copy_prop(struct computed_style *d, const struct computed_style *s,
         d->translate_y = s->translate_y;
         d->scale_x = s->scale_x;
         d->scale_y = s->scale_y;
+        break;
+    case CSS_PROP_ANIMATION_NAME:      d->animation_name = s->animation_name; break;
+    case CSS_PROP_ANIMATION_DURATION:  d->animation_duration_ms = s->animation_duration_ms; break;
+    case CSS_PROP_ANIMATION_DELAY:     d->animation_delay_ms = s->animation_delay_ms; break;
+    case CSS_PROP_ANIMATION_TIMING:    d->animation_timing = s->animation_timing; break;
+    case CSS_PROP_ANIMATION_ITERATION: d->animation_iteration_count = s->animation_iteration_count; break;
+    case CSS_PROP_ANIMATION_DIRECTION: d->animation_direction = s->animation_direction; break;
+    case CSS_PROP_TRANSITION_PROPERTY:
+        d->transition_prop_count = s->transition_prop_count;
+        for (i = 0; i < CSS_MAX_TRANSITIONS; i++)
+            d->transition_prop[i] = s->transition_prop[i];
+        break;
+    case CSS_PROP_TRANSITION_DURATION:
+        d->transition_duration_count = s->transition_duration_count;
+        for (i = 0; i < CSS_MAX_TRANSITIONS; i++)
+            d->transition_duration[i] = s->transition_duration[i];
+        break;
+    case CSS_PROP_TRANSITION_DELAY:
+        d->transition_delay_count = s->transition_delay_count;
+        for (i = 0; i < CSS_MAX_TRANSITIONS; i++)
+            d->transition_delay[i] = s->transition_delay[i];
+        break;
+    case CSS_PROP_TRANSITION_TIMING:
+        d->transition_timing_count = s->transition_timing_count;
+        for (i = 0; i < CSS_MAX_TRANSITIONS; i++)
+            d->transition_timing[i] = s->transition_timing[i];
         break;
     default: break;
     }
@@ -1493,6 +1547,64 @@ static int eval_color_str_d(const struct style_engine *se,
         return 1;
     }
 
+    if (al > 10 && s_stricmp_n(buf, "color-mix(", 10) == 0 &&
+        buf[al - 1] == ')') {
+        int starts[3], lens[3], na, i;
+        uint32_t cols[2] = { 0, 0 };
+        int32_t pct[2] = { -1, -1 };
+        int64_t sum, wa, wb, alpha, rr, gg, bb;
+        na = split_comma_args(buf + 10, al - 11, starts, lens, 3);
+        if (na != 3)
+            return 0;
+        {
+            int q, ql;
+            trim_span(buf + 10 + starts[0], lens[0], &q, &ql);
+            if (ql != 7 || s_stricmp_n(buf + 10 + starts[0] + q, "in srgb", 7) != 0)
+                return 0;
+        }
+        for (i = 0; i < 2; i++) {
+            const char *arg = buf + 10 + starts[i + 1];
+            int argl = lens[i + 1];
+            int ts[3], tl[3], nt;
+            nt = split_top_tokens(arg, argl, ts, tl, 3);
+            if (nt < 1 || nt > 2)
+                return 0;
+            if (!eval_color_str_d(se, cs, parent, arg + ts[0], tl[0],
+                                  &cols[i], allow_current, depth + 1))
+                return 0;
+            if (nt == 2) {
+                struct calc_val cv;
+                int q, ql;
+                trim_span(arg + ts[1], tl[1], &q, &ql);
+                if (ql <= 0 || arg[ts[1] + q + ql - 1] != '%' ||
+                    !eval_calc_str(se, arg + ts[1], tl[1], 16, 16, &cv))
+                    return 0;
+                pct[i] = (int32_t)(cv.pct_milli / 1000);
+                if (pct[i] < 0) pct[i] = 0;
+                if (pct[i] > 100) pct[i] = 100;
+            }
+        }
+        if (pct[0] < 0 && pct[1] < 0) {
+            pct[0] = pct[1] = 50;
+        } else if (pct[0] < 0) {
+            pct[0] = 100 - pct[1];
+        } else if (pct[1] < 0) {
+            pct[1] = 100 - pct[0];
+        }
+        sum = pct[0] + pct[1];
+        if (sum <= 0)
+            return 0;
+        wa = pct[0];
+        wb = pct[1];
+        alpha = (CSS_COLOR_A(cols[0]) * wa + CSS_COLOR_A(cols[1]) * wb) / sum;
+        rr = (CSS_COLOR_R(cols[0]) * wa + CSS_COLOR_R(cols[1]) * wb) / sum;
+        gg = (CSS_COLOR_G(cols[0]) * wa + CSS_COLOR_G(cols[1]) * wb) / sum;
+        bb = (CSS_COLOR_B(cols[0]) * wa + CSS_COLOR_B(cols[1]) * wb) / sum;
+        *out = ((uint32_t)alpha << 24) | ((uint32_t)rr << 16) |
+               ((uint32_t)gg << 8) | (uint32_t)bb;
+        return 1;
+    }
+
     if (buf[al - 1] == ')' &&
         (s_stricmp_n(buf, "rgb(", 4) == 0 || s_stricmp_n(buf, "rgba(", 5) == 0 ||
          s_stricmp_n(buf, "hsl(", 4) == 0 || s_stricmp_n(buf, "hsla(", 5) == 0)) {
@@ -1711,25 +1823,40 @@ static int apply_linear_gradient_str(const struct style_engine *se,
                                      const char *s, int len)
 {
     int a, al, starts[12], lens[12], nargs, stop_start = 0, i, nstops;
+    int prefix = 16, radial = 0;
     int16_t angle = 180;
     uint32_t cols[12];
     int16_t pos[12];
 
     trim_span(s, len, &a, &al);
-    if (al < 18 || s_stricmp_n(s + a, "linear-gradient(", 16) != 0 ||
-        s[a + al - 1] != ')')
+    if (al >= 18 && s_stricmp_n(s + a, "linear-gradient(", 16) == 0) {
+        prefix = 16;
+    } else if (al >= 18 && s_stricmp_n(s + a, "radial-gradient(", 16) == 0) {
+        prefix = 16;
+        radial = 1;
+    } else {
         return 0;
-    nargs = split_comma_args(s + a + 16, al - 17, starts, lens, 12);
+    }
+    if (s[a + al - 1] != ')')
+        return 0;
+    nargs = split_comma_args(s + a + prefix, al - prefix - 1, starts, lens, 12);
     if (nargs < 2)
         return 0;
-    if (parse_grad_angle(s + a + 16 + starts[0], lens[0], &angle))
+    if (!radial && parse_grad_angle(s + a + prefix + starts[0], lens[0], &angle))
         stop_start = 1;
+    if (radial) {
+        int q, ql;
+        trim_span(s + a + prefix + starts[0], lens[0], &q, &ql);
+        if ((ql == 6 && s_stricmp_n(s + a + prefix + starts[0] + q, "circle", 6) == 0) ||
+            (ql == 7 && s_stricmp_n(s + a + prefix + starts[0] + q, "ellipse", 7) == 0))
+            stop_start = 1;
+    }
     nstops = nargs - stop_start;
     if (nstops < 2)
         return 0;
 
     for (i = 0; i < nstops; i++) {
-        const char *arg = s + a + 16 + starts[stop_start + i];
+        const char *arg = s + a + prefix + starts[stop_start + i];
         int argl = lens[stop_start + i];
         int ts[3], tl[3], nt;
         nt = split_top_tokens(arg, argl, ts, tl, 3);
@@ -1793,6 +1920,7 @@ static int apply_linear_gradient_str(const struct style_engine *se,
     cs->has_gradient = 1;
     cs->grad_nstops = (uint8_t)nstops;
     cs->grad_angle_deg = angle;
+    cs->grad_is_radial = (uint8_t)radial;
     for (i = 0; i < nstops; i++) {
         cs->grad_colors[i] = cols[i];
         cs->grad_pos[i] = pos[i];
@@ -2385,6 +2513,409 @@ static int parse_url_str(struct style_engine *se, const char *s, int len,
     return *out_url != 0;
 }
 
+static int parse_filter_amount(const char* s, int len, int* out_pct)
+{
+    int a, al, idx = 0;
+    int64_t num = 0;
+    trim_span(s, len, &a, &al);
+    if (al <= 0)
+        return 0;
+    s += a;
+    len = al;
+    if (!parse_number_milli(s, len, &idx, &num, 0))
+        return 0;
+    if (idx < len && s[idx] == '%' && idx + 1 == len) {
+        num /= 1000;
+    } else if (idx != len) {
+        return 0;
+    } else {
+        num /= 10;
+    }
+    if (num < 0) num = 0;
+    if (num > 400) num = 400;
+    *out_pct = (int)num;
+    return 1;
+}
+
+static int apply_filter_str(struct computed_style* cs, const char* s, int len)
+{
+    int ts[16], tl[16], nt, i;
+    int a, al;
+    trim_span(s, len, &a, &al);
+    if (al <= 0)
+        return 0;
+    s += a;
+    len = al;
+    if (len == 4 && s_stricmp_n(s, "none", 4) == 0) {
+        cs->has_filter = 0;
+        cs->filter_grayscale = cs->filter_invert = cs->filter_sepia = 0;
+        cs->filter_opacity = 100;
+        cs->filter_brightness = cs->filter_contrast = 100;
+        return 1;
+    }
+    nt = split_top_tokens(s, len, ts, tl, 16);
+    if (nt <= 0)
+        return 0;
+    cs->filter_grayscale = cs->filter_invert = cs->filter_sepia = 0;
+    cs->filter_opacity = 100;
+    cs->filter_brightness = cs->filter_contrast = 100;
+    for (i = 0; i < nt; i++) {
+        const char* fn = s + ts[i];
+        int fl = tl[i];
+        int j, amount = 100;
+        const char* name = 0;
+        int nl = 0;
+        for (j = 0; j < fl && fn[j] != '('; j++)
+            ;
+        if (j <= 0 || j >= fl || fn[fl - 1] != ')')
+            return 0;
+        name = fn;
+        nl = j;
+        if (!parse_filter_amount(fn + j + 1, fl - j - 2, &amount))
+            return 0;
+        if (nl == 9 && s_stricmp_n(name, "grayscale", 9) == 0) {
+            if (amount > 100) amount = 100;
+            cs->filter_grayscale = (uint8_t)amount;
+        } else if (nl == 6 && s_stricmp_n(name, "invert", 6) == 0) {
+            if (amount > 100) amount = 100;
+            cs->filter_invert = (uint8_t)amount;
+        } else if (nl == 5 && s_stricmp_n(name, "sepia", 5) == 0) {
+            if (amount > 100) amount = 100;
+            cs->filter_sepia = (uint8_t)amount;
+        } else if (nl == 10 && s_stricmp_n(name, "brightness", 10) == 0) {
+            cs->filter_brightness = (uint16_t)amount;
+        } else if (nl == 8 && s_stricmp_n(name, "contrast", 8) == 0) {
+            cs->filter_contrast = (uint16_t)amount;
+        } else if (nl == 7 && s_stricmp_n(name, "opacity", 7) == 0) {
+            if (amount > 100) amount = 100;
+            cs->filter_opacity = (uint8_t)amount;
+        } else {
+            return 0;
+        }
+    }
+    cs->has_filter = 1;
+    return 1;
+}
+
+
+/* ================================================================== *
+ * animation/transition specified values
+ * ================================================================== */
+
+static const char *const kw_timing[] = {
+    "linear", "ease", "ease-in", "ease-out", "ease-in-out",
+    "step-start", "step-end", 0
+};
+static const char *const kw_animdir[] = {
+    "normal", "reverse", "alternate", "alternate-reverse", 0
+};
+
+static int span_eq(const char *s, int len, const char *lit)
+{
+    int i;
+    for (i = 0; i < len && lit[i]; i++)
+        if (s_lc((unsigned char)s[i]) != s_lc((unsigned char)lit[i]))
+            return 0;
+    return i == len && lit[i] == 0;
+}
+
+static void span_copy(const char *s, int len, char *buf, int cap)
+{
+    int n = len < cap - 1 ? len : cap - 1;
+    if (n > 0)
+        memcpy(buf, s, (unsigned long)n);
+    buf[n] = 0;
+}
+
+/* Parse a time token into integer milliseconds. The numeric parser yields
+ * thousandths of the written unit, so seconds need no scaling: 1.250s is
+ * 1250 both ways. Milliseconds divide by 1000. */
+static int parse_time_ms_span(const char *s, int len, int32_t *out)
+{
+    int idx = 0, is_int = 0;
+    int64_t n, v;
+    if (!parse_number_milli(s, len, &idx, &n, &is_int))
+        return 0;
+    (void)is_int;
+    if (idx + 1 == len && (s[idx] == 's' || s[idx] == 'S'))
+        v = n;
+    else if (idx + 2 == len &&
+             (s[idx] == 'm' || s[idx] == 'M') &&
+             (s[idx + 1] == 's' || s[idx + 1] == 'S'))
+        v = n / 1000;
+    else
+        return 0;
+    if (v > 2147483647LL || v < -2147483648LL)
+        return 0;
+    *out = (int32_t)v;
+    return 1;
+}
+
+static int parse_timing_span(const char *s, int len)
+{
+    char b[40];
+    if (len <= 0 || len >= (int)sizeof(b))
+        return -1;
+    span_copy(s, len, b, sizeof(b));
+    return kw_lookup(kw_timing, b);
+}
+
+static int parse_direction_span(const char *s, int len)
+{
+    char b[40];
+    if (len <= 0 || len >= (int)sizeof(b))
+        return -1;
+    span_copy(s, len, b, sizeof(b));
+    return kw_lookup(kw_animdir, b);
+}
+
+struct anim_spec {
+    const char *name;
+    int32_t duration, delay, iteration;
+    uint8_t timing, direction;
+};
+
+static void anim_spec_init(struct anim_spec *a)
+{
+    memset(a, 0, sizeof(*a));
+    a->iteration = 1000;
+    a->timing = CSS_TIMING_EASE;
+    a->direction = CSS_ANIM_DIR_NORMAL;
+}
+
+/* Parse the single-animation shorthand. css.c has already validated the
+ * shape; this routine is deliberately forgiving so var()-expanded text that
+ * reaches here malformed merely leaves the initial values in place. */
+static void parse_animation_spec(struct style_engine *se, const char *s, int len,
+                                 struct anim_spec *out)
+{
+    int ts[10], tl[10], nt, i, ntime = 0;
+    anim_spec_init(out);
+    nt = split_top_tokens(s, len, ts, tl, 10);
+    for (i = 0; i < nt; i++) {
+        const char *tok = s + ts[i];
+        int tl_i = tl[i], k;
+        int32_t ms;
+        int64_t num;
+        int idx, is_int;
+        if (parse_time_ms_span(tok, tl_i, &ms)) {
+            if (ntime == 0) out->duration = ms;
+            else if (ntime == 1) out->delay = ms;
+            ntime++;
+            continue;
+        }
+        idx = 0;
+        is_int = 0;
+        if (parse_number_milli(tok, tl_i, &idx, &num, &is_int) &&
+            idx == tl_i && num > 0) {
+            out->iteration = num > 1000000 ? 1000000 : (int32_t)num;
+            continue;
+        }
+        if (span_eq(tok, tl_i, "infinite")) {
+            out->iteration = -1;
+            continue;
+        }
+        if ((k = parse_timing_span(tok, tl_i)) >= 0) {
+            out->timing = (uint8_t)k;
+            continue;
+        }
+        if ((k = parse_direction_span(tok, tl_i)) >= 0) {
+            out->direction = (uint8_t)k;
+            continue;
+        }
+        if (span_eq(tok, tl_i, "none")) {
+            out->name = 0;
+            continue;
+        }
+        if (!out->name) {
+            if (tl_i >= 2 && ((tok[0] == '"' && tok[tl_i - 1] == '"') ||
+                              (tok[0] == '\'' && tok[tl_i - 1] == '\''))) {
+                tok++;
+                tl_i -= 2;
+            }
+            out->name = se_intern_str(se, tok, tl_i);
+        }
+    }
+}
+
+static int apply_animation_longhand(struct style_engine *se,
+                                    struct computed_style *cs,
+                                    int prop, const char *s, int len)
+{
+    int a, al, k, idx = 0, is_int = 0;
+    int32_t ms;
+    int64_t num;
+    const char *tok;
+
+    trim_span(s, len, &a, &al);
+    if (al <= 0)
+        return 0;
+    tok = s + a;
+    switch (prop) {
+    case CSS_PROP_ANIMATION_NAME:
+        if (span_eq(tok, al, "none")) {
+            cs->animation_name = 0;
+            return 1;
+        }
+        if (al >= 2 && ((tok[0] == '"' && tok[al - 1] == '"') ||
+                        (tok[0] == '\'' && tok[al - 1] == '\''))) {
+            tok++;
+            al -= 2;
+        }
+        cs->animation_name = se_intern_str(se, tok, al);
+        return cs->animation_name != 0;
+    case CSS_PROP_ANIMATION_DURATION:
+        if (!parse_time_ms_span(tok, al, &ms) || ms < 0) return 0;
+        cs->animation_duration_ms = ms;
+        return 1;
+    case CSS_PROP_ANIMATION_DELAY:
+        if (!parse_time_ms_span(tok, al, &ms)) return 0;
+        cs->animation_delay_ms = ms;
+        return 1;
+    case CSS_PROP_ANIMATION_TIMING:
+        k = parse_timing_span(tok, al);
+        if (k < 0) return 0;
+        cs->animation_timing = (uint8_t)k;
+        return 1;
+    case CSS_PROP_ANIMATION_ITERATION:
+        if (span_eq(tok, al, "infinite")) {
+            cs->animation_iteration_count = -1;
+            return 1;
+        }
+        if (!parse_number_milli(tok, al, &idx, &num, &is_int) ||
+            idx != al || num <= 0)
+            return 0;
+        cs->animation_iteration_count = num > 1000000 ? 1000000 : (int32_t)num;
+        return 1;
+    case CSS_PROP_ANIMATION_DIRECTION:
+        k = parse_direction_span(tok, al);
+        if (k < 0) return 0;
+        cs->animation_direction = (uint8_t)k;
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int parse_trans_prop_span(const char *s, int len)
+{
+    char b[80];
+    if (span_eq(s, len, "all")) return CSS_TRANS_PROP_ALL;
+    if (span_eq(s, len, "none")) return CSS_TRANS_PROP_NONE;
+    if (len <= 0 || len >= (int)sizeof(b)) return CSS_TRANS_PROP_NONE;
+    span_copy(s, len, b, sizeof(b));
+    return css_property_id(b);
+}
+
+static int apply_transition_longhand(struct computed_style *cs, int prop,
+                                     const char *s, int len)
+{
+    int starts[CSS_MAX_TRANSITIONS], lens[CSS_MAX_TRANSITIONS];
+    int n, i;
+
+    n = split_comma_args(s, len, starts, lens, CSS_MAX_TRANSITIONS);
+    if (n <= 0)
+        return 0;
+    for (i = 0; i < n; i++) {
+        const char *tok = s + starts[i];
+        int tl = lens[i];
+        if (tl <= 0)
+            return 0;
+        if (prop == CSS_PROP_TRANSITION_PROPERTY) {
+            int pr = parse_trans_prop_span(tok, tl);
+            if (pr == CSS_PROP_NONE &&
+                !span_eq(tok, tl, "none"))
+                return 0;
+            cs->transition_prop[i] = (int16_t)pr;
+        } else if (prop == CSS_PROP_TRANSITION_DURATION ||
+                   prop == CSS_PROP_TRANSITION_DELAY) {
+            int32_t ms;
+            if (!parse_time_ms_span(tok, tl, &ms) ||
+                (prop == CSS_PROP_TRANSITION_DURATION && ms < 0))
+                return 0;
+            if (prop == CSS_PROP_TRANSITION_DURATION)
+                cs->transition_duration[i] = ms;
+            else
+                cs->transition_delay[i] = ms;
+        } else {
+            int k = parse_timing_span(tok, tl);
+            if (k < 0)
+                return 0;
+            cs->transition_timing[i] = (uint8_t)k;
+        }
+    }
+    if (prop == CSS_PROP_TRANSITION_PROPERTY) cs->transition_prop_count = (uint8_t)n;
+    else if (prop == CSS_PROP_TRANSITION_DURATION) cs->transition_duration_count = (uint8_t)n;
+    else if (prop == CSS_PROP_TRANSITION_DELAY) cs->transition_delay_count = (uint8_t)n;
+    else cs->transition_timing_count = (uint8_t)n;
+    return 1;
+}
+
+struct trans_spec {
+    int16_t prop[CSS_MAX_TRANSITIONS];
+    int32_t duration[CSS_MAX_TRANSITIONS];
+    int32_t delay[CSS_MAX_TRANSITIONS];
+    uint8_t timing[CSS_MAX_TRANSITIONS];
+    int n;
+};
+
+static void parse_transition_spec(const char *s, int len, struct trans_spec *out)
+{
+    int cs_pos[CSS_MAX_TRANSITIONS], cl[CSS_MAX_TRANSITIONS];
+    int ng, i;
+
+    memset(out, 0, sizeof(*out));
+    ng = split_comma_args(s, len, cs_pos, cl, CSS_MAX_TRANSITIONS);
+    if (ng > CSS_MAX_TRANSITIONS) ng = CSS_MAX_TRANSITIONS;
+    for (i = 0; i < ng; i++) {
+        int ts[8], tl[8], nt, j, ntime = 0;
+        out->prop[i] = CSS_TRANS_PROP_ALL;
+        out->duration[i] = 0;
+        out->delay[i] = 0;
+        out->timing[i] = CSS_TIMING_EASE;
+        nt = split_top_tokens(s + cs_pos[i], cl[i], ts, tl, 8);
+        for (j = 0; j < nt; j++) {
+            const char *tok = s + cs_pos[i] + ts[j];
+            int tl_j = tl[j], k;
+            int32_t ms;
+            if (parse_time_ms_span(tok, tl_j, &ms)) {
+                if (ntime == 0) out->duration[i] = ms;
+                else if (ntime == 1) out->delay[i] = ms;
+                ntime++;
+                continue;
+            }
+            if ((k = parse_timing_span(tok, tl_j)) >= 0) {
+                out->timing[i] = (uint8_t)k;
+                continue;
+            }
+            out->prop[i] = (int16_t)parse_trans_prop_span(tok, tl_j);
+        }
+    }
+    out->n = ng;
+}
+
+static void apply_transition_spec_part(struct computed_style *cs, int prop,
+                                       const struct trans_spec *sp)
+{
+    int i;
+    if (sp->n <= 0)
+        return;
+    for (i = 0; i < sp->n && i < CSS_MAX_TRANSITIONS; i++) {
+        if (prop == CSS_PROP_TRANSITION_PROPERTY)
+            cs->transition_prop[i] = sp->prop[i];
+        else if (prop == CSS_PROP_TRANSITION_DURATION)
+            cs->transition_duration[i] = sp->duration[i];
+        else if (prop == CSS_PROP_TRANSITION_DELAY)
+            cs->transition_delay[i] = sp->delay[i];
+        else
+            cs->transition_timing[i] = sp->timing[i];
+    }
+    if (prop == CSS_PROP_TRANSITION_PROPERTY) cs->transition_prop_count = (uint8_t)sp->n;
+    else if (prop == CSS_PROP_TRANSITION_DURATION) cs->transition_duration_count = (uint8_t)sp->n;
+    else if (prop == CSS_PROP_TRANSITION_DELAY) cs->transition_delay_count = (uint8_t)sp->n;
+    else cs->transition_timing_count = (uint8_t)sp->n;
+}
+
 static int apply_direct_raw_prop(struct style_engine *se,
                                  struct computed_style *cs,
                                  const struct computed_style *parent,
@@ -2410,6 +2941,20 @@ static int apply_direct_raw_prop(struct style_engine *se,
     }
 
     switch (prop) {
+    case CSS_PROP_ANIMATION_NAME:
+    case CSS_PROP_ANIMATION_DURATION:
+    case CSS_PROP_ANIMATION_DELAY:
+    case CSS_PROP_ANIMATION_TIMING:
+    case CSS_PROP_ANIMATION_ITERATION:
+    case CSS_PROP_ANIMATION_DIRECTION:
+        return apply_animation_longhand(se, cs, prop, s, len);
+
+    case CSS_PROP_TRANSITION_PROPERTY:
+    case CSS_PROP_TRANSITION_DURATION:
+    case CSS_PROP_TRANSITION_DELAY:
+    case CSS_PROP_TRANSITION_TIMING:
+        return apply_transition_longhand(cs, prop, s, len);
+
     case CSS_PROP_DISPLAY:
     case CSS_PROP_POSITION:
     case CSS_PROP_FLOAT:
@@ -2667,6 +3212,9 @@ static int apply_direct_raw_prop(struct style_engine *se,
         }
         return 0;
     }
+
+    case CSS_PROP_FILTER:
+        return apply_filter_str(cs, s, len);
 
     case CSS_PROP_OPACITY: {
         int64_t m;
@@ -2977,6 +3525,25 @@ static void apply_raw_expr(struct style_engine *se, struct computed_style *cs,
         return;
     }
 
+    if (raw_kw == CSS_RAW_ANIMATION) {
+        struct anim_spec spec;
+        parse_animation_spec(se, exp_buf + a, al, &spec);
+        if (prop == CSS_PROP_ANIMATION_NAME) cs->animation_name = spec.name;
+        else if (prop == CSS_PROP_ANIMATION_DURATION) cs->animation_duration_ms = spec.duration;
+        else if (prop == CSS_PROP_ANIMATION_DELAY) cs->animation_delay_ms = spec.delay;
+        else if (prop == CSS_PROP_ANIMATION_TIMING) cs->animation_timing = spec.timing;
+        else if (prop == CSS_PROP_ANIMATION_ITERATION) cs->animation_iteration_count = spec.iteration;
+        else if (prop == CSS_PROP_ANIMATION_DIRECTION) cs->animation_direction = spec.direction;
+        return;
+    }
+
+    if (raw_kw == CSS_RAW_TRANSITION) {
+        struct trans_spec spec;
+        parse_transition_spec(exp_buf + a, al, &spec);
+        apply_transition_spec_part(cs, prop, &spec);
+        return;
+    }
+
     if (raw_kw >= CSS_RAW_BOX_TOP && raw_kw <= CSS_RAW_BOX_LEFT) {
         int ts[8], tl[8], nt, n = 0, i;
         int side = raw_kw - CSS_RAW_BOX_TOP;
@@ -3074,7 +3641,8 @@ static void apply_raw_expr(struct style_engine *se, struct computed_style *cs,
             const char *tok = exp_buf + a + ts[i];
             int len_i = tl[i];
             uint32_t c;
-            if (len_i > 16 && s_stricmp_n(tok, "linear-gradient(", 16) == 0) {
+            if ((len_i > 16 && s_stricmp_n(tok, "linear-gradient(", 16) == 0) ||
+                (len_i > 16 && s_stricmp_n(tok, "radial-gradient(", 16) == 0)) {
                 img_idx = i; continue;
             }
             if (len_i > 4 && s_stricmp_n(tok, "url(", 4) == 0) {
@@ -3480,6 +4048,20 @@ static void apply_value(struct style_engine *se, struct computed_style *cs,
             cs->color = v->color;
         else if (v->type == CSS_VAL_IDENT && parent)
             cs->color = parent->color;
+        break;
+    case CSS_PROP_CONTENT:
+        if (v->type == CSS_VAL_STRING) {
+            cs->content_kind = CSS_CONTENT_STRING;
+            cs->content = v->str;
+        } else if (v->type == CSS_VAL_KEYWORD) {
+            cs->content_kind = (uint8_t)v->kw;
+            cs->content = 0;
+        }
+        break;
+    case CSS_PROP_FILTER:
+        if (v->type == CSS_VAL_IDENT && v->str &&
+            s_stricmp(v->str, "none") == 0)
+            (void)apply_filter_str(cs, "none", 4);
         break;
     case CSS_PROP_OPACITY: {
         int32_t m = 1000;
@@ -3904,8 +4486,31 @@ static void consider_custom(struct style_engine *se,
 static void match_cb(void *ctx, const struct css_rule *r)
 {
     struct style_engine *se = (struct style_engine *)ctx;
+    int pe = css_rule_pseudo_element(r);
     int i;
 
+    if (pe == CSS_PE_BEFORE) {
+        se->pseudo_mask |= CSS_PM_BEFORE;
+        return;
+    }
+    if (pe == CSS_PE_AFTER) {
+        se->pseudo_mask |= CSS_PM_AFTER;
+        return;
+    }
+    for (i = 0; i < r->ndecl; i++)
+        consider(se, &r->decls[i], r->sel.specificity, r->order, r->origin);
+    for (i = 0; i < r->ncustom; i++)
+        consider_custom(se, &r->customs[i], r->sel.specificity, r->order,
+                        r->origin);
+}
+
+static void pseudo_match_cb(void *ctx, const struct css_rule *r)
+{
+    struct style_engine *se = (struct style_engine *)ctx;
+    int i;
+
+    if (css_rule_pseudo_element(r) != se->collect_pseudo)
+        return;
     for (i = 0; i < r->ndecl; i++)
         consider(se, &r->decls[i], r->sel.specificity, r->order, r->origin);
     for (i = 0; i < r->ncustom; i++)
@@ -4037,81 +4642,32 @@ static void free_env_chain(struct custom_env *top)
     }
 }
 
-static struct computed_style *style_compute_internal(
-    struct style_engine *se, void *elem, const struct computed_style *parent,
-    const char *inline_css, int32_t root_font_size,
-    const struct custom_env *parent_env, struct custom_env **out_env)
+static void style_apply_cascade(struct style_engine *se,
+                                struct computed_style *cs,
+                                const struct computed_style *parent,
+                                int32_t root_font_size)
 {
-    struct computed_style *cs;
     struct computed_style initial;
-    struct css_stylesheet *inl = 0;
-    struct custom_env *local_env;
-    const struct custom_env *prev_env = se->cur_env;
     int i, prop;
 
-    cs = (struct computed_style *)malloc(sizeof(*cs));
-    if (!cs)
-        return 0;
-
-    se->prefers_dark = 0;
-    for (i = 0; i < se->nsheet; i++)
-        if (se->sheets[i] && css_stylesheet_prefers_dark(se->sheets[i])) {
-            se->prefers_dark = 1;
-            break;
-        }
-
     css_style_initial(&initial);
-    memset(se->slots, 0, sizeof(se->slots));
-    memset(se->spec, 0, sizeof(se->spec));
-    se->ncscratch = 0;
-
-    for (i = 0; i < se->nsheet; i++)
-        if (se->sheets[i])
-            css_match(se->sheets[i], elem, &se->ops, match_cb, se);
-
-    if (inline_css && *inline_css) {
-        inl = css_parse_style_attr(inline_css);
-        if (inl) {
-            const struct css_rule *r = css_rule_at(inl, 0);
-            if (r) {
-                for (i = 0; i < r->ndecl; i++)
-                    consider(se, &r->decls[i], 0xFFFFFFFFu, 0xFFFFFFFFu,
-                             CSS_ORIGIN_INLINE);
-                for (i = 0; i < r->ncustom; i++)
-                    consider_custom(se, &r->customs[i], 0xFFFFFFFFu,
-                                    0xFFFFFFFFu, CSS_ORIGIN_INLINE);
-            }
-        }
-    }
-
-    local_env = build_custom_env(se, parent_env);
-    se->cur_env = local_env;
-
-    /* 1. initial values, 2. inherit what is inheritable, 3. font-size,
-     * 4. color-scheme, 5. color, 6. every other specified value. */
     *cs = initial;
     if (parent)
         for (prop = 1; prop < CSS_PROP_COUNT; prop++)
             if (css_property_inherited(prop))
                 copy_prop(cs, parent, prop);
-
     if (root_font_size <= 0)
         root_font_size = STYLE_DEFAULT_FONT_SIZE;
     apply_font_size(se, cs, parent,
                     se->slots[CSS_PROP_FONT_SIZE].used
                         ? &se->spec[CSS_PROP_FONT_SIZE] : 0,
                     root_font_size);
-
-    /* color-scheme before color / light-dark() consumers */
     if (se->slots[CSS_PROP_COLOR_SCHEME].used)
         apply_value(se, cs, parent, &initial, CSS_PROP_COLOR_SCHEME,
                     &se->spec[CSS_PROP_COLOR_SCHEME], root_font_size);
-
-    /* colour before anything that can say currentColor */
     if (se->slots[CSS_PROP_COLOR].used)
         apply_value(se, cs, parent, &initial, CSS_PROP_COLOR,
                     &se->spec[CSS_PROP_COLOR], root_font_size);
-
     for (prop = 1; prop < CSS_PROP_COUNT; prop++) {
         if (!se->slots[prop].used)
             continue;
@@ -4121,8 +4677,6 @@ static struct computed_style *style_compute_internal(
         apply_value(se, cs, parent, &initial, prop, &se->spec[prop],
                     root_font_size);
     }
-
-    /* A border with no style draws nothing, whatever its width says. */
     for (i = 0; i < 4; i++)
         if (cs->border_style[i] == CSS_BORDERSTYLE_NONE ||
             cs->border_style[i] == CSS_BORDERSTYLE_HIDDEN)
@@ -4134,7 +4688,6 @@ static struct computed_style *style_compute_internal(
         cs->outline_width = 0;
     else if (!se->slots[CSS_PROP_OUTLINE_WIDTH].used)
         cs->outline_width = 3;
-
     if (cs->grid_col_start > 0 && cs->grid_col_end > cs->grid_col_start) {
         int32_t sp = cs->grid_col_end - cs->grid_col_start;
         if (sp > 255) sp = 255;
@@ -4145,9 +4698,115 @@ static struct computed_style *style_compute_internal(
         if (sp > 255) sp = 255;
         cs->grid_row_span = (uint8_t)sp;
     }
+}
 
+static void style_compute_pseudo_into(struct style_engine *se, void *elem,
+                                      int pseudo,
+                                      const struct computed_style *parent,
+                                      int32_t root_font_size,
+                                      const struct custom_env *parent_env,
+                                      struct computed_style *out)
+{
+    struct custom_env *env;
+    const struct custom_env *prev_env = se->cur_env;
+    int i;
+
+    memset(se->slots, 0, sizeof(se->slots));
+    memset(se->spec, 0, sizeof(se->spec));
+    se->ncscratch = 0;
+    se->collect_pseudo = pseudo;
+    for (i = 0; i < se->nsheet; i++)
+        if (se->sheets[i])
+            css_match_ex(se->sheets[i], elem, &se->ops, pseudo_match_cb, se,
+                         CSS_MATCH_F_INCLUDE_PSEUDO);
+    env = build_custom_env(se, parent_env);
+    se->cur_env = env;
+    style_apply_cascade(se, out, parent, root_font_size);
+    se->cur_env = prev_env;
+    if (env != parent_env)
+        free_custom_env(env);
+    se->collect_pseudo = CSS_PE_NONE;
+}
+
+static struct computed_style *style_compute_internal(
+    struct style_engine *se, void *elem, const struct computed_style *parent,
+    const char *inline_css, int32_t root_font_size,
+    const struct custom_env *parent_env, struct custom_env **out_env)
+{
+    struct computed_style *cs;
+    struct css_stylesheet *inl = 0;
+    struct custom_env *local_env;
+    const struct custom_env *prev_env = se->cur_env;
+    unsigned pmask;
+    int i;
+
+    cs = (struct computed_style *)malloc(sizeof(*cs));
+    if (!cs)
+        return 0;
+    se->prefers_dark = 0;
+    for (i = 0; i < se->nsheet; i++)
+        if (se->sheets[i] && css_stylesheet_prefers_dark(se->sheets[i])) {
+            se->prefers_dark = 1;
+            break;
+        }
+    memset(se->slots, 0, sizeof(se->slots));
+    memset(se->spec, 0, sizeof(se->spec));
+    se->ncscratch = 0;
+    se->pseudo_mask = 0;
+    for (i = 0; i < se->nsheet; i++)
+        if (se->sheets[i])
+            css_match_ex(se->sheets[i], elem, &se->ops, match_cb, se,
+                         CSS_MATCH_F_INCLUDE_PSEUDO);
+    if (inline_css && *inline_css) {
+        inl = css_parse_style_attr(inline_css);
+        if (inl) {
+            const struct css_rule *r = css_rule_at(inl, 0);
+            if (r) {
+                for (i = 0; i < r->ndecl; i++) {
+                    /* Generated content never comes from the originating
+                     * element's style attribute; skipping it here also keeps
+                     * no pointer into the temporary inline stylesheet. */
+                    if (r->decls[i].prop == CSS_PROP_CONTENT)
+                        continue;
+                    consider(se, &r->decls[i], 0xFFFFFFFFu, 0xFFFFFFFFu,
+                             CSS_ORIGIN_INLINE);
+                }
+                for (i = 0; i < r->ncustom; i++)
+                    consider_custom(se, &r->customs[i], 0xFFFFFFFFu,
+                                    0xFFFFFFFFu, CSS_ORIGIN_INLINE);
+            }
+        }
+    }
+
+    pmask = se->pseudo_mask;
+    if (pmask) {
+        int extras = !!(pmask & CSS_PM_BEFORE) + !!(pmask & CSS_PM_AFTER);
+        struct computed_style *grown = (struct computed_style *)
+            realloc(cs, sizeof(*cs) * (unsigned long)(1 + extras));
+        if (grown)
+            cs = grown;
+        else
+            pmask = 0;
+    }
+
+    local_env = build_custom_env(se, parent_env);
+    se->cur_env = local_env;
+    style_apply_cascade(se, cs, parent, root_font_size);
+    cs->pseudo_mask = (uint8_t)pmask;
     if (inl)
         css_free(inl);
+
+    if (pmask) {
+        struct computed_style *slot = cs + 1;
+        if (pmask & CSS_PM_BEFORE) {
+            style_compute_pseudo_into(se, elem, CSS_PE_BEFORE, cs,
+                                      root_font_size, local_env, slot);
+            slot++;
+        }
+        if (pmask & CSS_PM_AFTER)
+            style_compute_pseudo_into(se, elem, CSS_PE_AFTER, cs,
+                                      root_font_size, local_env, slot);
+    }
 
     se->cur_env = prev_env;
     if (out_env)
@@ -4241,11 +4900,715 @@ int style_compute_tree(struct style_engine *se, void *root,
 }
 
 /* ================================================================== *
+ * fixed-point animation runtime
+ * ================================================================== */
+
+int32_t css_anim_lerp_i32(int32_t a, int32_t b, int32_t t)
+{
+    int64_t d;
+    if (t <= 0) return a;
+    if (t >= 1000) return b;
+    d = (int64_t)b - a;
+    return (int32_t)(a + (d * t + (d >= 0 ? 500 : -500)) / 1000);
+}
+
+uint32_t css_anim_lerp_color(uint32_t a, uint32_t b, int32_t t)
+{
+    uint32_t r = 0;
+    int shift;
+    if (t <= 0) return a;
+    if (t >= 1000) return b;
+    for (shift = 24; shift >= 0; shift -= 8) {
+        int32_t ca = (int32_t)((a >> shift) & 0xFFu);
+        int32_t cb = (int32_t)((b >> shift) & 0xFFu);
+        r |= (uint32_t)css_anim_lerp_i32(ca, cb, t) << shift;
+    }
+    return r;
+}
+
+#define ANIM_Q16 65536
+
+static int32_t q16_mul_div(int32_t a, int32_t b)
+{
+    return (int32_t)(((int64_t)a * b) / ANIM_Q16);
+}
+
+/* Evaluate a cubic Bezier coordinate whose control points and input are all
+ * Q16.16. The coefficients form avoids the fourth-power intermediate that
+ * the direct Bernstein polynomial would need. */
+static int32_t cubic_coord_q16(int32_t p1, int32_t p2, int32_t x)
+{
+    int32_t c1 = 3 * p1;
+    int32_t c2 = 3 * p2 - 6 * p1;
+    int32_t c3 = ANIM_Q16 + 3 * p1 - 3 * p2;
+    int32_t x2 = q16_mul_div(x, x);
+    int32_t x3 = q16_mul_div(x2, x);
+    return (int32_t)(((int64_t)c1 * x + (int64_t)c2 * x2 +
+                      (int64_t)c3 * x3) / ANIM_Q16);
+}
+
+int32_t css_anim_timing_eval(int timing, int32_t t)
+{
+    int32_t x1, y1, x2, y2, x, lo, hi, mid, i, y;
+
+    if (t <= 0) return 0;
+    if (t >= 1000) return 1000;
+    switch (timing) {
+    case CSS_TIMING_STEP_START: return 1000;
+    case CSS_TIMING_STEP_END:   return 0;
+    case CSS_TIMING_LINEAR:     return t;
+    case CSS_TIMING_EASE_IN:
+        x1 = 27525; y1 = 0;     x2 = ANIM_Q16; y2 = ANIM_Q16;
+        break;
+    case CSS_TIMING_EASE_OUT:
+        x1 = 0;     y1 = 0;     x2 = 38011;    y2 = ANIM_Q16;
+        break;
+    case CSS_TIMING_EASE_IN_OUT:
+        x1 = 27525; y1 = 0;     x2 = 38011;    y2 = ANIM_Q16;
+        break;
+    case CSS_TIMING_EASE:
+    default:
+        x1 = 16384; y1 = 6554;  x2 = 16384;    y2 = ANIM_Q16;
+        break;
+    }
+
+    /* Invert x(t) by bisection. Twenty-four halvings are far below the
+     * per-mille output precision and cost a few dozen integer multiplies. */
+    x = (int32_t)((int64_t)t * ANIM_Q16 / 1000);
+    lo = 0;
+    hi = ANIM_Q16;
+    mid = x;
+    for (i = 0; i < 24; i++) {
+        int32_t cx;
+        mid = (lo + hi) / 2;
+        cx = cubic_coord_q16(x1, x2, mid);
+        if (cx < x) lo = mid;
+        else        hi = mid;
+    }
+    y = cubic_coord_q16(y1, y2, mid);
+    if (y < 0) y = 0;
+    if (y > ANIM_Q16) y = ANIM_Q16;
+    return (int32_t)((int64_t)y * 1000 / ANIM_Q16);
+}
+
+enum {
+    ANIM_SLOT_EMPTY = 0,
+    ANIM_SLOT_KEYFRAME,
+    ANIM_SLOT_TRANSITION
+};
+
+enum {
+    ANIM_VALUE_NUM = 0,
+    ANIM_VALUE_COLOR
+};
+
+struct css_anim_inst {
+    void *node;
+    struct computed_style *target;
+    const struct css_keyframes *kf;
+    char name[96];
+    int64_t start_ms;
+    int32_t duration_ms, delay_ms, iteration_count;
+    uint8_t kind, timing, direction, seen, touched, done;
+    uint8_t value_kind;
+    int16_t prop;
+    int32_t from_num, to_num;
+    uint32_t from_color, to_color;
+    uint16_t base_opacity;
+    int32_t base_font_size;
+    uint32_t base_color, base_bg;
+};
+
+struct css_anim_store {
+    struct css_anim_inst inst[CSS_ANIM_MAX_INSTANCES];
+    int in_restyle;
+};
+
+struct css_anim_store *css_anim_store_new(void)
+{
+    return (struct css_anim_store *)calloc(1, sizeof(struct css_anim_store));
+}
+
+void css_anim_store_free(struct css_anim_store *st)
+{
+    free(st);
+}
+
+void css_anim_store_reset(struct css_anim_store *st)
+{
+    if (st) memset(st, 0, sizeof(*st));
+}
+
+static void anim_inst_clear(struct css_anim_inst *in)
+{
+    memset(in, 0, sizeof(*in));
+}
+
+void css_anim_restyle_begin(struct css_anim_store *st)
+{
+    int i;
+    if (!st) return;
+    st->in_restyle = 1;
+    for (i = 0; i < CSS_ANIM_MAX_INSTANCES; i++)
+        st->inst[i].seen = 0;
+}
+
+void css_anim_restyle_end(struct css_anim_store *st)
+{
+    int i;
+    if (!st || !st->in_restyle) return;
+    for (i = 0; i < CSS_ANIM_MAX_INSTANCES; i++)
+        if (st->inst[i].kind && !st->inst[i].seen)
+            anim_inst_clear(&st->inst[i]);
+    st->in_restyle = 0;
+}
+
+int css_anim_store_active(const struct css_anim_store *st)
+{
+    int i, n = 0;
+    if (!st) return 0;
+    for (i = 0; i < CSS_ANIM_MAX_INSTANCES; i++)
+        if (st->inst[i].kind && !st->inst[i].done)
+            n++;
+    return n;
+}
+
+int css_anim_store_needs_layout(const struct css_anim_store *st)
+{
+    int i, j, k;
+    if (!st) return 0;
+    for (i = 0; i < CSS_ANIM_MAX_INSTANCES; i++) {
+        const struct css_anim_inst *in = &st->inst[i];
+        if (!in->kind || in->done)
+            continue;
+        if (in->kind == ANIM_SLOT_TRANSITION)
+            if (in->prop == CSS_PROP_FONT_SIZE)
+                return 1;
+        if (in->kind == ANIM_SLOT_KEYFRAME && in->kf) {
+            for (j = 0; j < in->kf->nstops; j++)
+                for (k = 0; k < in->kf->stops[j].ndecl; k++)
+                    if (in->kf->stops[j].decls[k].prop == CSS_PROP_FONT_SIZE)
+                        return 1;
+        }
+    }
+    return 0;
+}
+
+static struct css_anim_inst *anim_find(struct css_anim_store *st, void *node,
+                                       int kind, int prop)
+{
+    int i;
+    for (i = 0; i < CSS_ANIM_MAX_INSTANCES; i++)
+        if (st->inst[i].kind == kind && st->inst[i].node == node &&
+            (kind == ANIM_SLOT_KEYFRAME || st->inst[i].prop == prop))
+            return &st->inst[i];
+    return 0;
+}
+
+static struct css_anim_inst *anim_alloc(struct css_anim_store *st)
+{
+    int i;
+    for (i = 0; i < CSS_ANIM_MAX_INSTANCES; i++)
+        if (!st->inst[i].kind)
+            return &st->inst[i];
+    return 0;
+}
+
+static const struct css_keyframes *anim_find_keyframes(struct css_anim_style_ctx *ctx,
+                                                       const char *name)
+{
+    int i;
+    const struct css_keyframes *kf;
+    if (!ctx || !name) return 0;
+    for (i = ctx->nsheets - 1; i >= 0; i--) {
+        kf = css_keyframes_find(ctx->sheets[i], name);
+        if (kf) return kf;
+    }
+    return 0;
+}
+
+/* Extract the bounded animatable value of one keyframe declaration. Font
+ * sizes support px/em/rem/ex/ch and percentages; keywords and calc() fall
+ * back to the element's unanimated computed value. */
+static int anim_decl_value(const struct css_decl *d, int prop, int32_t base_font,
+                           int32_t *out_num, uint32_t *out_color)
+{
+    const struct css_value *v = &d->val;
+    if ((int)d->prop != prop)
+        return 0;
+    if (prop == CSS_PROP_OPACITY) {
+        int32_t m;
+        if (v->type == CSS_VAL_NUMBER) m = v->num;
+        else if (v->type == CSS_VAL_PERCENT) m = v->num / 100;
+        else return 0;
+        if (m < 0) m = 0;
+        if (m > 1000) m = 1000;
+        *out_num = m;
+        return 1;
+    }
+    if (prop == CSS_PROP_COLOR || prop == CSS_PROP_BACKGROUND_COLOR) {
+        if (v->type != CSS_VAL_COLOR)
+            return 0;
+        *out_color = v->color;
+        return 1;
+    }
+    if (prop == CSS_PROP_FONT_SIZE) {
+        int64_t pm = -1;
+        if (v->type == CSS_VAL_PERCENT)
+            pm = (int64_t)base_font * v->num / 100;
+        else if (v->type == CSS_VAL_LENGTH) {
+            switch (v->unit) {
+            case CSS_UNIT_PX:  pm = v->num; break;
+            case CSS_UNIT_EM:  pm = (int64_t)v->num * base_font; break;
+            case CSS_UNIT_REM: pm = (int64_t)v->num * 16; break;
+            case CSS_UNIT_EX:
+            case CSS_UNIT_CH:  pm = (int64_t)v->num * base_font / 2; break;
+            case CSS_UNIT_PT:  pm = (int64_t)v->num * 4 / 3; break;
+            case CSS_UNIT_PC:  pm = (int64_t)v->num * 16; break;
+            case CSS_UNIT_IN:  pm = (int64_t)v->num * 96; break;
+            case CSS_UNIT_CM:  pm = (int64_t)v->num * 9600 / 254; break;
+            case CSS_UNIT_MM:  pm = (int64_t)v->num * 960 / 254; break;
+            default: break;
+            }
+        }
+        if (pm < 0)
+            return 0;
+        pm = (pm + 500) / 1000;
+        if (pm < STYLE_MIN_FONT_SIZE) pm = STYLE_MIN_FONT_SIZE;
+        if (pm > STYLE_MAX_FONT_SIZE) pm = STYLE_MAX_FONT_SIZE;
+        *out_num = (int32_t)pm;
+        return 1;
+    }
+    return 0;
+}
+
+static int anim_stop_value(const struct css_keyframe_stop *st, int prop,
+                           int32_t base_font, int32_t *num, uint32_t *color)
+{
+    int i, found = 0;
+    for (i = 0; i < st->ndecl; i++) {
+        if (anim_decl_value(&st->decls[i], prop, base_font, num, color))
+            found = 1;               /* later declarations win */
+    }
+    return found;
+}
+
+static void anim_value_at(const struct css_anim_inst *in,
+                          const struct css_keyframe_stop *st, int prop,
+                          int32_t *num, uint32_t *color)
+{
+    if (prop == CSS_PROP_OPACITY) {
+        *num = in->base_opacity;
+        *color = 0;
+    } else if (prop == CSS_PROP_FONT_SIZE) {
+        *num = in->base_font_size;
+        *color = 0;
+    } else {
+        *num = 0;
+        *color = prop == CSS_PROP_COLOR ? in->base_color : in->base_bg;
+    }
+    if (st)
+        (void)anim_stop_value(st, prop, in->base_font_size, num, color);
+}
+
+/* Interpolate one property between the keyframes that specify it. Missing
+ * 0% and 100% endpoints are implicit keyframes containing the element's
+ * unanimated base value; intermediate stops that omit the property are
+ * skipped, as they are in CSS. */
+static void anim_key_values(const struct css_anim_inst *in, int32_t t,
+                            uint16_t *opacity, uint32_t *color,
+                            uint32_t *bg, int32_t *font_size)
+{
+    static const int props[4] = {
+        CSS_PROP_OPACITY, CSS_PROP_COLOR, CSS_PROP_BACKGROUND_COLOR,
+        CSS_PROP_FONT_SIZE
+    };
+    int pi;
+
+    *opacity = in->base_opacity;
+    *color = in->base_color;
+    *bg = in->base_bg;
+    *font_size = in->base_font_size;
+    if (!in->kf || in->kf->nstops <= 0)
+        return;
+    if (t < 0) t = 0;
+    if (t > 1000) t = 1000;
+    for (pi = 0; pi < 4; pi++) {
+        int prop = props[pi], i, prev = -1, next = -1;
+        int32_t po, no, pn, nn;
+        uint32_t pc, nc;
+        const struct css_keyframe_stop *ps, *ns;
+
+        for (i = 0; i < in->kf->nstops; i++) {
+            int32_t dummy_n = 0;
+            uint32_t dummy_c = 0;
+            if (!anim_stop_value(&in->kf->stops[i], prop, in->base_font_size,
+                                 &dummy_n, &dummy_c))
+                continue;
+            if (in->kf->stops[i].offset <= t)
+                prev = i;
+            if (next < 0 && in->kf->stops[i].offset >= t)
+                next = i;
+        }
+        if (prev < 0 && next < 0)
+            continue;
+        po = prev >= 0 ? in->kf->stops[prev].offset : 0;
+        no = next >= 0 ? in->kf->stops[next].offset : 1000;
+        ps = prev >= 0 ? &in->kf->stops[prev] : 0;
+        ns = next >= 0 ? &in->kf->stops[next] : 0;
+        anim_value_at(in, ps, prop, &pn, &pc);
+        anim_value_at(in, ns, prop, &nn, &nc);
+        if (prev != next && no > po) {
+            int32_t lt = (int32_t)(((int64_t)(t - po) * 1000) / (no - po));
+            nn = css_anim_lerp_i32(pn, nn, lt);
+            nc = css_anim_lerp_color(pc, nc, lt);
+        } else {
+            nn = pn;
+            nc = pc;
+        }
+        if (prop == CSS_PROP_OPACITY) *opacity = (uint16_t)nn;
+        else if (prop == CSS_PROP_COLOR) *color = nc;
+        else if (prop == CSS_PROP_BACKGROUND_COLOR) *bg = nc;
+        else *font_size = nn;
+    }
+}
+
+static void anim_final_position(const struct css_anim_inst *in,
+                                int64_t *pos, int64_t *iter)
+{
+    int32_t whole, frac;
+
+    if (in->iteration_count <= 0) {
+        *pos = in->duration_ms;
+        *iter = 0;
+        return;
+    }
+    whole = in->iteration_count / 1000;
+    frac = in->iteration_count % 1000;
+    if (frac == 0) {
+        *pos = in->duration_ms;
+        *iter = whole > 0 ? whole - 1 : 0;
+    } else {
+        *pos = ((int64_t)in->duration_ms * frac) / 1000;
+        *iter = whole;
+    }
+}
+
+static int anim_apply_keyframe(struct css_anim_inst *in, int64_t now_ms, int force_end)
+{
+    int64_t elapsed, cycle, pos, iter = 0;
+    int32_t t, eased;
+    uint16_t op;
+    uint32_t col, bg;
+    int32_t fs;
+    int changed = 0;
+
+    if (!in->target || !in->kf || in->duration_ms <= 0)
+        return 0;
+    if (force_end) {
+        anim_final_position(in, &pos, &iter);
+    } else {
+        int at_end = 0;
+        elapsed = now_ms - in->start_ms - in->delay_ms;
+        if (elapsed < 0)
+            return 0;
+        if (in->iteration_count >= 0) {
+            int64_t total = (int64_t)in->duration_ms * in->iteration_count / 1000;
+            if (total <= 0) total = 1;
+            if (elapsed >= total) {
+                elapsed = total;
+                at_end = 1;
+                in->done = 1;
+            }
+        }
+        if (at_end) {
+            anim_final_position(in, &pos, &iter);
+        } else {
+            cycle = in->duration_ms > 0 ? elapsed / in->duration_ms : 0;
+            pos = in->duration_ms > 0 ? elapsed % in->duration_ms : 0;
+            iter = cycle;
+        }
+    }
+    t = (int32_t)(pos * 1000 / in->duration_ms);
+    if (in->direction == CSS_ANIM_DIR_REVERSE ||
+        (in->direction == CSS_ANIM_DIR_ALTERNATE && (iter & 1)) ||
+        (in->direction == CSS_ANIM_DIR_ALTERNATE_REVERSE && !(iter & 1)))
+        t = 1000 - t;
+    eased = css_anim_timing_eval(in->timing, t);
+    anim_key_values(in, eased, &op, &col, &bg, &fs);
+    if (in->target->opacity != op) { in->target->opacity = op; changed = 1; }
+    if (in->target->color != col) { in->target->color = col; changed = 1; }
+    if (in->target->background_color != bg) { in->target->background_color = bg; changed = 1; }
+    if (in->target->font_size != fs) { in->target->font_size = fs; changed = 1; }
+    return changed;
+}
+
+static int animatable_value(const struct computed_style *cs, int prop,
+                            uint8_t *kind, int32_t *num, uint32_t *color)
+{
+    switch (prop) {
+    case CSS_PROP_OPACITY:
+        *kind = ANIM_VALUE_NUM; *num = cs->opacity; return 1;
+    case CSS_PROP_FONT_SIZE:
+        *kind = ANIM_VALUE_NUM; *num = cs->font_size; return 1;
+    case CSS_PROP_COLOR:
+        *kind = ANIM_VALUE_COLOR; *color = cs->color; return 1;
+    case CSS_PROP_BACKGROUND_COLOR:
+        *kind = ANIM_VALUE_COLOR; *color = cs->background_color; return 1;
+    default:
+        return 0;
+    }
+}
+
+static int anim_apply_transition(struct css_anim_inst *in, int64_t now_ms, int force_end)
+{
+    int64_t elapsed;
+    int32_t t, eased;
+    int changed = 0;
+    if (!in->target || in->duration_ms <= 0)
+        return 0;
+    elapsed = now_ms - in->start_ms;
+    if (force_end)
+        elapsed = in->duration_ms;
+    if (elapsed < 0) t = 0;
+    else if (elapsed >= in->duration_ms) t = 1000;
+    else t = (int32_t)(elapsed * 1000 / in->duration_ms);
+    eased = css_anim_timing_eval(in->timing, t);
+    if (in->value_kind == ANIM_VALUE_COLOR) {
+        uint32_t c = css_anim_lerp_color(in->from_color, in->to_color, eased);
+        if (in->prop == CSS_PROP_COLOR) {
+            if (in->target->color != c) { in->target->color = c; changed = 1; }
+        } else if (in->prop == CSS_PROP_BACKGROUND_COLOR) {
+            if (in->target->background_color != c) { in->target->background_color = c; changed = 1; }
+        }
+    } else {
+        int32_t n = css_anim_lerp_i32(in->from_num, in->to_num, eased);
+        if (in->prop == CSS_PROP_OPACITY) {
+            uint16_t u = (uint16_t)n;
+            if (in->target->opacity != u) { in->target->opacity = u; changed = 1; }
+        } else if (in->prop == CSS_PROP_FONT_SIZE) {
+            if (in->target->font_size != n) { in->target->font_size = n; changed = 1; }
+        }
+    }
+    if (t >= 1000)
+        in->done = 1;
+    return changed;
+}
+
+int css_anim_store_tick(struct css_anim_store *st, int64_t now_ms)
+{
+    int i, changed = 0;
+    if (!st) return 0;
+    for (i = 0; i < CSS_ANIM_MAX_INSTANCES; i++) {
+        struct css_anim_inst *in = &st->inst[i];
+        if (!in->kind)
+            continue;
+        if (in->kind == ANIM_SLOT_KEYFRAME)
+            changed |= anim_apply_keyframe(in, now_ms, 0);
+        else
+            changed |= anim_apply_transition(in, now_ms, 0);
+        if (in->kind == ANIM_SLOT_TRANSITION && in->done)
+            anim_inst_clear(in);
+    }
+    return changed || css_anim_store_active(st) > 0;
+}
+
+void css_anim_store_finish(struct css_anim_store *st)
+{
+    int i;
+    if (!st) return;
+    for (i = 0; i < CSS_ANIM_MAX_INSTANCES; i++) {
+        struct css_anim_inst *in = &st->inst[i];
+        if (!in->kind)
+            continue;
+        if (in->kind == ANIM_SLOT_KEYFRAME)
+            (void)anim_apply_keyframe(in, 0, 1);
+        else
+            (void)anim_apply_transition(in, 0, 1);
+        in->done = 1;
+    }
+}
+
+static void anim_snapshot_base(struct css_anim_inst *in, const struct computed_style *cs)
+{
+    in->base_opacity = cs->opacity;
+    in->base_font_size = cs->font_size;
+    in->base_color = cs->color;
+    in->base_bg = cs->background_color;
+}
+
+static void anim_start_keyframe(struct css_anim_store *st,
+                                struct css_anim_style_ctx *ctx,
+                                void *node, struct computed_style *cs)
+{
+    struct css_anim_inst *in;
+    const struct css_keyframes *kf;
+    int same;
+
+    in = anim_find(st, node, ANIM_SLOT_KEYFRAME, 0);
+    if (!cs->animation_name || cs->animation_duration_ms <= 0) {
+        if (in) anim_inst_clear(in);
+        return;
+    }
+    kf = anim_find_keyframes(ctx, cs->animation_name);
+    if (!kf) {
+        if (in) anim_inst_clear(in);
+        return;
+    }
+    if (!in) {
+        in = anim_alloc(st);
+        if (!in) return;
+        memset(in, 0, sizeof(*in));
+        in->kind = ANIM_SLOT_KEYFRAME;
+        in->start_ms = ctx->now_ms;
+    }
+    same = in->kf == kf && strcmp(in->name, cs->animation_name) == 0 &&
+           in->duration_ms == cs->animation_duration_ms &&
+           in->delay_ms == cs->animation_delay_ms &&
+           in->iteration_count == cs->animation_iteration_count &&
+           in->timing == cs->animation_timing &&
+           in->direction == cs->animation_direction;
+    if (!same) {
+        memset(in, 0, sizeof(*in));
+        in->kind = ANIM_SLOT_KEYFRAME;
+        in->start_ms = ctx->now_ms;
+    }
+    {
+        unsigned long nl = strlen(cs->animation_name);
+        if (nl >= sizeof(in->name))
+            nl = sizeof(in->name) - 1;
+        memcpy(in->name, cs->animation_name, nl);
+        in->name[nl] = 0;
+    }
+    in->node = node;
+    in->target = cs;
+    in->kf = kf;
+    in->duration_ms = cs->animation_duration_ms;
+    in->delay_ms = cs->animation_delay_ms;
+    in->iteration_count = cs->animation_iteration_count;
+    in->timing = cs->animation_timing;
+    in->direction = cs->animation_direction;
+    in->seen = 1;
+    if (!same) {
+        in->done = 0;
+        anim_snapshot_base(in, cs);
+    }
+}
+
+static void anim_start_transition(struct css_anim_store *st,
+                                  struct css_anim_style_ctx *ctx,
+                                  void *node, const struct computed_style *old,
+                                  struct computed_style *cs,
+                                  int prop, int32_t duration,
+                                  int32_t delay, int timing)
+{
+    uint8_t kind;
+    int32_t fn = 0, tn = 0;
+    uint32_t fc = 0, tc = 0;
+    struct css_anim_inst *in;
+    int same;
+
+    if (!animatable_value(old, prop, &kind, &fn, &fc) ||
+        !animatable_value(cs, prop, &kind, &tn, &tc))
+        return;
+    if ((kind == ANIM_VALUE_COLOR && fc == tc) ||
+        (kind == ANIM_VALUE_NUM && fn == tn))
+        return;
+    in = anim_find(st, node, ANIM_SLOT_TRANSITION, prop);
+    same = in && in->duration_ms == duration && in->delay_ms == delay &&
+           in->timing == timing &&
+           ((kind == ANIM_VALUE_COLOR && in->to_color == tc) ||
+            (kind == ANIM_VALUE_NUM && in->to_num == tn));
+    if (!in) {
+        in = anim_alloc(st);
+        if (!in) return;
+        memset(in, 0, sizeof(*in));
+        in->kind = ANIM_SLOT_TRANSITION;
+    } else if (!same) {
+        memset(in, 0, sizeof(*in));
+        in->kind = ANIM_SLOT_TRANSITION;
+    }
+    if (!same) {
+        in->node = node;
+        in->prop = (int16_t)prop;
+        in->value_kind = kind;
+        in->from_num = fn;
+        in->to_num = tn;
+        in->from_color = fc;
+        in->to_color = tc;
+        in->duration_ms = duration;
+        in->delay_ms = delay;
+        in->start_ms = ctx->now_ms + delay;
+        in->timing = (uint8_t)timing;
+        in->done = 0;
+    }
+    in->target = cs;
+    in->seen = 1;
+    in->touched = 1;
+    (void)anim_apply_transition(in, ctx->now_ms, 0);
+}
+
+/* Compare the old and new computed styles while both are still alive and
+ * start/rebind keyframe animations and transitions for this element. */
+void css_anim_restyle_node(struct css_anim_style_ctx *ctx, void *elem,
+                           const struct computed_style *old,
+                           struct computed_style *cs)
+{
+    static const int supported[4] = {
+        CSS_PROP_OPACITY, CSS_PROP_COLOR, CSS_PROP_BACKGROUND_COLOR,
+        CSS_PROP_FONT_SIZE
+    };
+    struct css_anim_store *st;
+    int i, j, nent;
+
+    if (!ctx || !(st = ctx->store))
+        return;
+    for (i = 0; i < CSS_ANIM_MAX_INSTANCES; i++)
+        if (st->inst[i].node == elem)
+            st->inst[i].touched = 0;
+
+    anim_start_keyframe(st, ctx, elem, cs);
+
+    if (old) {
+        nent = cs->transition_prop_count ? cs->transition_prop_count : 1;
+        for (i = 0; i < 4; i++) {
+            int prop = supported[i], use = -1;
+            for (j = 0; j < nent && j < CSS_MAX_TRANSITIONS; j++) {
+                int ep = cs->transition_prop_count ? cs->transition_prop[j]
+                                                 : CSS_TRANS_PROP_ALL;
+                if (ep == CSS_TRANS_PROP_ALL || ep == prop) {
+                    use = j;
+                    break;
+                }
+            }
+            if (use < 0)
+                continue;
+            {
+                int dc = cs->transition_duration_count;
+                int lc = cs->transition_delay_count;
+                int tc = cs->transition_timing_count;
+                int32_t dur = dc ? cs->transition_duration[use % dc] : 0;
+                int32_t del = lc ? cs->transition_delay[use % lc] : 0;
+                int tim = tc ? cs->transition_timing[use % tc] : CSS_TIMING_EASE;
+                if (dur > 0)
+                    anim_start_transition(st, ctx, elem, old, cs, prop, dur, del, tim);
+            }
+        }
+    }
+
+    for (i = 0; i < CSS_ANIM_MAX_INSTANCES; i++)
+        if (st->inst[i].kind == ANIM_SLOT_TRANSITION &&
+            st->inst[i].node == elem && !st->inst[i].touched)
+            anim_inst_clear(&st->inst[i]);
+}
+
+/* ================================================================== *
  * the DOM binding
  *
  * The only part of the engine that includes dom.h. Compiled into the
  * browser; left out of the host tests, which supply their own ops.
  * ================================================================== */
+
 #ifdef CSS_WITH_DOM
 
 #include "dom.h"
@@ -4297,7 +5660,19 @@ static int dom_ops_has_class(void *e, const char *cls)
 
 static int dom_ops_is_empty(void *e)
 {
-    return DN(e)->first_child == 0;
+    struct dom_node *child;
+
+    for (child = DN(e)->first_child; child; child = child->next_sibling) {
+        unsigned long i;
+        if (child->type == DOM_ELEMENT)
+            return 0;
+        if (child->type != DOM_TEXT)
+            continue;
+        for (i = 0; i < child->text_len; i++)
+            if (!s_is_ws((unsigned char)child->text[i]))
+                return 0;
+    }
+    return 1;
 }
 
 static unsigned dom_ops_state(void *e)
@@ -4326,8 +5701,10 @@ const struct css_elem_ops *css_dom_ops(void)
  * never reads or frees it, so css_style_dom_free() is the other half. */
 void css_style_dom_sink(void *ctx, void *elem, struct computed_style *cs)
 {
-    (void)ctx;
-    free(DN(elem)->style);
+    struct computed_style *old = DN(elem)->style;
+    if (ctx)
+        css_anim_restyle_node((struct css_anim_style_ctx *)ctx, elem, old, cs);
+    free(old);
     DN(elem)->style = cs;
 }
 

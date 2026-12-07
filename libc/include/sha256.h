@@ -1,5 +1,9 @@
 #pragma once
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* KestrelOS libc: SHA-256 (FIPS 180-4) and the account password hash.
  *
  * Written from the specification: the eight initial hash values are the
@@ -41,3 +45,7 @@ void sha256_hex(const void *data, unsigned long len, char out[SHA256_HEX_LEN + 1
  * reproduces exactly what this function computes. */
 void sha256_password(const char *salt, const char *pw, unsigned long iters,
                      char out[SHA256_HEX_LEN + 1]);
+
+#ifdef __cplusplus
+}
+#endif

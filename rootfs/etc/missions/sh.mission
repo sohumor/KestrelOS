@@ -7,5 +7,5 @@ fs.read: /bin /lib /etc /share /doc ~ /tmp
 fs.write: ~ /tmp
 net: any
 device: random
-ipc: talon pulse signal pipe
+ipc: talon pulse signal pipe slip
 spawn: yes

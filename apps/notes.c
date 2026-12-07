@@ -70,6 +70,7 @@ static int pending_sel_idx = -1;
 static char status_msg[128] = "Ready";
 static int need_repaint;
 static int dirty = 1;
+static int dnd_handle = -1;
 
 /* ---- path & directory helpers ---------------------------------------- */
 
@@ -167,9 +168,21 @@ static int ensure_writable_dir(const char *parent, const char *dir)
 
 static void init_notes_dir(void)
 {
-    if (ensure_writable_dir("/home", "/home/notes") == 0) {
-        snprintf(notes_dir, sizeof(notes_dir), "/home/notes");
-        return;
+    char home[64];
+    char dir[MAX_PATH_LEN];
+
+    /* Notes belong to the user, not the machine: prefer <home>/notes
+     * so each account gets a private scratchpad (and so Mission write
+     * unveils on the home directory actually cover it). */
+    if (kestrel_user_home(home) == 0) {
+        if (strcmp(home, "/") == 0)
+            snprintf(dir, sizeof(dir), "/notes");
+        else
+            snprintf(dir, sizeof(dir), "%s/notes", home);
+        if (ensure_writable_dir(home, dir) == 0) {
+            snprintf(notes_dir, sizeof(notes_dir), "%s", dir);
+            return;
+        }
     }
     if (ensure_writable_dir("/tmp", "/tmp/notes") == 0) {
         snprintf(notes_dir, sizeof(notes_dir), "/tmp/notes");
@@ -439,7 +452,7 @@ static void offset_to_line_col(const char *text, int target,
     *col_out = c;
 }
 
-static void insert_talon_into_editor(void)
+static void insert_parcel_into_editor(uint32_t parcel_ref)
 {
     struct k_parcel_info info;
     char *pbuf;
@@ -447,7 +460,7 @@ static void insert_talon_into_editor(void)
     int old_len, off, new_len, nl = 0, nc = 0;
     char *old_buf, *new_buf;
 
-    if (parcel_get(0, &info, 0, 0) < 0 || info.size == 0) {
+    if (parcel_get(parcel_ref, &info, 0, 0) < 0 || info.size == 0) {
         snprintf(status_msg, sizeof(status_msg), "Talon clipboard is empty");
         return;
     }
@@ -500,6 +513,48 @@ static void insert_talon_into_editor(void)
     free(new_buf);
     snprintf(status_msg, sizeof(status_msg),
              "Inserted %ld B from Talon (#%u)", plen, info.id);
+}
+
+static void insert_talon_into_editor(void)
+{
+    insert_parcel_into_editor(0);
+}
+
+/* Receive an authenticated desktop-mediated drop. The parcel itself remains
+ * in Talon; Slip carries only its id and drop metadata. */
+static void poll_dnd_service(int handle, uint32_t wid)
+{
+    char buf[K_SLIP_MAX_PAYLOAD + 1];
+    struct k_slip_msg meta;
+
+    if (handle < 0)
+        return;
+    for (;;) {
+        long n = slip_recv(handle, buf, K_SLIP_MAX_PAYLOAD, 0, &meta);
+        uint32_t parcel = 0, drop_wid = 0;
+        int32_t dx = 0, dy = 0;
+        struct k_parcel_info info;
+
+        if (n < 0)
+            break;
+        buf[n] = '\0';
+        if (strcmp(meta.verb, GUI_DND_VERB_DROP) != 0 ||
+            meta.kind != K_SLIP_KREC ||
+            !gui_dnd_sender_is_desktop(meta.sender_pid) ||
+            gui_dnd_parse_drop(buf, &parcel, &drop_wid, &dx, &dy) != 0 ||
+            drop_wid != wid)
+            continue;
+        (void)dx;
+        (void)dy;
+        if (parcel_get(parcel, &info, 0, 0) < 0 ||
+            info.type != K_PARCEL_TEXT) {
+            snprintf(status_msg, sizeof(status_msg), "Drop is not a text parcel");
+            dirty = 1;
+            continue;
+        }
+        insert_parcel_into_editor(parcel);
+        dirty = 1;
+    }
 }
 
 static void send_note_to_talon(void)
@@ -588,7 +643,7 @@ static void md_draw_span(struct md_ctx *mc, int x, int y, int size, int weight,
                          int style, uint32_t fg, const char *s, int n,
                          int is_code, int is_link)
 {
-    const struct font *f = font_get(size, weight, style);
+    const struct font *f = font_get_ui(size, weight, style);
     int w = n * f->w;
 
     if (!mc->draw || y + f->h < mc->view.y || y > mc->view.y + mc->view.h)
@@ -613,7 +668,7 @@ static void md_inline(struct md_ctx *mc, int left_x, int max_w,
                       int size, int base_weight, int base_style,
                       uint32_t base_fg, const char *s, int slen)
 {
-    const struct font *f = font_get(size, base_weight, base_style);
+    const struct font *f = font_get_ui(size, base_weight, base_style);
     int lh = f->h + 4;
     int x = left_x;
     int i = 0;
@@ -825,6 +880,8 @@ static int is_hr_line(const char *s, int len)
 static void md_render_pass(struct md_ctx *mc, const gui_editor *e)
 {
     int pad_x = 16;
+    int mono_fw = gui_ui_font_w();
+    int mono_fh = gui_ui_font_h();
     int left_x = mc->view.x + pad_x;
     int max_w = mc->view.w - pad_x * 2 - 12;
     int i = 0;
@@ -851,7 +908,7 @@ static void md_render_pass(struct md_ctx *mc, const gui_editor *e)
             int start = i + 1;
             int end = start;
             int card_pad = 10;
-            int cols_fit = (max_w - card_pad * 2) / GUI_FONT_W;
+            int cols_fit = (max_w - card_pad * 2) / mono_fw;
             int visual_lines = 0;
             int card_y = mc->cur_y;
             int card_h;
@@ -874,7 +931,7 @@ static void md_render_pass(struct md_ctx *mc, const gui_editor *e)
             }
             if (visual_lines == 0)
                 visual_lines = 1;
-            card_h = card_pad * 2 + visual_lines * (GUI_FONT_H + 2);
+            card_h = card_pad * 2 + visual_lines * (mono_fh + 2);
 
             if (mc->draw) {
                 gui_rc card = gui_mkrc(left_x, card_y - mc->scroll_y,
@@ -897,12 +954,13 @@ static void md_render_pass(struct md_ctx *mc, const gui_editor *e)
                         int take = clen - off;
                         if (take > cols_fit)
                             take = cols_fit;
-                        if (cy + GUI_FONT_H >= mc->view.y &&
+                        if (cy + mono_fh >= mc->view.y &&
                             cy <= mc->view.y + mc->view.h)
-                            gui_text_n(mc->win, left_x + card_pad, cy,
-                                       cs + off, take, GUI_OK,
-                                       GUI_TRANSPARENT);
-                        cy += GUI_FONT_H + 2;
+                            gui_draw_text_aa_n(mc->win, left_x + card_pad, cy,
+                                           cs + off, take, FONT_BODY,
+                                           FONT_REGULAR, FONT_ROMAN, GUI_OK,
+                                           GUI_TRANSPARENT);
+                        cy += mono_fh + 2;
                         off += take;
                     } while (off < clen);
                 }
@@ -1123,11 +1181,26 @@ static void execute_pending(int save_first)
         delete_current_note();
 }
 
+static int notes_button_w(const char *label, int minimum)
+{
+    int w = gui_measure_text_aa(label, FONT_BODY, FONT_REGULAR,
+                                FONT_ROMAN, 0) + 18;
+
+    return w > minimum ? w : minimum;
+}
+
 static void paint(gui_window *win, gui_ui *ui)
 {
     int W = win->w, H = win->h;
-    int top_h = 46, bot_h = 30, pad = 8;
-    int side_w = W >= 760 ? 186 : (W >= 560 ? 150 : 120);
+    int body_h = gui_ui_font_h();
+    int body_w = gui_ui_font_w();
+    int btn_h = body_h + 12;
+    int top_h = btn_h + 18;
+    int btn_y = (top_h - btn_h) / 2;
+    int bot_h = body_h + 14;
+    int pad = 8;
+    int side_w = W >= 760 ? 186 + (body_w - 8) * 6
+                          : (W >= 560 ? 150 : 120);
     int main_x = side_w + pad;
     int main_y = top_h + pad;
     int main_w = W - side_w - pad * 2;
@@ -1150,16 +1223,20 @@ static void paint(gui_window *win, gui_ui *ui)
                      GUI_TEXT, GUI_TRANSPARENT);
 
     {
-        int compact = (W < 790);
-        int bw_new = compact ? 50 : 64;
-        int bw_save = compact ? 48 : 64;
-        int bw_del = compact ? 44 : 68;
-        int bw_in = compact ? 54 : 112;
-        int bw_to = compact ? 54 : 118;
+        int compact = W < (790 * font_ui_scale_percent() + 99) / 100;
+        int bw_new = notes_button_w(compact ? "+New" : "+ New",
+                                    compact ? 50 : 64);
+        int bw_save = notes_button_w("Save", compact ? 48 : 64);
+        int bw_del = notes_button_w(compact ? "Del" : "Delete",
+                                    compact ? 44 : 68);
+        int bw_in = notes_button_w(compact ? "In Tln" : "Insert Talon",
+                                   compact ? 54 : 112);
+        int bw_to = notes_button_w(compact ? "To Tln" : "Send to Talon",
+                                   compact ? 54 : 118);
         int gap = compact ? 4 : 6;
 
-        x = compact ? 112 : 122;
-        if (gui_button(win, gui_mkrc(x, 9, bw_new, 28),
+        x = compact ? 112 : 122 + (gui_ui_font_h() - 16) * 2;
+        if (gui_button(win, gui_mkrc(x, btn_y, bw_new, btn_h),
                        compact ? "+New" : "+ New", ui)) {
             if (ed->modified) {
                 pending_act = PEND_NEW;
@@ -1171,13 +1248,13 @@ static void paint(gui_window *win, gui_ui *ui)
             need_repaint = 1;
         }
         x += bw_new + gap;
-        if (gui_button_ex(win, gui_mkrc(x, 9, bw_save, 28), "Save", ui, 1,
+        if (gui_button_ex(win, gui_mkrc(x, btn_y, bw_save, btn_h), "Save", ui, 1,
                           ed->modified)) {
             save_current_note();
             need_repaint = 1;
         }
         x += bw_save + gap;
-        if (gui_button_ex(win, gui_mkrc(x, 9, bw_del, 28),
+        if (gui_button_ex(win, gui_mkrc(x, btn_y, bw_del, btn_h),
                           compact ? "Del" : "Delete", ui,
                           cur_path[0] != '\0', pending_act == PEND_DELETE)) {
             pending_act = PEND_DELETE;
@@ -1185,13 +1262,13 @@ static void paint(gui_window *win, gui_ui *ui)
             need_repaint = 1;
         }
         x += bw_del + gap;
-        if (gui_button(win, gui_mkrc(x, 9, bw_in, 28),
+        if (gui_button(win, gui_mkrc(x, btn_y, bw_in, btn_h),
                        compact ? "In Tln" : "Insert Talon", ui)) {
             insert_talon_into_editor();
             need_repaint = 1;
         }
         x += bw_in + gap;
-        if (gui_button(win, gui_mkrc(x, 9, bw_to, 28),
+        if (gui_button(win, gui_mkrc(x, btn_y, bw_to, btn_h),
                        compact ? "To Tln" : "Send to Talon", ui)) {
             send_note_to_talon();
             need_repaint = 1;
@@ -1203,10 +1280,10 @@ static void paint(gui_window *win, gui_ui *ui)
         static const char *const mnames[3] = { "Edit", "Split", "Preview" };
         static const char *const mshort[3] = { "Ed", "Sp", "Pv" };
         int narrow = (W < 600);
-        int mw = narrow ? 38 : 60;
+        int mw = notes_button_w(narrow ? "Ed" : "Preview", narrow ? 38 : 60);
         int mx = W - 10 - mw * 3 - 8;
         for (int m = 0; m < 3; m++) {
-            if (gui_button_ex(win, gui_mkrc(mx + m * (mw + 4), 9, mw, 28),
+            if (gui_button_ex(win, gui_mkrc(mx + m * (mw + 4), btn_y, mw, btn_h),
                               narrow ? mshort[m] : mnames[m],
                               ui, 1, (int)view_mode == m)) {
                 view_mode = (enum view_mode)m;
@@ -1224,7 +1301,7 @@ static void paint(gui_window *win, gui_ui *ui)
                          FONT_SMALL, FONT_BOLD, FONT_ROMAN,
                          GUI_TEXT_DIM, GUI_TRANSPARENT, side_w - 20, 1);
 
-    note_list.row_h = 24;
+    note_list.row_h = 0;
     note_list.item = note_item_cb;
     note_list.tint = note_tint_cb;
     note_list.ctx = 0;
@@ -1276,35 +1353,54 @@ static void paint(gui_window *win, gui_ui *ui)
     gui_rect(win, 0, H - bot_h, W, 1, GUI_EDGE);
 
     if (pending_act != PEND_NONE) {
-        gui_push_clip_xy(win, 10, H - bot_h, W - 240, bot_h);
-        gui_text(win, 10, H - bot_h + 7, status_msg, GUI_WARN,
-                 GUI_TRANSPARENT);
+        int cbtn_h = body_h + 8;
+        int cbtn_y = H - bot_h + (bot_h - cbtn_h) / 2;
+        int gap = 8;
+        int bw_yes = notes_button_w("Yes", 66);
+        int bw_no = notes_button_w("No", 66);
+        int bw_save = notes_button_w("Save", 66);
+        int bw_discard = notes_button_w("Discard", 70);
+        int bw_cancel = notes_button_w("Cancel", 64);
+        int x_no = W - 10 - bw_no;
+        int x_yes = x_no - gap - bw_yes;
+        int x_cancel = W - 10 - bw_cancel;
+        int x_discard = x_cancel - gap - bw_discard;
+        int x_save = x_discard - gap - bw_save;
+        int left_w = (pending_act == PEND_DELETE ? x_yes : x_save) - 20;
+        int text_y = H - bot_h + (bot_h - body_h) / 2;
+
+        gui_push_clip_xy(win, 10, H - bot_h, left_w, bot_h);
+        gui_draw_text_aa(win, 10, text_y, status_msg, FONT_BODY,
+                         FONT_REGULAR, FONT_ROMAN, GUI_WARN,
+                         GUI_TRANSPARENT);
         gui_pop_clip(win);
 
         if (pending_act == PEND_DELETE) {
-            if (gui_button(win, gui_mkrc(W - 150, H - bot_h + 3, 66, 24),
+            if (gui_button(win, gui_mkrc(x_yes, cbtn_y, bw_yes, cbtn_h),
                            "Yes", ui)) {
                 execute_pending(0);
                 need_repaint = 1;
             }
-            if (gui_button(win, gui_mkrc(W - 76, H - bot_h + 3, 66, 24),
+            if (gui_button(win, gui_mkrc(x_no, cbtn_y, bw_no, cbtn_h),
                            "No", ui)) {
                 pending_act = PEND_NONE;
                 snprintf(status_msg, sizeof(status_msg), "Cancelled");
                 need_repaint = 1;
             }
         } else {
-            if (gui_button(win, gui_mkrc(W - 224, H - bot_h + 3, 66, 24),
+            if (gui_button(win, gui_mkrc(x_save, cbtn_y, bw_save, cbtn_h),
                            "Save", ui)) {
                 execute_pending(1);
                 need_repaint = 1;
             }
-            if (gui_button(win, gui_mkrc(W - 150, H - bot_h + 3, 70, 24),
+            if (gui_button(win, gui_mkrc(x_discard, cbtn_y,
+                                         bw_discard, cbtn_h),
                            "Discard", ui)) {
                 execute_pending(0);
                 need_repaint = 1;
             }
-            if (gui_button(win, gui_mkrc(W - 72, H - bot_h + 3, 64, 24),
+            if (gui_button(win, gui_mkrc(x_cancel, cbtn_y,
+                                         bw_cancel, cbtn_h),
                            "Cancel", ui)) {
                 pending_act = PEND_NONE;
                 pending_sel_idx = -1;
@@ -1314,16 +1410,23 @@ static void paint(gui_window *win, gui_ui *ui)
         }
     } else {
         char info_s[64];
+        int info_w, text_y;
+
         snprintf(info_s, sizeof(info_s), "Ln %d Col %d  %s%s",
                  ed->cursor_line + 1, ed->cursor_col + 1,
                  cur_name[0] ? cur_name : "-", ed->modified ? "*" : "");
-        gui_push_clip_xy(win, 10, H - bot_h, W - gui_text_w(info_s) - 24,
+        info_w = gui_measure_text_aa(info_s, FONT_BODY, FONT_REGULAR,
+                                     FONT_ROMAN, 0);
+        text_y = H - bot_h + (bot_h - body_h) / 2;
+        gui_push_clip_xy(win, 10, H - bot_h, W - info_w - 24,
                          bot_h);
-        gui_text(win, 10, H - bot_h + 7, status_msg, GUI_TEXT_DIM,
-                 GUI_TRANSPARENT);
+        gui_draw_text_aa(win, 10, text_y, status_msg, FONT_BODY,
+                         FONT_REGULAR, FONT_ROMAN, GUI_TEXT_DIM,
+                         GUI_TRANSPARENT);
         gui_pop_clip(win);
-        gui_text(win, W - gui_text_w(info_s) - 10, H - bot_h + 7,
-                 info_s, GUI_TEXT, GUI_TRANSPARENT);
+        gui_draw_text_aa(win, W - info_w - 10, text_y, info_s,
+                         FONT_BODY, FONT_REGULAR, FONT_ROMAN,
+                         GUI_TEXT, GUI_TRANSPARENT);
     }
 }
 
@@ -1348,6 +1451,7 @@ int main(int argc, char **argv)
         printf("notes: out of memory\n");
         return 1;
     }
+    gui_editor_set_dnd(ed, 1);
 
     init_notes_dir();
     memset(&note_list, 0, sizeof(note_list));
@@ -1405,6 +1509,7 @@ int main(int argc, char **argv)
         gui_editor_destroy(ed);
         return 1;
     }
+    dnd_handle = gui_dnd_bind_target();
 
     memset(&ui, 0, sizeof(ui));
     while (win->open) {
@@ -1448,6 +1553,7 @@ int main(int argc, char **argv)
             }
         }
 
+        poll_dnd_service(dnd_handle, win->wid);
         if (!dirty)
             continue;
         need_repaint = 0;
@@ -1457,6 +1563,8 @@ int main(int argc, char **argv)
         dirty = need_repaint;
     }
 
+    if (dnd_handle >= 0)
+        slip_close(dnd_handle);
     gui_close(win);
     gui_editor_destroy(ed);
     return 0;

@@ -82,6 +82,85 @@ static int setting_value(const char *text, const char *key, int fallback)
     return fallback;
 }
 
+/* Read a font scale either as a tier name, a percentage (75/100/150/200),
+ * or a simple decimal ratio (0.75/1/1.5/2).  The runtime still snaps every
+ * value to the discrete faces that actually exist. */
+static int setting_font_scale(const char *text, const char *key, int fallback)
+{
+    unsigned long keylen = strlen(key);
+    const char *p = text;
+
+    while (p && *p) {
+        const char *end = strchr(p, '\n');
+
+        if (!end)
+            end = p + strlen(p);
+        if ((unsigned long)(end - p) > keylen &&
+            !strncmp(p, key, keylen) && p[keylen] == '=') {
+            const char *v = p + keylen + 1;
+            char word[32];
+            unsigned long len;
+            int whole = 0, digits = 0, frac_digits = 0, percent;
+
+            while (v < end && (*v == ' ' || *v == '\t'))
+                v++;
+            len = (unsigned long)(end - v);
+            while (len > 0 && (v[len - 1] == '\r' || v[len - 1] == ' ' ||
+                               v[len - 1] == '\t'))
+                len--;
+            if (len == 0 || len >= sizeof(word))
+                return fallback;
+            memcpy(word, v, len);
+            word[len] = '\0';
+            if (!strcasecmp(word, "small"))
+                return FONT_UI_SCALE_SMALL;
+            if (!strcasecmp(word, "normal") || !strcasecmp(word, "medium"))
+                return FONT_UI_SCALE_NORMAL;
+            if (!strcasecmp(word, "large"))
+                return FONT_UI_SCALE_LARGE;
+            if (!strcasecmp(word, "huge") || !strcasecmp(word, "xlarge") ||
+                !strcasecmp(word, "extra-large"))
+                return FONT_UI_SCALE_HUGE;
+
+            v = word;
+            while (*v >= '0' && *v <= '9') {
+                whole = whole * 10 + (*v - '0');
+                digits = 1;
+                v++;
+            }
+            if (!digits)
+                return fallback;
+            if (*v == '.') {
+                int frac_value = 0;
+
+                percent = whole * 100;
+                v++;
+                while (*v >= '0' && *v <= '9' && frac_digits < 2) {
+                    frac_value = frac_value * 10 + (*v - '0');
+                    frac_digits++;
+                    v++;
+                }
+                if (frac_digits == 1)
+                    frac_value *= 10;
+                percent += frac_value;
+                while (*v >= '0' && *v <= '9')
+                    v++;
+            } else {
+                /* In a hand-edited file "2" almost certainly means 2x,
+                 * not two percent.  Percent tiers are all far above 4. */
+                percent = whole <= 4 ? whole * 100 : whole;
+            }
+            if (*v == '%')
+                v++;
+            if (*v)
+                return fallback;
+            return font_ui_scale_normalize(percent);
+        }
+        p = *end ? end + 1 : end;
+    }
+    return fallback;
+}
+
 static void apply_theme(void)
 {
     static const uint32_t accents[6] = {
@@ -98,6 +177,9 @@ static void apply_theme(void)
     if (preset < 0 || preset >= GUI_THEME_PRESET_COUNT)
         preset = is_light ? GUI_THEME_DAYLIGHT : GUI_THEME_AVIONICS_DARK;
     current_settings.preset = preset;
+    current_settings.font_scale =
+        font_ui_scale_normalize(current_settings.font_scale);
+    font_ui_scale_set(current_settings.font_scale);
 
     if (preset == GUI_THEME_CUSTOM && has_custom_theme) {
         current_theme = custom_theme;
@@ -227,6 +309,8 @@ void gui_settings_reload(void)
             next.accent = setting_value(buf, "accent", 0);
             next.wallpaper = setting_value(buf, "wallpaper", 0);
             next.compact = setting_value(buf, "compact", 0);
+            next.font_scale = setting_font_scale(buf, "font_scale",
+                                                 FONT_UI_SCALE_NORMAL);
             raw_preset = setting_value(buf, "preset", -1);
             if (raw_preset < 0)
                 raw_preset = next.light ? GUI_THEME_DAYLIGHT
@@ -240,6 +324,7 @@ void gui_settings_reload(void)
     if (next.wallpaper < 0 || next.wallpaper > 3)
         next.wallpaper = 0;
     next.compact = next.compact ? 1 : 0;
+    next.font_scale = font_ui_scale_normalize(next.font_scale);
     if (next.preset < 0 || next.preset >= GUI_THEME_PRESET_COUNT)
         next.preset = next.light ? GUI_THEME_DAYLIGHT
                                  : GUI_THEME_AVIONICS_DARK;
@@ -321,10 +406,12 @@ int gui_settings_save(const gui_settings *settings)
         return -1;
     len = snprintf(buf, sizeof(buf),
                    "# Kestrel desktop appearance\n"
-                   "light=%d\naccent=%d\nwallpaper=%d\ncompact=%d\npreset=%d\n",
+                   "light=%d\naccent=%d\nwallpaper=%d\ncompact=%d\n"
+                   "preset=%d\nfont_scale=%d\n",
                    settings->light ? 1 : 0, settings->accent,
                    settings->wallpaper, settings->compact ? 1 : 0,
-                   settings->preset);
+                   settings->preset,
+                   font_ui_scale_normalize(settings->font_scale));
     if (len <= 0 || len >= (int)sizeof(buf))
         return -1;
     fd = open(settings_path(path), O_WRONLY | O_CREAT | O_TRUNC);

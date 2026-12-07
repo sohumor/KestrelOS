@@ -27,10 +27,18 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential binutils nasm qemu-system-x86 python3
+      - name: Install Rust bare-metal target
+        run: rustup target add x86_64-unknown-none
       - name: Check build parity
         run: python3 tools/check_build_parity.py
       - name: Build
         run: python3 tools/check_warnings.py --base-ref "${{ github.event.pull_request.base.sha || github.event.before }}"
+      - name: Rust Slipstream unit tests
+        run: cargo test --manifest-path rust/kestrel_slipstream/Cargo.toml
+      - name: Rust Wasm unit tests
+        run: cargo test --manifest-path rust/kestrel_wasm/Cargo.toml
+      - name: Rust H2 unit tests
+        run: cargo test --manifest-path rust/kestrel_h2/Cargo.toml
       - name: Check artifact size budgets
         run: python3 tools/check_sizes.py
       # The harness does not select KVM; QEMU defaults to portable TCG.

@@ -6,7 +6,8 @@
  *   - New Folder (mkdir_), Rename (rename_), Delete with confirmation banner
  *   - Talon [Copy Path] button (K_PARCEL_PATH)
  *   - Smart Open (.html -> browser, .js -> kjs, .md/.txt -> notes/edit,
- *     .krec -> sight/edit, .kpx/.bmp -> gpaint/edit, fallback -> edit)
+ *     .krec -> sight/edit, images -> gview, .kpx -> gpaint/edit,
+ *     fallback -> edit)
  *   - Keyboard: arrows/PgUp/PgDn/Home/End navigate, Enter opens, Backspace
  *     climbs to the parent, Del asks to delete the selection, and typing a
  *     letter jumps the selection to the next entry starting with it
@@ -28,7 +29,6 @@
 #define INIT_H      520
 #define MAX_ENTRIES 512
 #define MAX_PATH    256
-#define ROW_H       26
 #define MAX_KIDS    16
 
 struct entry {
@@ -351,7 +351,12 @@ static const char *pick_handler_app(const char *name, int force_edit)
     } else if (ext_is(name, "krec")) {
         if (stat_("/bin/sight", &st) == 0)
             return "/bin/sight";
-    } else if (ext_is(name, "kpx") || ext_is(name, "bmp")) {
+    } else if (ext_is(name, "png") || ext_is(name, "jpg") ||
+               ext_is(name, "jpeg") || ext_is(name, "gif") ||
+               ext_is(name, "bmp") || ext_is(name, "ico")) {
+        if (stat_("/bin/gview", &st) == 0)
+            return "/bin/gview";
+    } else if (ext_is(name, "kpx")) {
         if (stat_("/bin/gpaint", &st) == 0)
             return "/bin/gpaint";
     }
@@ -474,6 +479,42 @@ static void do_delete(void)
 
 /* ----------------------------------------------------------- badges/ui */
 
+/* The historical layout was tuned for the normal 8x16 UI face.  These
+ * helpers reproduce those exact pixel values at that tier while allowing
+ * the larger tiers to enlarge hit targets and text-bearing rows. */
+static int ui_fw(void)
+{
+    return gui_ui_font_w();
+}
+
+static int ui_fh(void)
+{
+    return gui_ui_font_h();
+}
+
+static int ui_control_h(void)
+{
+    return ui_fh() + 10;              /* 26 px at the normal tier */
+}
+
+static int ui_row_h(void)
+{
+    return ui_fh() + 10;              /* 26 px at the normal tier */
+}
+
+static int ui_vgap(void)
+{
+    return ui_fh() * 3 / 8;           /* 6 px at the normal tier */
+}
+
+static int ui_button_w(const char *label, int minimum)
+{
+    int w = gui_measure_text_aa(label, FONT_BODY, FONT_REGULAR,
+                                FONT_ROMAN, 0) + 16;
+
+    return w > minimum ? w : minimum;
+}
+
 static void entry_badge(const struct entry *e, const char **tag, uint32_t *col)
 {
     if (e->is_dir) {
@@ -497,7 +538,9 @@ static void entry_badge(const struct entry *e, const char **tag, uint32_t *col)
         *tag = ext_is(e->name, "md") ? "MD" : "TXT";
         *col = 0x4ADE80U;
     } else if (ext_is(e->name, "kpx") || ext_is(e->name, "bmp") ||
-               ext_is(e->name, "png")) {
+               ext_is(e->name, "png") || ext_is(e->name, "jpg") ||
+               ext_is(e->name, "jpeg") || ext_is(e->name, "gif") ||
+               ext_is(e->name, "ico")) {
         *tag = "IMG";
         *col = 0xFB7185U;
     } else if (ext_is(e->name, "css")) {
@@ -544,7 +587,8 @@ static void draw_breadcrumbs(gui_window *win, gui_rc r, gui_ui *ui)
     gui_push_clip(win, gui_mkrc(r.x + 2, r.y + 1, r.w - 4, r.h - 2));
 
     for (int i = 0; i < nseg; i++) {
-        int tw = gui_text_w(segs[i]) + 14;
+        int tw = gui_measure_text_aa(segs[i], FONT_BODY, FONT_REGULAR,
+                                     FONT_ROMAN, 0) + 14;
         gui_rc btn = gui_mkrc(x, r.y + 2, tw, r.h - 4);
         int active = (i == nseg - 1);
 
@@ -552,9 +596,10 @@ static void draw_breadcrumbs(gui_window *win, gui_rc r, gui_ui *ui)
             open_dir_abs(prefixes[i]);
         x += tw + 2;
         if (i + 1 < nseg) {
-            gui_text(win, x + 2, r.y + (r.h - GUI_FONT_H) / 2, ">",
-                     GUI_TEXT_DIM, GUI_TRANSPARENT);
-            x += 14;
+            gui_draw_text_aa(win, x + 2, r.y + (r.h - ui_fh()) / 2, ">",
+                             FONT_BODY, FONT_REGULAR, FONT_ROMAN,
+                             GUI_TEXT_DIM, GUI_TRANSPARENT);
+            x += ui_fw() + 6;
         }
     }
     gui_pop_clip(win);
@@ -563,13 +608,16 @@ static void draw_breadcrumbs(gui_window *win, gui_rc r, gui_ui *ui)
 static int draw_file_list(gui_window *win, gui_rc r, gui_ui *ui)
 {
     int bar_w = 12, visible, activated = -1;
+    int row_h = ui_row_h();
+    int fw = ui_fw();
+    int fh = ui_fh();
     gui_rc rows;
 
     gui_round_rect(win, r, 7, GUI_SUNKEN);
     gui_round_frame(win, r, 7, GUI_BORDER);
 
     rows = gui_mkrc(r.x + 1, r.y + 1, r.w - 2, r.h - 2);
-    visible = rows.h / ROW_H;
+    visible = rows.h / row_h;
     if (visible < 1)
         visible = 1;
 
@@ -592,7 +640,7 @@ static int draw_file_list(gui_window *win, gui_rc r, gui_ui *ui)
         top_idx = 0;
 
     if (ui->down && gui_hit(rows, ui->down_x, ui->down_y)) {
-        int idx = top_idx + (ui->down_y - rows.y) / ROW_H;
+        int idx = top_idx + (ui->down_y - rows.y) / row_h;
         if (idx >= 0 && idx < nentries) {
             sel_idx = idx;
             if (ui->dbl)
@@ -600,7 +648,7 @@ static int draw_file_list(gui_window *win, gui_rc r, gui_ui *ui)
         }
     }
     if (ui->dbl && gui_hit(rows, ui->up_x, ui->up_y)) {
-        int idx = top_idx + (ui->up_y - rows.y) / ROW_H;
+        int idx = top_idx + (ui->up_y - rows.y) / row_h;
         if (idx >= 0 && idx < nentries)
             activated = idx;
     }
@@ -677,50 +725,68 @@ static int draw_file_list(gui_window *win, gui_rc r, gui_ui *ui)
     gui_push_clip(win, rows);
     for (int i = 0; i < visible; i++) {
         int idx = top_idx + i;
-        int y = rows.y + i * ROW_H;
+        int y = rows.y + i * row_h;
         const struct entry *e;
         const char *tag;
         uint32_t badge_col, fg;
         char size_str[24], mode_str[12];
-        int show_mode = rows.w >= 480;
-        int right_col = rows.x + rows.w - (show_mode ? 176 : 84);
+        int show_mode = rows.w >= (480 * fw + 4) / 8;
+        int mode_w = 9 * fw + 14;
+        int size_zone = 9 * fw + 18;
+        int mode_x = rows.x + rows.w - mode_w;
+        int right_col = show_mode ? mode_x - size_zone
+                                  : rows.x + rows.w - (8 * fw + 20);
+        int badge_w, name_x, text_y;
 
         if (idx >= nentries)
             break;
         e = &entries[idx];
         entry_badge(e, &tag, &badge_col);
         fg = e->is_dir ? GUI_ACCENT : GUI_TEXT;
+        badge_w = gui_measure_text_aa(tag, FONT_BODY, FONT_REGULAR,
+                                      FONT_ROMAN, 0) + 12;
+        if (badge_w < 44)
+            badge_w = 44;
+        name_x = rows.x + 6 + badge_w + 8;
+        text_y = y + (row_h - fh) / 2;
 
         if (idx == sel_idx) {
             gui_round_rect(win, gui_mkrc(rows.x + 2, y + 1,
-                                         rows.w - 4, ROW_H - 2),
+                                         rows.w - 4, row_h - 2),
                            5, GUI_ACCENT_DARK);
             fg = GUI_WHITE;
         } else if (idx & 1) {
-            gui_rect(win, rows.x, y, rows.w, ROW_H, gui_shade(GUI_SUNKEN, 4));
+            gui_rect(win, rows.x, y, rows.w, row_h, gui_shade(GUI_SUNKEN, 4));
         }
 
-        gui_badge(win, gui_mkrc(rows.x + 6, y + 4, 44, ROW_H - 8),
+        gui_badge(win, gui_mkrc(rows.x + 6, y + 4, badge_w, row_h - 8),
                   tag, badge_col);
 
-        gui_push_clip(win, gui_mkrc(rows.x + 58, y, right_col - (rows.x + 64),
-                                    ROW_H));
-        gui_text(win, rows.x + 58, y + (ROW_H - GUI_FONT_H) / 2, e->name,
-                 fg, GUI_TRANSPARENT);
-        gui_pop_clip(win);
+        if (right_col > name_x + fw) {
+            gui_draw_text_aa_run(win, name_x, text_y, e->name, -1,
+                                 FONT_BODY, FONT_REGULAR, FONT_ROMAN,
+                                 fg, GUI_TRANSPARENT,
+                                 right_col - name_x - 6, 1);
+        }
 
         if (e->is_dir)
             snprintf(size_str, sizeof(size_str), "<dir>");
         else
             snprintf(size_str, sizeof(size_str), "%u B", e->size);
-        gui_text(win, right_col, y + (ROW_H - GUI_FONT_H) / 2, size_str,
-                 idx == sel_idx ? GUI_WHITE : GUI_TEXT_DIM, GUI_TRANSPARENT);
+        gui_draw_text_aa_run(win, right_col, text_y, size_str, -1,
+                             FONT_BODY, FONT_REGULAR, FONT_ROMAN,
+                             idx == sel_idx ? GUI_WHITE : GUI_TEXT_DIM,
+                             GUI_TRANSPARENT,
+                             show_mode ? mode_x - right_col - 8
+                                       : rows.x + rows.w - right_col - 4,
+                             1);
 
         if (show_mode) {
             mode_string(e->mode, mode_str);
-            gui_text(win, rows.x + rows.w - 86, y + (ROW_H - GUI_FONT_H) / 2,
-                     mode_str, idx == sel_idx ? GUI_WHITE : GUI_TEXT_DIM,
-                     GUI_TRANSPARENT);
+            gui_draw_text_aa(win, mode_x, text_y, mode_str,
+                             FONT_BODY, FONT_REGULAR, FONT_ROMAN,
+                             idx == sel_idx ? GUI_WHITE : GUI_TEXT_DIM,
+                             GUI_TRANSPARENT);
         }
     }
     gui_pop_clip(win);
@@ -735,13 +801,35 @@ static void paint(gui_window *win, gui_ui *ui)
         "by name", "by size", "by time"
     };
     int w = win->w, h = win->h;
-    int bar_w = w - 20 - 4 * 68;
+    int fh = ui_fh();
+    int ctl_h = ui_control_h();
+    int vgap = ui_vgap();
+    int btn_gap = ui_fw() / 2;
+    int bw_sort = ui_button_w("Sort", 64);
+    int bw_up = ui_button_w("Up", 64);
+    int bw_home = ui_button_w("Home", 64);
+    int bw_reload = ui_button_w("Reload", 64);
+    int top_total = bw_sort + bw_up + bw_home + bw_reload + 3 * btn_gap;
+    int sort_x = w - 10 - top_total;
+    int up_x = sort_x + bw_sort + btn_gap;
+    int home_x = up_x + bw_up + btn_gap;
+    int reload_x = home_x + bw_home + btn_gap;
+    int top_y = fh / 2;
+    int crumb_y = top_y + ctl_h + vgap;
+    int banner_y = crumb_y + ctl_h + vgap;
+    int banner_h = ctl_h + 8;
+    int bar_w = sort_x - btn_gap - 10;
     int has_banner = (act_mode != ACT_NONE);
-    int list_top = has_banner ? 112 : 74;
-    int list_h = h - list_top - 68;
+    int list_top = has_banner ? banner_y + banner_h + vgap
+                              : crumb_y + ctl_h + vgap + 2;
+    int status_h = fh + 6;
+    int bottom_margin = vgap + 2;
+    int action_y = h - bottom_margin - ctl_h;
+    int status_y = action_y - 4 - status_h;
+    int list_h = status_y - (vgap + 2) - list_top;
     gui_rc list_rc;
     gui_ui list_ui;
-    int activated, y, picked;
+    int activated, picked;
     int valid_sel = sel_idx >= 0 && sel_idx < nentries;
     int can_mod = valid_sel && strcmp(entries[sel_idx].name, "..") != 0;
 
@@ -754,58 +842,90 @@ static void paint(gui_window *win, gui_ui *ui)
     gui_clear(win, GUI_SURFACE);
 
     /* Top path bar + buttons */
-    if (gui_textbox(win, gui_mkrc(10, 8, bar_w, 26), &pathbox, ui))
+    if (gui_textbox(win, gui_mkrc(10, top_y, bar_w, ctl_h), &pathbox, ui))
         open_dir_abs(pathbuf);
-    if (gui_button(win, gui_mkrc(w - 10 - 3 * 68 + 4, 8, 64, 26), "Up", ui))
+    if (gui_button(win, gui_mkrc(up_x, top_y, bw_up, ctl_h), "Up", ui))
         enter_dir("..");
-    if (gui_button(win, gui_mkrc(w - 10 - 2 * 68 + 4, 8, 64, 26), "Home", ui))
+    if (gui_button(win, gui_mkrc(home_x, top_y, bw_home, ctl_h), "Home", ui))
         open_dir_abs("/");
-    if (gui_button(win, gui_mkrc(w - 10 - 68 + 4, 8, 64, 26), "Reload", ui))
+    if (gui_button(win, gui_mkrc(reload_x, top_y, bw_reload, ctl_h), "Reload", ui))
         load_dir();
 
     /* Clickable breadcrumb bar */
-    draw_breadcrumbs(win, gui_mkrc(10, 40, w - 20, 26), ui);
+    draw_breadcrumbs(win, gui_mkrc(10, crumb_y, w - 20, ctl_h), ui);
 
     /* Inline modal banner for New Folder / Rename / Delete */
     if (act_mode == ACT_MKDIR || act_mode == ACT_RENAME) {
-        gui_rc ban = gui_mkrc(10, 72, w - 20, 34);
+        gui_rc ban = gui_mkrc(10, banner_y, w - 20, banner_h);
         const char *lbl = act_mode == ACT_MKDIR ? "New folder:" : "Rename to:";
         const char *ok_lbl = act_mode == ACT_MKDIR ? "Create" : "Rename";
+        int label_w = gui_measure_text_aa("New folder:", FONT_BODY,
+                                          FONT_REGULAR, FONT_ROMAN, 0);
+        int rename_w = gui_measure_text_aa("Rename to:", FONT_BODY,
+                                           FONT_REGULAR, FONT_ROMAN, 0);
+        int bw_ok = ui_button_w(ok_lbl, 68);
+        int bw_cancel = ui_button_w("Cancel", 64);
+        int gap = ui_fw() * 3 / 4;
+        int cancel_x = ban.x + ban.w - 8 - bw_cancel;
+        int ok_x = cancel_x - gap - bw_ok;
+        int input_x;
+        int input_w;
+        int control_y = ban.y + (banner_h - ctl_h) / 2;
+
+        if (rename_w > label_w)
+            label_w = rename_w;
+        input_x = ban.x + 8 + label_w + 10;
+        input_w = ok_x - gap - input_x;
+        if (input_w < 48)
+            input_w = 48;
 
         gui_round_rect(win, ban, 6, GUI_PANEL);
         gui_round_frame(win, ban, 6, GUI_ACCENT);
-        gui_text(win, ban.x + 8, ban.y + 9, lbl, GUI_TEXT, GUI_TRANSPARENT);
-        if (gui_textbox(win, gui_mkrc(ban.x + 106, ban.y + 4,
-                                      ban.w - 258, 26), &inputbox, ui)) {
+        gui_draw_text_aa(win, ban.x + 8, ban.y + (banner_h - fh) / 2, lbl,
+                         FONT_BODY, FONT_REGULAR, FONT_ROMAN,
+                         GUI_TEXT, GUI_TRANSPARENT);
+        if (gui_textbox(win, gui_mkrc(input_x, control_y, input_w, ctl_h),
+                        &inputbox, ui)) {
             if (act_mode == ACT_MKDIR)
                 do_mkdir();
             else
                 do_rename();
         }
-        if (gui_button(win, gui_mkrc(ban.x + ban.w - 146, ban.y + 4, 68, 26),
+        if (gui_button(win, gui_mkrc(ok_x, control_y, bw_ok, ctl_h),
                        ok_lbl, ui)) {
             if (act_mode == ACT_MKDIR)
                 do_mkdir();
             else
                 do_rename();
         }
-        if (gui_button(win, gui_mkrc(ban.x + ban.w - 72, ban.y + 4, 64, 26),
+        if (gui_button(win, gui_mkrc(cancel_x, control_y, bw_cancel, ctl_h),
                        "Cancel", ui)) {
             act_mode = ACT_NONE;
             snprintf(status, sizeof(status), "Cancelled");
         }
     } else if (act_mode == ACT_DELETE && valid_sel) {
-        gui_rc ban = gui_mkrc(10, 72, w - 20, 34);
+        gui_rc ban = gui_mkrc(10, banner_y, w - 20, banner_h);
         char msg[128];
+        int bw_yes = ui_button_w("Delete Yes", 100);
+        int bw_cancel = ui_button_w("Cancel", 64);
+        int gap = ui_fw() * 3 / 4;
+        int cancel_x = ban.x + ban.w - 8 - bw_cancel;
+        int yes_x = cancel_x - gap - bw_yes;
+        int control_y = ban.y + (banner_h - ctl_h) / 2;
 
         gui_round_rect(win, ban, 6, gui_mix(GUI_ERROR, GUI_PANEL, 210));
         gui_round_frame(win, ban, 6, GUI_ERROR);
         snprintf(msg, sizeof(msg), "Delete '%s'?", entries[sel_idx].name);
-        gui_text(win, ban.x + 10, ban.y + 9, msg, GUI_TEXT, GUI_TRANSPARENT);
-        if (gui_button(win, gui_mkrc(ban.x + ban.w - 178, ban.y + 4, 100, 26),
+        gui_push_clip(win, gui_mkrc(ban.x + 8, ban.y,
+                                    yes_x - ban.x - 16, ban.h));
+        gui_draw_text_aa(win, ban.x + 10, ban.y + (banner_h - fh) / 2, msg,
+                         FONT_BODY, FONT_REGULAR, FONT_ROMAN,
+                         GUI_TEXT, GUI_TRANSPARENT);
+        gui_pop_clip(win);
+        if (gui_button(win, gui_mkrc(yes_x, control_y, bw_yes, ctl_h),
                        "Delete Yes", ui))
             do_delete();
-        if (gui_button(win, gui_mkrc(ban.x + ban.w - 72, ban.y + 4, 64, 26),
+        if (gui_button(win, gui_mkrc(cancel_x, control_y, bw_cancel, ctl_h),
                        "Cancel", ui)) {
             act_mode = ACT_NONE;
             snprintf(status, sizeof(status), "Cancelled");
@@ -833,51 +953,78 @@ static void paint(gui_window *win, gui_ui *ui)
     }
 
     /* Status line */
-    y = h - 60;
-    gui_rect(win, 10, y, w - 20, GUI_FONT_H + 6, gui_shade(GUI_SURFACE, -10));
-    gui_push_clip_xy(win, 12, y, w - 24, GUI_FONT_H + 6);
-    gui_text(win, 14, y + 3, status, GUI_TEXT_DIM, GUI_TRANSPARENT);
+    gui_rect(win, 10, status_y, w - 20, status_h,
+             gui_shade(GUI_SURFACE, -10));
+    gui_push_clip_xy(win, 12, status_y, w - 24, status_h);
+    gui_draw_text_aa(win, 14, status_y + (status_h - fh) / 2, status,
+                     FONT_BODY, FONT_REGULAR, FONT_ROMAN,
+                     GUI_TEXT_DIM, GUI_TRANSPARENT);
     gui_pop_clip(win);
 
     /* Action buttons */
-    y = h - 34;
-    if (gui_button_ex(win, gui_mkrc(10, y, 64, 26), "Open", ui, valid_sel, 0))
-        open_selection(sel_idx, 0);
-    if (gui_button_ex(win, gui_mkrc(80, y, 64, 26), "Edit", ui,
-                      valid_sel && !entries[sel_idx].is_dir, 0))
-        open_selection(sel_idx, 1);
-    if (gui_button(win, gui_mkrc(150, y, 80, 26), "New Dir", ui)) {
-        act_mode = ACT_MKDIR;
-        inputbuf[0] = '\0';
-        inputbox.len = 0;
-        inputbox.caret = 0;
-        inputbox.scroll = 0;
-        inputbox.focus = 1;
-        pathbox.focus = 0;
-    }
-    if (gui_button_ex(win, gui_mkrc(236, y, 72, 26), "Rename", ui, can_mod, 0)) {
-        act_mode = ACT_RENAME;
-        snprintf(inputbuf, sizeof(inputbuf), "%s", entries[sel_idx].name);
-        inputbox.len = (int)strlen(inputbuf);
-        inputbox.caret = inputbox.len;
-        inputbox.scroll = 0;
-        inputbox.focus = 1;
-        pathbox.focus = 0;
-    }
-    if (gui_button(win, gui_mkrc(314, y, 88, 26), "Copy Path", ui))
-        copy_path_to_talon();
-    if (gui_button_ex(win, gui_mkrc(408, y, 72, 26), "Delete", ui, can_mod, 0)) {
-        act_mode = ACT_DELETE;
-        snprintf(status, sizeof(status), "Confirm delete %s",
-                 entries[sel_idx].name);
-    }
+    {
+        int gap = ui_fw() * 3 / 4;
+        int bw_open = ui_button_w("Open", 64);
+        int bw_edit = ui_button_w("Edit", 64);
+        int bw_new = ui_button_w("New Dir", 80);
+        int bw_rename = ui_button_w("Rename", 72);
+        int bw_copy = ui_button_w("Copy Path", 88);
+        int bw_delete = ui_button_w("Delete", 72);
+        int x = 10;
+        int check_w = fh + 6 + gui_measure_text_aa("dirs first", FONT_BODY,
+                                                   FONT_REGULAR, FONT_ROMAN, 0);
+        int check_x = w - 14 - check_w;
 
-    if (w >= 610 && gui_checkbox(win, w - 116, y + 5, "dirs first",
-                                 &dirs_first, ui))
-        sort_entries();
+        if (gui_button_ex(win, gui_mkrc(x, action_y, bw_open, ctl_h),
+                          "Open", ui, valid_sel, 0))
+            open_selection(sel_idx, 0);
+        x += bw_open + gap;
+        if (gui_button_ex(win, gui_mkrc(x, action_y, bw_edit, ctl_h), "Edit", ui,
+                          valid_sel && !entries[sel_idx].is_dir, 0))
+            open_selection(sel_idx, 1);
+        x += bw_edit + gap;
+        if (gui_button(win, gui_mkrc(x, action_y, bw_new, ctl_h),
+                       "New Dir", ui)) {
+            act_mode = ACT_MKDIR;
+            inputbuf[0] = '\0';
+            inputbox.len = 0;
+            inputbox.caret = 0;
+            inputbox.scroll = 0;
+            inputbox.focus = 1;
+            pathbox.focus = 0;
+        }
+        x += bw_new + gap;
+        if (gui_button_ex(win, gui_mkrc(x, action_y, bw_rename, ctl_h),
+                          "Rename", ui, can_mod, 0)) {
+            act_mode = ACT_RENAME;
+            snprintf(inputbuf, sizeof(inputbuf), "%s", entries[sel_idx].name);
+            inputbox.len = (int)strlen(inputbuf);
+            inputbox.caret = inputbox.len;
+            inputbox.scroll = 0;
+            inputbox.focus = 1;
+            pathbox.focus = 0;
+        }
+        x += bw_rename + gap;
+        if (gui_button(win, gui_mkrc(x, action_y, bw_copy, ctl_h),
+                       "Copy Path", ui))
+            copy_path_to_talon();
+        x += bw_copy + gap;
+        if (gui_button_ex(win, gui_mkrc(x, action_y, bw_delete, ctl_h),
+                          "Delete", ui, can_mod, 0)) {
+            act_mode = ACT_DELETE;
+            snprintf(status, sizeof(status), "Confirm delete %s",
+                     entries[sel_idx].name);
+        }
+        x += bw_delete + gap;
+
+        if (w >= 610 && x + check_w <= w - 10 &&
+            gui_checkbox(win, check_x, action_y + (ctl_h - fh) / 2,
+                         "dirs first", &dirs_first, ui))
+            sort_entries();
+    }
 
     /* Drawn last so the open drop-down covers the listing. */
-    picked = gui_menu(win, gui_mkrc(w - 10 - 4 * 68 + 4, 8, 64, 26),
+    picked = gui_menu(win, gui_mkrc(sort_x, top_y, bw_sort, ctl_h),
                       "Sort", sort_items, 3, &sortmenu, ui);
     if (picked >= 0) {
         sort_mode = picked;

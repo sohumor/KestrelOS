@@ -1544,13 +1544,41 @@ static void build_detail(int raw, char *title, size_t titlesz,
     }
 }
 
+/* Scale-aware chrome metrics; each formula reproduces the historical
+ * 8x16/6x12 normal-tier geometry exactly. */
+static int ui_bw(void) { return gui_ui_font_w(); }
+static int ui_bh(void) { return gui_ui_font_h(); }
+static int ui_sh(void)
+{
+    return font_get_ui(FONT_SMALL, FONT_REGULAR, FONT_ROMAN)->h;
+}
+static int ui_large_h(void)
+{
+    return font_get_ui(FONT_LARGE, FONT_BOLD, FONT_ROMAN)->h;
+}
+static int ui_ctl_h(void) { return ui_bh() + 10; }     /* 26 normally */
+static int ui_row_h(void) { return ui_bh() + 6; }      /* 22 normally */
+static int ui_btn_h(void) { return ui_bh() + 12; }     /* 28 normally */
+static int ui_button_w(const char *label, int minimum)
+{
+    int w = gui_measure_text_aa(label, FONT_BODY, FONT_REGULAR,
+                                FONT_ROMAN, 0) + 16;
+    return w > minimum ? w : minimum;
+}
+static void draw_body_text(gui_window *win, int x, int y, const char *s,
+                           uint32_t fg)
+{
+    gui_draw_text_aa(win, x, y, s, FONT_BODY, FONT_REGULAR, FONT_ROMAN,
+                     fg, GUI_TRANSPARENT);
+}
+
 /* ---- drawing --------------------------------------------------------- */
 
 static void draw_wrapped_kv(gui_window *win, gui_rc area,
                             const struct kv_pair *kvs, int nkvs,
                             gui_ui *ui)
 {
-    int col_w = (area.w - 16) / GUI_FONT_W;
+    int col_w = (area.w - 16) / ui_bw();
     int total_lines = 0;
     int cur_y = 0, vis_lines, max_scroll;
     gui_rc text_rc = area;
@@ -1566,7 +1594,7 @@ static void draw_wrapped_kv(gui_window *win, gui_rc area,
         total_lines += 1 + lines;
     }
 
-    vis_lines = area.h / 18;
+    vis_lines = area.h / (ui_bh() + 2);
     if (vis_lines < 1)
         vis_lines = 1;
     max_scroll = total_lines - vis_lines;
@@ -1593,7 +1621,7 @@ static void draw_wrapped_kv(gui_window *win, gui_rc area,
     gui_push_clip(win, text_rc);
     {
         int line_idx = 0;
-        col_w = (text_rc.w - 8) / GUI_FONT_W;
+        col_w = (text_rc.w - 8) / ui_bw();
         if (col_w < 10)
             col_w = 10;
         for (int i = 0; i < nkvs; i++) {
@@ -1602,12 +1630,12 @@ static void draw_wrapped_kv(gui_window *win, gui_rc area,
             int off = 0;
 
             if (line_idx >= detail_scroll &&
-                cur_y + 18 <= text_rc.h) {
+                cur_y + ui_bh() + 2 <= text_rc.h) {
                 int y = text_rc.y + cur_y;
                 gui_draw_text_aa(win, text_rc.x + 2, y + 2, kvs[i].key,
                                  FONT_SMALL, FONT_BOLD, FONT_ROMAN,
                                  GUI_TEXT_DIM, GUI_TRANSPARENT);
-                cur_y += 18;
+                cur_y += ui_bh() + 2;
             }
             line_idx++;
 
@@ -1626,9 +1654,10 @@ static void draw_wrapped_kv(gui_window *win, gui_rc area,
                                         3, GUI_EDGE);
                         xoff += 20;
                     }
-                    gui_text_n(win, xoff, y, v + off, take,
+                    gui_draw_text_aa_n(win, xoff, y, v + off, take,
+                               FONT_BODY, FONT_REGULAR, FONT_ROMAN,
                                kvs[i].color, GUI_TRANSPARENT);
-                    cur_y += 18;
+                    cur_y += ui_bh() + 2;
                 }
                 off += take;
                 line_idx++;
@@ -1654,9 +1683,11 @@ static void win_ctl_action(uint32_t wid, int action, const char *desc)
 static void paint(gui_window *win, gui_ui *ui)
 {
     int W = win->w, H = win->h;
-    int top_h = 46, bot_h = 28, pad = 10;
-    int rail_w = W >= 820 ? 156 : (W >= 620 ? 136 : 114);
-    int detail_w = W >= 820 ? 304 : (W >= 620 ? 256 : (W - rail_w) / 2);
+    int top_h = ui_large_h() + 22, bot_h = ui_bh() + 12, pad = 10;
+    int rail_w = (W >= 820 ? 156 : (W >= 620 ? 136 : 114)) +
+                 (ui_bw() - 8) * 5;
+    int detail_w = (W >= 820 ? 304 : (W >= 620 ? 256 : (W - rail_w) / 2)) +
+                   (ui_bw() - 8) * 8;
     int center_x, center_w, body_y, body_h;
     gui_rc filter_rc, refresh_rc, list_rc, detail_rc;
     int raw;
@@ -1691,26 +1722,33 @@ static void paint(gui_window *win, gui_ui *ui)
         int pw;
         snprintf(seq_pill, sizeof(seq_pill), "pulse #%llu",
                  (unsigned long long)pulse_history.seq);
-        pw = (int)strlen(seq_pill) * 6 + 18;
+        pw = gui_measure_text_aa(seq_pill, FONT_SMALL, FONT_REGULAR,
+                                 FONT_ROMAN, 0) + 18;
         if (W >= 660)
-            gui_draw_pill(win, gui_mkrc(112, 12, pw, 22),
+            gui_draw_pill(win, gui_mkrc(112, (top_h - ui_sh() - 10) / 2, pw, ui_sh() + 10),
                           gui_mix(GUI_OK, GUI_SURFACE, 80), (long)GUI_OK);
         if (W >= 660)
-            gui_draw_text_aa(win, 121, 17, seq_pill, FONT_SMALL,
+            gui_draw_text_aa(win, 121, (top_h - ui_sh()) / 2, seq_pill, FONT_SMALL,
                              FONT_REGULAR, FONT_ROMAN, GUI_TEXT,
                              GUI_TRANSPARENT);
     }
 
-    refresh_rc = gui_mkrc(W - 86, 10, 76, 26);
     {
+        int refresh_w = ui_button_w("Refresh", 76);
+        refresh_rc = gui_mkrc(W - 10 - refresh_w, (top_h - ui_ctl_h()) / 2,
+                              refresh_w, ui_ctl_h());
+    }
+    {
+        const char *flbl = cur_cat == CAT_KREC ? "Open:" : "Filter:";
+        int flbl_w = gui_measure_text_aa(flbl, FONT_BODY, FONT_REGULAR,
+                                         FONT_ROMAN, 0);
         int fx = W >= 660 ? 250 : 120;
-        int fw = refresh_rc.x - fx - 54;
+        int fw = refresh_rc.x - fx - flbl_w - 20;
         if (fw < 90)
             fw = 90;
-        gui_text(win, fx, 15, cur_cat == CAT_KREC ? "Open:" : "Filter:",
-                 GUI_TEXT_DIM, GUI_TRANSPARENT);
-        filter_rc = gui_mkrc(fx + (cur_cat == CAT_KREC ? 44 : 58), 10,
-                             fw - (cur_cat == CAT_KREC ? 0 : 14), 26);
+        draw_body_text(win, fx, (top_h - ui_bh()) / 2, flbl, GUI_TEXT_DIM);
+        filter_rc = gui_mkrc(fx + flbl_w + 8, (top_h - ui_ctl_h()) / 2,
+                             fw, ui_ctl_h());
     }
     if (gui_textbox(win, filter_rc, &filter_tb, ui)) {
         if (cur_cat == CAT_KREC && filter_buf[0] == '/') {
@@ -1741,14 +1779,14 @@ static void paint(gui_window *win, gui_ui *ui)
     gui_rect(win, rail_w - 1, top_h, 1, H - top_h - bot_h, GUI_EDGE);
 
     for (int c = 0; c < CAT_COUNT; c++) {
-        int ry = top_h + 10 + c * 36;
+        int ry = top_h + 10 + c * (ui_sh() + 24);
         gui_rc r;
         char cnt[16];
         int cw, active = (c == (int)cur_cat);
 
         if (ry + 32 > H - bot_h)
             break;
-        r = gui_mkrc(8, ry, rail_w - 16, 30);
+        r = gui_mkrc(8, ry, rail_w - 16, ui_sh() + 18);
         if (gui_button_ex(win, r, 0, ui, 1, active)) {
             cur_cat = (enum sight_cat)c;
             refresh_current_category();
@@ -1758,7 +1796,7 @@ static void paint(gui_window *win, gui_ui *ui)
         }
         if (active)
             gui_rect(win, r.x, r.y + 5, 3, r.h - 10, GUI_ACCENT);
-        gui_draw_text_aa_run(win, r.x + 9, r.y + 9, cat_names[c], -1,
+        gui_draw_text_aa_run(win, r.x + 9, r.y + (r.h - ui_sh()) / 2, cat_names[c], -1,
                              FONT_SMALL, active ? FONT_BOLD : FONT_REGULAR,
                              FONT_ROMAN, active ? GUI_WHITE : GUI_TEXT,
                              GUI_TRANSPARENT, r.w - 40, 1);
@@ -1767,18 +1805,19 @@ static void paint(gui_window *win, gui_ui *ui)
             snprintf(cnt, sizeof(cnt), "wm");
         else
             snprintf(cnt, sizeof(cnt), "%d", raw_count((enum sight_cat)c));
-        cw = (int)strlen(cnt) * 6 + 10;
-        gui_draw_pill(win, gui_mkrc(r.x + r.w - cw - 4, r.y + 6, cw, 18),
+        cw = gui_measure_text_aa(cnt, FONT_SMALL, FONT_REGULAR,
+                                 FONT_ROMAN, 0) + 10;
+        gui_draw_pill(win, gui_mkrc(r.x + r.w - cw - 4, r.y + (r.h - ui_sh() - 6) / 2, cw, ui_sh() + 6),
                       active ? GUI_ACCENT : GUI_SURFACE_ALT, -1L);
-        gui_draw_text_aa(win, r.x + r.w - cw + 1, r.y + 9, cnt,
+        gui_draw_text_aa(win, r.x + r.w - cw + 1, r.y + (r.h - ui_sh()) / 2, cnt,
                          FONT_SMALL, FONT_REGULAR, FONT_ROMAN,
                          active ? GUI_TEXT_INV : GUI_TEXT_DIM, GUI_TRANSPARENT);
     }
 
     /* ---- Center Data List ---- */
-    gui_round_rect(win, gui_mkrc(center_x, body_y, center_w, 22), 5,
+    gui_round_rect(win, gui_mkrc(center_x, body_y, center_w, ui_sh() + 10), 5,
                    GUI_PANEL);
-    gui_push_clip_xy(win, center_x + 4, body_y, center_w - 8, 22);
+    gui_push_clip_xy(win, center_x + 4, body_y, center_w - 8, ui_sh() + 10);
     {
         char krec_hdr[160];
         const char *hdr_s = cat_headers[cur_cat];
@@ -1802,8 +1841,9 @@ static void paint(gui_window *win, gui_ui *ui)
     }
     gui_pop_clip(win);
 
-    list_rc = gui_mkrc(center_x, body_y + 24, center_w, body_h - 24);
-    main_list.row_h = 22;
+    list_rc = gui_mkrc(center_x, body_y + ui_sh() + 12, center_w,
+                           body_h - ui_sh() - 12);
+    main_list.row_h = ui_row_h();
     main_list.item = list_item_cb;
     main_list.tint = list_tint_cb;
     main_list.ctx = 0;
@@ -1837,9 +1877,13 @@ static void paint(gui_window *win, gui_ui *ui)
         uint32_t bcol = GUI_ACCENT;
         struct kv_pair kvs[MAX_KV_ROWS];
         int nkvs = 0;
-        int act_h = (cur_cat == CAT_WINS) ? 108
+        int btn_h = ui_btn_h();
+        int btn_stride = btn_h + 6;
+        int act_rows = (cur_cat == CAT_WINS) ? 3
                   : (cur_cat == CAT_PROCS || cur_cat == CAT_PARCELS ||
-                     cur_cat == CAT_KREC || cur_cat == CAT_PULSES) ? 74 : 42;
+                     cur_cat == CAT_KREC || cur_cat == CAT_PULSES) ? 2 : 1;
+        int act_h = act_rows * btn_h + (act_rows - 1) * 6 +
+                    (act_rows == 1 ? 14 : 12);
         int kv_y = detail_rc.y + 48;
         int kv_h = detail_rc.h - 52 - act_h;
         int bw, ay;
@@ -1847,17 +1891,26 @@ static void paint(gui_window *win, gui_ui *ui)
         build_detail(raw, dtitle, sizeof(dtitle), dbadge, sizeof(dbadge),
                      &bcol, kvs, &nkvs);
 
-        bw = (int)strlen(dbadge) * 6 + 16;
+        bw = gui_measure_text_aa(dbadge, FONT_BODY, FONT_REGULAR,
+                                 FONT_ROMAN, 0) + 2;
         if (bw > detail_rc.w / 2)
             bw = detail_rc.w / 2;
-        gui_draw_text_aa_run(win, detail_rc.x + 12, detail_rc.y + 14, dtitle,
-                             -1, FONT_BODY, FONT_BOLD, FONT_ROMAN,
-                             GUI_TEXT, GUI_TRANSPARENT,
-                             detail_rc.w - bw - 28, 1);
-        gui_badge(win, gui_mkrc(detail_rc.x + detail_rc.w - bw - 10,
-                                detail_rc.y + 12, bw, 22), dbadge, bcol);
-        gui_rect(win, detail_rc.x + 10, detail_rc.y + 42,
-                 detail_rc.w - 20, 1, GUI_EDGE);
+        {
+            int badge_h = ui_bh() + 6;
+            int divider_y = detail_rc.y + 12 + badge_h + 8;
+
+            gui_draw_text_aa_run(win, detail_rc.x + 12, detail_rc.y + 14,
+                                 dtitle, -1, FONT_BODY, FONT_BOLD, FONT_ROMAN,
+                                 GUI_TEXT, GUI_TRANSPARENT,
+                                 detail_rc.w - bw - 28, 1);
+            gui_badge(win, gui_mkrc(detail_rc.x + detail_rc.w - bw - 10,
+                                    detail_rc.y + 12, bw, badge_h),
+                      dbadge, bcol);
+            gui_rect(win, detail_rc.x + 10, divider_y,
+                     detail_rc.w - 20, 1, GUI_EDGE);
+            kv_y = divider_y + 6;
+            kv_h = detail_rc.y + detail_rc.h - kv_y - act_h - 4;
+        }
 
         if (kv_h > 20)
             draw_wrapped_kv(win,
@@ -1880,33 +1933,33 @@ static void paint(gui_window *win, gui_ui *ui)
             int bw4 = (detail_rc.w - 24 - 12) / 4;
             int bw5 = (detail_rc.w - 24 - 16) / 5;
 
-            if (gui_button_ex(win, gui_mkrc(detail_rc.x + 12, ay, bw4, 28),
+            if (gui_button_ex(win, gui_mkrc(detail_rc.x + 12, ay, bw4, btn_h),
                               "Focus", ui, enabled, 0))
                 win_ctl_action(wid, K_WIN_CTL_FOCUS, "Focused");
             if (gui_button_ex(win,
-                              gui_mkrc(detail_rc.x + 12 + (bw4 + 4), ay, bw4, 28),
+                              gui_mkrc(detail_rc.x + 12 + (bw4 + 4), ay, bw4, btn_h),
                               is_min ? "Restore" : "Min", ui, enabled, 0))
                 win_ctl_action(wid,
                                is_min ? K_WIN_CTL_RESTORE : K_WIN_CTL_MINIMIZE,
                                is_min ? "Restored" : "Minimized");
             if (gui_button_ex(win,
                               gui_mkrc(detail_rc.x + 12 + 2 * (bw4 + 4), ay,
-                                       bw4, 28),
+                                       bw4, btn_h),
                               "Max", ui, enabled, is_max))
                 win_ctl_action(wid, K_WIN_CTL_MAXIMIZE, "Toggled maximize");
             if (gui_button_ex(win,
                               gui_mkrc(detail_rc.x + 12 + 3 * (bw4 + 4), ay,
-                                       bw4, 28),
+                                       bw4, btn_h),
                               "Pin", ui, enabled, is_pin))
                 win_ctl_action(wid, K_WIN_CTL_TOGGLE_PIN, "Toggled pin");
 
-            ay += 34;
+            ay += btn_stride;
             for (int ws_i = 0; ws_i < 4; ws_i++) {
                 char wsl[8];
                 snprintf(wsl, sizeof(wsl), "WS%d", ws_i + 1);
                 if (gui_button_ex(win,
                                   gui_mkrc(detail_rc.x + 12 + ws_i * (bw5 + 4),
-                                           ay, bw5, 28),
+                                           ay, bw5, btn_h),
                                   wsl, ui, enabled, enabled && cur_ws == ws_i)) {
                     char msg[32];
                     snprintf(msg, sizeof(msg), "Moved to WS %d", ws_i + 1);
@@ -1915,16 +1968,16 @@ static void paint(gui_window *win, gui_ui *ui)
             }
             if (gui_button_ex(win,
                               gui_mkrc(detail_rc.x + 12 + 4 * (bw5 + 4),
-                                       ay, bw5, 28),
+                                       ay, bw5, btn_h),
                               "Close", ui, enabled, 0))
                 win_ctl_action(wid, K_WIN_CTL_CLOSE, "Sent close");
-            ay += 34;
+            ay += btn_stride;
         } else if (cur_cat == CAT_PROCS) {
             int can_sig = raw >= 0 && procs[raw].pid > 1 &&
                           procs[raw].pid != getpid();
             int bw2 = (detail_rc.w - 28) / 2;
 
-            if (gui_button_ex(win, gui_mkrc(detail_rc.x + 12, ay, bw2, 28),
+            if (gui_button_ex(win, gui_mkrc(detail_rc.x + 12, ay, bw2, btn_h),
                               "SIGTERM", ui, can_sig, 0)) {
                 if (kill(procs[raw].pid, SIGTERM) == 0)
                     snprintf(status_msg, sizeof(status_msg),
@@ -1936,7 +1989,7 @@ static void paint(gui_window *win, gui_ui *ui)
                 need_repaint = 1;
             }
             if (gui_button_ex(win,
-                              gui_mkrc(detail_rc.x + 16 + bw2, ay, bw2, 28),
+                              gui_mkrc(detail_rc.x + 16 + bw2, ay, bw2, btn_h),
                               "SIGKILL", ui, can_sig, 0)) {
                 if (kill(procs[raw].pid, SIGKILL) == 0)
                     snprintf(status_msg, sizeof(status_msg),
@@ -1947,55 +2000,55 @@ static void paint(gui_window *win, gui_ui *ui)
                 refresh_procs();
                 need_repaint = 1;
             }
-            ay += 34;
+            ay += btn_stride;
         } else if (cur_cat == CAT_PARCELS) {
             int has = (raw >= 0);
             int is_k = has && parcels[raw].type == K_PARCEL_KREC;
             int bw2 = (detail_rc.w - 28) / 2;
 
-            if (gui_button_ex(win, gui_mkrc(detail_rc.x + 12, ay, bw2, 28),
+            if (gui_button_ex(win, gui_mkrc(detail_rc.x + 12, ay, bw2, btn_h),
                               "Promote", ui, has, 0)) {
                 pin_selected_to_talon();
                 need_repaint = 1;
             }
             if (gui_button_ex(win,
-                              gui_mkrc(detail_rc.x + 16 + bw2, ay, bw2, 28),
+                              gui_mkrc(detail_rc.x + 16 + bw2, ay, bw2, btn_h),
                               "Open @krec", ui, is_k, 0)) {
                 load_krec_from_parcel(parcels[raw].id);
                 cur_cat = CAT_KREC;
                 rebuild_filter();
                 need_repaint = 1;
             }
-            ay += 34;
+            ay += btn_stride;
         } else if (cur_cat == CAT_KREC) {
             int bw2 = (detail_rc.w - 28) / 2;
-            if (gui_button(win, gui_mkrc(detail_rc.x + 12, ay, bw2, 28),
+            if (gui_button(win, gui_mkrc(detail_rc.x + 12, ay, bw2, btn_h),
                            "From Talon", ui)) {
                 load_krec_from_parcel(0);
                 rebuild_filter();
                 need_repaint = 1;
             }
-            if (gui_button(win, gui_mkrc(detail_rc.x + 16 + bw2, ay, bw2, 28),
+            if (gui_button(win, gui_mkrc(detail_rc.x + 16 + bw2, ay, bw2, btn_h),
                            "Procs @krec", ui)) {
                 load_krec_from_procs();
                 rebuild_filter();
                 need_repaint = 1;
             }
-            ay += 34;
+            ay += btn_stride;
         } else if (cur_cat == CAT_PULSES) {
             if (gui_button(win, gui_mkrc(detail_rc.x + 12, ay,
-                                         detail_rc.w - 24, 28),
+                                         detail_rc.w - 24, btn_h),
                            "Clear Pulse Log", ui)) {
                 npulses = 0;
                 rebuild_filter();
                 snprintf(status_msg, sizeof(status_msg), "Pulse log cleared");
                 need_repaint = 1;
             }
-            ay += 34;
+            ay += btn_stride;
         }
 
         if (gui_button_ex(win, gui_mkrc(detail_rc.x + 12, ay,
-                                        detail_rc.w - 24, 28),
+                                        detail_rc.w - 24, btn_h),
                           "Pin to Talon", ui,
                           raw >= 0 || (cur_cat == CAT_NET && net_ok), 0)) {
             pin_selected_to_talon();
@@ -2007,16 +2060,18 @@ static void paint(gui_window *win, gui_ui *ui)
     gui_rect(win, 0, H - bot_h, W, bot_h, GUI_PANEL);
     gui_rect(win, 0, H - bot_h, W, 1, GUI_EDGE);
     gui_push_clip_xy(win, 10, H - bot_h, W - 180, bot_h);
-    gui_text(win, 10, H - bot_h + 6, status_msg, GUI_TEXT_DIM,
-             GUI_TRANSPARENT);
+    draw_body_text(win, 10, H - bot_h + (bot_h - ui_bh()) / 2,
+                       status_msg, GUI_TEXT_DIM);
     gui_pop_clip(win);
 
     {
         char right_s[48];
         snprintf(right_s, sizeof(right_s), "%d / %d items",
                  nfiltered, raw_count(cur_cat));
-        gui_text(win, W - gui_text_w(right_s) - 10, H - bot_h + 6,
-                 right_s, GUI_TEXT, GUI_TRANSPARENT);
+        draw_body_text(win, W - gui_measure_text_aa(right_s, FONT_BODY,
+                     FONT_REGULAR, FONT_ROMAN, 0) - 10,
+                       H - bot_h + (bot_h - ui_bh()) / 2,
+                       right_s, GUI_TEXT);
     }
 }
 

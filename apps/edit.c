@@ -360,10 +360,47 @@ static void trigger_new(struct gui_ed_app *app)
     gui_reset_new(app);
 }
 
+static int ui_fh(void)
+{
+    return gui_ui_font_h();
+}
+
+static int ui_control_h(void)
+{
+    return ui_fh() + 10;       /* 26 px at the normal tier */
+}
+
+static int ui_button_w(const char *label, int minimum)
+{
+    int w = gui_measure_text_aa(label, FONT_BODY, FONT_REGULAR,
+                                FONT_ROMAN, 0) + 18;
+
+    return w > minimum ? w : minimum;
+}
+
+static void draw_body_text(gui_window *win, int x, int y, const char *s,
+                           uint32_t fg)
+{
+    gui_draw_text_aa(win, x, y, s, FONT_BODY, FONT_REGULAR, FONT_ROMAN,
+                     fg, GUI_TRANSPARENT);
+}
+
+static int edit_top_h(int has_confirm)
+{
+    int base = ui_control_h() + 20;      /* 46 px normally */
+
+    return base + (has_confirm ? ui_control_h() + 12 : 0);
+}
+
+static int edit_status_h(void)
+{
+    return ui_fh() + 10;                 /* 26 px normally */
+}
+
 static gui_rc editor_rect(const gui_window *win, int has_confirm)
 {
-    int top_h = has_confirm ? 84 : 46;
-    int status_h = 26;
+    int top_h = edit_top_h(has_confirm);
+    int status_h = edit_status_h();
     int h = win->h - top_h - status_h - 6;
 
     if (h < 40)
@@ -388,12 +425,22 @@ static void paint_gui(gui_window *win, gui_ui *ui, struct gui_ed_app *app)
         "Auto", "Plain", "C", "JS", "HTML", "CSS", "Shell", "KREC"
     };
     int w = win->w, h = win->h;
-    int top_h = 46;
-    int status_h = 26;
+    int fh = ui_fh();
+    int ctl_h = ui_control_h();
+    int top_h = edit_top_h(0);
+    int status_h = edit_status_h();
+    int ctl_y = (top_h - ctl_h) / 2;
     gui_rc ed_rc;
-    int btn_w = 56, save_as_w = 68, syn_w = 62, copy_w = 50, paste_w = 56;
-    int right_used = btn_w + save_as_w + copy_w + paste_w + syn_w + 5 * 6 + 8;
-    int path_x = 68;
+    int new_w = ui_button_w("New", 48);
+    int btn_w = ui_button_w("Open", 56);
+    int save_w = ui_button_w("Save", 56);
+    int save_as_w = ui_button_w("SaveAs", 68);
+    int syn_w = ui_button_w(syntax_label(app->ed.syntax), 62);
+    int copy_w = ui_button_w("Copy", 50);
+    int paste_w = ui_button_w("Paste", 56);
+    int right_used = btn_w + save_w + save_as_w + copy_w + paste_w +
+                     syn_w + 5 * 6 + 8;
+    int path_x = 8 + new_w + 12;
     int path_w = w - path_x - right_used;
     int syn_x = w - syn_w - 8;
     int x;
@@ -409,13 +456,13 @@ static void paint_gui(gui_window *win, gui_ui *ui, struct gui_ed_app *app)
     gui_rect(win, 0, 0, w, top_h, GUI_PANEL);
     gui_rect(win, 0, top_h - 1, w, 1, GUI_BORDER);
 
-    if (gui_button(win, gui_mkrc(8, 10, 48, 26), "New", ui)) {
+    if (gui_button(win, gui_mkrc(8, ctl_y, new_w, ctl_h), "New", ui)) {
         app->pathbox_for_save = 0;
         trigger_new(app);
     }
 
     {
-        gui_rc prc = gui_mkrc(path_x, 10, path_w, 26);
+        gui_rc prc = gui_mkrc(path_x, ctl_y, path_w, ctl_h);
         if (ui->down && gui_hit(prc, ui->down_x, ui->down_y))
             app->pathbox_for_save = 0;
         if (gui_textbox(win, prc, &app->pathbox, ui)) {
@@ -429,13 +476,13 @@ static void paint_gui(gui_window *win, gui_ui *ui, struct gui_ed_app *app)
     }
 
     x = path_x + path_w + 6;
-    if (gui_button(win, gui_mkrc(x, 10, btn_w, 26), "Open", ui)) {
+    if (gui_button(win, gui_mkrc(x, ctl_y, btn_w, ctl_h), "Open", ui)) {
         app->pathbox_for_save = 0;
         trigger_open(app, app->pathbuf);
     }
     x += btn_w + 6;
 
-    if (gui_button_ex(win, gui_mkrc(x, 10, btn_w, 26), "Save", ui,
+    if (gui_button_ex(win, gui_mkrc(x, ctl_y, btn_w, ctl_h), "Save", ui,
                       1, app->ed.modified)) {
         const char *target = app->filepath[0] ? app->filepath : app->pathbuf;
         app->pathbox_for_save = 0;
@@ -443,7 +490,7 @@ static void paint_gui(gui_window *win, gui_ui *ui, struct gui_ed_app *app)
     }
     x += btn_w + 6;
 
-    if (gui_button(win, gui_mkrc(x, 10, save_as_w, 26), "SaveAs", ui)) {
+    if (gui_button(win, gui_mkrc(x, ctl_y, save_as_w, ctl_h), "SaveAs", ui)) {
         app->pathbox_for_save = 0;
         gui_save_to(app, app->pathbuf);
     }
@@ -451,28 +498,37 @@ static void paint_gui(gui_window *win, gui_ui *ui, struct gui_ed_app *app)
 
     ed_rc = editor_rect(win, app->confirm != CONF_NONE);
 
-    if (gui_button(win, gui_mkrc(x, 10, copy_w, 26), "Copy", ui)) {
+    if (gui_button(win, gui_mkrc(x, ctl_y, copy_w, ctl_h), "Copy", ui)) {
         synth_editor_key(app, ed_rc, 3);
         snprintf(app->status, sizeof(app->status), "Copied selection to Talon");
     }
     x += copy_w + 6;
 
-    if (gui_button(win, gui_mkrc(x, 10, paste_w, 26), "Paste", ui)) {
+    if (gui_button(win, gui_mkrc(x, ctl_y, paste_w, ctl_h), "Paste", ui)) {
         synth_editor_key(app, ed_rc, 22);
         snprintf(app->status, sizeof(app->status), "Pasted from Talon");
     }
 
     /* Optional confirmation banner */
     if (app->confirm != CONF_NONE) {
-        gui_rc ban = gui_mkrc(8, 48, w - 16, 32);
+        gui_rc ban = gui_mkrc(8, top_h + 2, w - 16, ctl_h + 6);
         const char *msg = app->confirm == CONF_QUIT
                               ? "Unsaved changes before closing:"
                               : "Unsaved changes in current file:";
+        int bw_save = ui_button_w("Save", 74);
+        int bw_discard = ui_button_w("Discard", 76);
+        int bw_cancel = ui_button_w("Cancel", 66);
+        int by = ban.y + (ban.h - ctl_h) / 2;
+        int x_cancel = ban.x + ban.w - 8 - bw_cancel;
+        int x_discard = x_cancel - 6 - bw_discard;
+        int x_save = x_discard - 6 - bw_save;
+
         gui_round_rect(win, ban, 6, gui_mix(GUI_WARN, GUI_PANEL, 210));
         gui_round_frame(win, ban, 6, GUI_WARN);
-        gui_text(win, ban.x + 10, ban.y + 8, msg, GUI_TEXT, GUI_TRANSPARENT);
+        draw_body_text(win, ban.x + 10, ban.y + (ban.h - fh) / 2, msg,
+                       GUI_TEXT);
 
-        if (gui_button(win, gui_mkrc(ban.x + ban.w - 236, ban.y + 3, 74, 26),
+        if (gui_button(win, gui_mkrc(x_save, by, bw_save, ctl_h),
                        "Save", ui)) {
             const char *t = app->filepath[0] ? app->filepath : app->pathbuf;
             int prev = app->confirm;
@@ -485,7 +541,7 @@ static void paint_gui(gui_window *win, gui_ui *ui, struct gui_ed_app *app)
                     gui_reset_new(app);
             }
         }
-        if (gui_button(win, gui_mkrc(ban.x + ban.w - 156, ban.y + 3, 76, 26),
+        if (gui_button(win, gui_mkrc(x_discard, by, bw_discard, ctl_h),
                        "Discard", ui)) {
             int prev = app->confirm;
             if (prev == CONF_QUIT)
@@ -495,7 +551,7 @@ static void paint_gui(gui_window *win, gui_ui *ui, struct gui_ed_app *app)
             else if (prev == CONF_NEW)
                 gui_reset_new(app);
         }
-        if (gui_button(win, gui_mkrc(ban.x + ban.w - 74, ban.y + 3, 66, 26),
+        if (gui_button(win, gui_mkrc(x_cancel, by, bw_cancel, ctl_h),
                        "Cancel", ui)) {
             app->confirm = CONF_NONE;
             app->ed.focus = 1;
@@ -560,7 +616,7 @@ static void paint_gui(gui_window *win, gui_ui *ui, struct gui_ed_app *app)
         gui_rect(win, 0, sy, w, status_h, GUI_PANEL);
         gui_rect(win, 0, sy, w, 1, GUI_BORDER);
 
-        gui_badge(win, gui_mkrc(8, sy + 4, 24, 18),
+        gui_badge(win, gui_mkrc(8, sy + 4, fh + 8, fh + 2),
                   app->ed.modified ? "*" : "=",
                   app->ed.modified ? GUI_WARN : GUI_OK);
 
@@ -568,21 +624,22 @@ static void paint_gui(gui_window *win, gui_ui *ui, struct gui_ed_app *app)
                  syntax_label(app->ed.syntax),
                  app->ed.cursor_line + 1, app->ed.nlines,
                  app->ed.cursor_col + 1);
-        right_w = gui_text_w(right);
+        right_w = gui_measure_text_aa(right, FONT_BODY, FONT_REGULAR,
+                                     FONT_ROMAN, 0);
 
         snprintf(title, sizeof(title), "%s%s  -  %s", base,
                  app->ed.modified ? " *" : "", app->status);
         gui_push_clip_xy(win, 38, sy, w - right_w - 56, status_h);
-        gui_text(win, 38, sy + (status_h - GUI_FONT_H) / 2, title,
-                 GUI_TEXT_DIM, GUI_TRANSPARENT);
+        draw_body_text(win, 38, sy + (status_h - fh) / 2, title,
+                       GUI_TEXT_DIM);
         gui_pop_clip(win);
 
-        gui_text(win, w - right_w - 10, sy + (status_h - GUI_FONT_H) / 2,
-                 right, GUI_TEXT, GUI_TRANSPARENT);
+        draw_body_text(win, w - right_w - 10, sy + (status_h - fh) / 2,
+                       right, GUI_TEXT);
     }
 
     /* Syntax dropdown drawn last to overlay editor */
-    picked = gui_menu(win, gui_mkrc(syn_x, 10, syn_w, 26),
+    picked = gui_menu(win, gui_mkrc(syn_x, ctl_y, syn_w, ctl_h),
                       syntax_label(app->ed.syntax), syn_items, 8,
                       &app->syn_menu, ui);
     if (picked >= 0) {

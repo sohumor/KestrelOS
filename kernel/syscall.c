@@ -27,6 +27,7 @@
 #include "kheap.h"
 #include "pulse.h"
 #include "parcel.h"
+#include "slipstream.h"
 #include "string.h"
 #include "kestrel_abi.h"
 #include "smp.h"
@@ -1067,6 +1068,109 @@ static long sys_parcel_list(uint64_t index, uint64_t uinfo)
     return copy_to_user((void *)uinfo, &kinfo, sizeof(kinfo)) < 0 ? -1 : 0;
 }
 
+
+static int slip_handle_valid(uint64_t handle)
+{
+    return handle > 0 && handle <= 0xffffffffULL;
+}
+
+static long sys_slip_open(uint64_t ureq)
+{
+    struct k_slip_open req;
+
+    if (!cap_has(KCAP_IPC) || !mission_ipc(K_MISSION_IPC_SLIP) || ureq == 0)
+        return -1;
+    if (copy_from_user(&req, (const void *)ureq, sizeof(req)) < 0)
+        return -1;
+    return slipstream_open(&req);
+}
+
+static long sys_slip_send(uint64_t handle, uint64_t ureq)
+{
+    struct k_slip_send req;
+    void *kbuf = NULL;
+    long rc;
+
+    if (!cap_has(KCAP_IPC) || !mission_ipc(K_MISSION_IPC_SLIP) ||
+        !slip_handle_valid(handle) || ureq == 0)
+        return -1;
+    if (copy_from_user(&req, (const void *)ureq, sizeof(req)) < 0)
+        return -1;
+    if (req.size > K_SLIP_MAX_PAYLOAD)
+        return -1;
+    if (req.size > 0) {
+        kbuf = kmalloc(req.size);
+        if (!kbuf)
+            return -1;
+        if (copy_from_user(kbuf, (const void *)req.data, req.size) < 0) {
+            kfree(kbuf);
+            return -1;
+        }
+    }
+
+    rc = slipstream_send((uint32_t)handle, &req, kbuf);
+    kfree(kbuf);
+    return rc;
+}
+
+static long sys_slip_recv(uint64_t handle, uint64_t ureq, uint64_t umsg)
+{
+    struct k_slip_recv req;
+    struct k_slip_msg hdr;
+    void *kbuf = NULL;
+    long copied;
+
+    if (!cap_has(KCAP_IPC) || !mission_ipc(K_MISSION_IPC_SLIP) ||
+        !slip_handle_valid(handle) || ureq == 0 || umsg == 0)
+        return -1;
+    if (copy_from_user(&req, (const void *)ureq, sizeof(req)) < 0)
+        return -1;
+
+    uint32_t want = req.bufsz > K_SLIP_MAX_PAYLOAD
+                  ? K_SLIP_MAX_PAYLOAD : req.bufsz;
+    if (want > 0) {
+        if (req.buf == 0)
+            return -1;
+        kbuf = kmalloc(want);
+        if (!kbuf)
+            return -1;
+    }
+
+    copied = slipstream_recv((uint32_t)handle, kbuf, want, &hdr, req.timeout_ms);
+    if (copied >= 0) {
+        if (copy_to_user((void *)umsg, &hdr, sizeof(hdr)) < 0) {
+            kfree(kbuf);
+            return -1;
+        }
+        if (copied > 0 && copy_to_user((void *)req.buf, kbuf, (size_t)copied) < 0) {
+            kfree(kbuf);
+            return -1;
+        }
+    }
+    kfree(kbuf);
+    return copied;
+}
+
+static long sys_slip_close(uint64_t handle)
+{
+    if (!cap_has(KCAP_IPC) || !mission_ipc(K_MISSION_IPC_SLIP) ||
+        !slip_handle_valid(handle))
+        return -1;
+    return slipstream_close((uint32_t)handle);
+}
+
+static long sys_slip_list(uint64_t index, uint64_t uinfo)
+{
+    struct k_slip_port_info info;
+
+    if (!cap_has(KCAP_IPC) || !mission_ipc(K_MISSION_IPC_SLIP) ||
+        index > 0xffffffffULL || uinfo == 0)
+        return -1;
+    if (slipstream_list((uint32_t)index, &info) < 0)
+        return -1;
+    return copy_to_user((void *)uinfo, &info, sizeof(info)) < 0 ? -1 : 0;
+}
+
 static int cap_has(uint64_t cap)
 {
     return mission_cap(cap, (__atomic_load_n(&current->cap_mask, __ATOMIC_RELAXED) & cap) != 0);
@@ -1341,6 +1445,9 @@ static void syscall_dispatch(struct regs *r)
     case SYS_WIN_CTL:
         ret = cap_has(KCAP_WM) ? wm_sys_ctl(a1, a2) : -1;
         break;
+    case SYS_WM_CONFIG:
+        ret = cap_has(KCAP_WM) ? wm_sys_config(a1, a2) : -1;
+        break;
 
     /* --- TCP --- */
     case SYS_TCP_CONNECT:
@@ -1388,6 +1495,21 @@ static void syscall_dispatch(struct regs *r)
         break;
     case SYS_PARCEL_LIST:
         ret = sys_parcel_list(a1, a2);
+        break;
+    case SYS_SLIP_OPEN:
+        ret = sys_slip_open(a1);
+        break;
+    case SYS_SLIP_SEND:
+        ret = sys_slip_send(a1, a2);
+        break;
+    case SYS_SLIP_RECV:
+        ret = sys_slip_recv(a1, a2, a3);
+        break;
+    case SYS_SLIP_CLOSE:
+        ret = sys_slip_close(a1);
+        break;
+    case SYS_SLIP_LIST:
+        ret = sys_slip_list(a1, a2);
         break;
     case SYS_WM_THEME:
         ret = cap_has(KCAP_WM) ? wm_sys_theme(a1) : -1;

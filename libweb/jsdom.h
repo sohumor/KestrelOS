@@ -14,6 +14,7 @@
 
 struct jsdom;
 struct css_stylesheet;
+struct ws_open_config;
 
 struct jsdom_fetch_response {
     int status;
@@ -61,6 +62,9 @@ struct jsdom_config {
     int (*clipboard_write)(void *user, const char *text, unsigned long len);
     char *(*clipboard_read)(void *user, unsigned long *len_out);
     const struct css_stylesheet *stylesheet;
+    /* Runtime WebSocket transport/TLS configuration. NULL uses the plain
+     * in-process defaults; host tests normally inject a mock transport. */
+    const struct ws_open_config *websocket;
 };
 
 struct jsdom *jsdom_new(struct dom_document *doc,

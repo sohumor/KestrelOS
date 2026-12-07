@@ -21,16 +21,82 @@
 
 #include "gui.h"
 
-#define INIT_W     800
-#define INIT_H     580
-#define TOOL_W     118
-#define TOP_H      40
-#define STATUS_H   24
+#define INIT_W       800
+#define INIT_H       580
+#define BASE_TOOL_W  118
+#define BASE_TOP_H   40
+#define BASE_STATUS_H 24
+#define CANVAS_W     (INIT_W - BASE_TOOL_W)
+#define CANVAS_H     (INIT_H - BASE_TOP_H - BASE_STATUS_H)
+#define MAX_PATH     256
+
+/* Scale-aware chrome metrics.  The canvas itself remains the fixed-pixel
+ * 682x516 bitmap it has always been; only the surrounding controls reflow. */
+static int ui_fh(void)
+{
+    return gui_ui_font_h();
+}
+
+static int ui_top_h(void)
+{
+    return ui_fh() + 24;                /* 40 px normally */
+}
+
+static int ui_status_h(void)
+{
+    return ui_fh() + 8;                 /* 24 px normally */
+}
+
+static int ui_ctl_h(void)
+{
+    return ui_fh() + 10;                /* 26 px normally */
+}
+
+static int ui_small_ctl_h(void)
+{
+    return ui_fh() + 8;                 /* 24 px normally */
+}
+
+static int ui_tool_btn_h(void)
+{
+    return ui_fh() + 6;                 /* 22 px normally */
+}
+
+static int ui_button_w(const char *label, int minimum)
+{
+    int w = gui_measure_text_aa(label, FONT_BODY, FONT_REGULAR,
+                                FONT_ROMAN, 0) + 16;
+
+    return w > minimum ? w : minimum;
+}
+
+static int ui_tool_button_w(void)
+{
+    /* The old 48 px buttons clipped Eraser/Circle by four pixels even at
+     * the normal tier.  Measured text plus six pixels corrects that bug
+     * while remaining as close as possible to the original geometry. */
+    return gui_measure_text_aa("Eraser", FONT_BODY, FONT_REGULAR,
+                               FONT_ROMAN, 0) + 6;
+}
+
+static int ui_tool_w(void)
+{
+    int pick = ui_button_w("Pick Talon", 100) + 16;
+    int tools = 2 * ui_tool_button_w() + 10;
+    int w = BASE_TOOL_W;
+
+    if (pick > w)
+        w = pick;
+    if (tools > w)
+        w = tools;
+    return w;
+}
+
+#define TOOL_W     ui_tool_w()
+#define TOP_H      ui_top_h()
+#define STATUS_H   ui_status_h()
 #define CANVAS_X   TOOL_W
 #define CANVAS_Y   TOP_H
-#define CANVAS_W   (INIT_W - TOOL_W)
-#define CANVAS_H   (INIT_H - TOP_H - STATUS_H)
-#define MAX_PATH   256
 
 #define KPX_MAGIC  "KPX1"
 #define KPX_HEADER 16
@@ -682,8 +748,9 @@ static void draw_status(gui_window *win)
     gui_rect(win, 0, y, win->w, STATUS_H, GUI_PANEL);
     gui_rect(win, 0, y, win->w, 1, GUI_BORDER);
     gui_push_clip_xy(win, 8, y, win->w - 16, STATUS_H);
-    gui_text(win, 8, y + (STATUS_H - GUI_FONT_H) / 2, status, GUI_TEXT_DIM,
-             GUI_TRANSPARENT);
+    gui_draw_text_aa(win, 8, y + (STATUS_H - ui_fh()) / 2, status,
+                     FONT_BODY, FONT_REGULAR, FONT_ROMAN, GUI_TEXT_DIM,
+                     GUI_TRANSPARENT);
     gui_pop_clip(win);
 }
 
@@ -699,8 +766,23 @@ static void set_status_default(void)
 static void draw_chrome(gui_window *win, gui_ui *ui, int *action)
 {
     int w = win->w, h = win->h;
+    int fh = ui_fh();
+    int ctl_h = ui_ctl_h();
+    int side_h = ui_small_ctl_h();
+    int tool_h = ui_tool_btn_h();
+    int bw_save = ui_button_w("Save", 64);
+    int bw_load = ui_button_w("Load", 64);
+    int bw_undo = ui_button_w("Undo", 72);
+    int bw_clear = ui_button_w("Clear", 60);
+    int clear_x = w - 8 - bw_clear;
+    int undo_x = clear_x - 6 - bw_undo;
+    int load_x = undo_x - 6 - bw_load;
+    int save_x = load_x - 6 - bw_save;
+    int label_w = gui_measure_text_aa("file", FONT_BODY, FONT_REGULAR,
+                                      FONT_ROMAN, 0);
+    int text_x = 46 + label_w - 32;     /* 46 px at the normal tier */
+    int name_w = save_x - text_x - 8;
     int y, i;
-    int name_w = w - 46 - 294;
     uint32_t slot0_col = 0;
     int has_talon_col;
     char hexstr[16];
@@ -711,18 +793,24 @@ static void draw_chrome(gui_window *win, gui_ui *ui, int *action)
     /* Top bar */
     gui_rect(win, 0, 0, w, TOP_H, GUI_PANEL);
     gui_rect(win, 0, TOP_H - 1, w, 1, GUI_BORDER);
-    gui_text(win, 8, (TOP_H - GUI_FONT_H) / 2, "file", GUI_TEXT_DIM,
-             GUI_TRANSPARENT);
-    if (gui_textbox(win, gui_mkrc(46, 7, name_w, 26), &namebox, ui))
+    gui_draw_text_aa(win, 8, (TOP_H - fh) / 2, "file",
+                     FONT_BODY, FONT_REGULAR, FONT_ROMAN, GUI_TEXT_DIM,
+                     GUI_TRANSPARENT);
+    if (gui_textbox(win, gui_mkrc(text_x, (TOP_H - ctl_h) / 2, name_w, ctl_h),
+                    &namebox, ui))
         *action = 1;
-    if (gui_button(win, gui_mkrc(w - 286, 7, 64, 26), "Save", ui))
+    if (gui_button(win, gui_mkrc(save_x, (TOP_H - ctl_h) / 2,
+                                 bw_save, ctl_h), "Save", ui))
         *action = 1;
-    if (gui_button(win, gui_mkrc(w - 216, 7, 64, 26), "Load", ui))
+    if (gui_button(win, gui_mkrc(load_x, (TOP_H - ctl_h) / 2,
+                                 bw_load, ctl_h), "Load", ui))
         *action = 2;
-    if (gui_button_ex(win, gui_mkrc(w - 146, 7, 72, 26), "Undo", ui,
+    if (gui_button_ex(win, gui_mkrc(undo_x, (TOP_H - ctl_h) / 2,
+                                    bw_undo, ctl_h), "Undo", ui,
                       undo_count > 0, 0))
         *action = 4;
-    if (gui_button(win, gui_mkrc(w - 68, 7, 60, 26), "Clear", ui))
+    if (gui_button(win, gui_mkrc(clear_x, (TOP_H - ctl_h) / 2,
+                                 bw_clear, ctl_h), "Clear", ui))
         *action = 3;
 
     /* Left tool sidebar */
@@ -730,82 +818,121 @@ static void draw_chrome(gui_window *win, gui_ui *ui, int *action)
     gui_rect(win, TOOL_W - 1, TOP_H, 1, h - TOP_H - STATUS_H, GUI_BORDER);
     gui_push_clip_xy(win, 0, TOP_H, TOOL_W - 1, h - TOP_H - STATUS_H);
 
-    /* Swatches */
+    /* Swatches: fixed-color wells, with wider scaled sidebars using the
+     * extra width to reduce the number of rows rather than to stretch art. */
     y = TOP_H + 8;
-    for (i = 0; i < 16; i++) {
-        int col = i % 4;
-        int row = i / 4;
-        gui_rc r = gui_mkrc(8 + col * 26, y + row * 24, 22, 20);
+    {
+        int cols = (TOOL_W - 10) / 26;
+        int rows;
 
-        gui_rect(win, r.x, r.y, r.w, r.h, swatches[i]);
-        gui_frame(win, r.x, r.y, r.w, r.h,
-                  swatches[i] == colour && tool != TOOL_ERASER ? GUI_ACCENT
-                                                               : GUI_BORDER);
-        if (swatches[i] == colour && tool != TOOL_ERASER)
-            gui_frame(win, r.x - 1, r.y - 1, r.w + 2, r.h + 2, GUI_ACCENT);
-        if (ui->up && gui_hit(r, ui->up_x, ui->up_y) &&
-            gui_hit(r, ui->down_x, ui->down_y)) {
-            colour = swatches[i];
-            if (tool == TOOL_ERASER)
-                tool = TOOL_PEN;
-            set_status_default();
+        if (cols < 4)
+            cols = 4;
+        rows = (15 + cols) / cols;
+        for (i = 0; i < 16; i++) {
+            int col = i % cols;
+            int row = i / cols;
+            gui_rc r = gui_mkrc(8 + col * 26, y + row * 24, 22, 20);
+
+            gui_rect(win, r.x, r.y, r.w, r.h, swatches[i]);
+            gui_frame(win, r.x, r.y, r.w, r.h,
+                      swatches[i] == colour && tool != TOOL_ERASER ? GUI_ACCENT
+                                                                   : GUI_BORDER);
+            if (swatches[i] == colour && tool != TOOL_ERASER)
+                gui_frame(win, r.x - 1, r.y - 1, r.w + 2, r.h + 2, GUI_ACCENT);
+            if (ui->up && gui_hit(r, ui->up_x, ui->up_y) &&
+                gui_hit(r, ui->down_x, ui->down_y)) {
+                colour = swatches[i];
+                if (tool == TOOL_ERASER)
+                    tool = TOOL_PEN;
+                set_status_default();
+            }
         }
+        y += rows * 24 + 8;
     }
 
     /* Active colour preview + Talon Hex buttons */
-    y += 4 * 24 + 8;
     snprintf(hexstr, sizeof(hexstr), "#%02X%02X%02X",
              GUI_RED(colour), GUI_GREEN(colour), GUI_BLUE(colour));
     gui_rect(win, 8, y, 22, 22, colour);
     gui_frame(win, 8, y, 22, 22, GUI_EDGE);
-    gui_text(win, 36, y + 3, hexstr, GUI_TEXT, GUI_TRANSPARENT);
+    gui_draw_text_aa(win, 36, y + (22 - fh) / 2, hexstr,
+                     FONT_BODY, FONT_REGULAR, FONT_ROMAN, GUI_TEXT,
+                     GUI_TRANSPARENT);
 
     y += 28;
-    if (gui_button(win, gui_mkrc(8, y, 100, 24), "Copy Hex", ui)) {
-        if (parcel_put(K_PARCEL_COLOR, "text/x-color", hexstr, hexstr, 7) >= 0)
-            snprintf(status, sizeof(status), "Copied %s to Talon", hexstr);
-        else
-            snprintf(status, sizeof(status), "Talon copy failed");
-    }
+    {
+        int bw_copy = ui_button_w("Copy Hex", 100);
+        int bw_pick = ui_button_w("Pick Talon", 100);
 
-    y += 28;
-    has_talon_col = talon_slot0_hex(&slot0_col);
-    if (gui_button_ex(win, gui_mkrc(8, y, 100, 24), "Pick Talon", ui,
-                      has_talon_col, 0)) {
-        colour = slot0_col;
-        if (tool == TOOL_ERASER)
-            tool = TOOL_PEN;
-        snprintf(status, sizeof(status), "Picked #%02X%02X%02X from Talon",
-                 GUI_RED(colour), GUI_GREEN(colour), GUI_BLUE(colour));
+        if (gui_button(win, gui_mkrc(8, y, bw_copy, side_h), "Copy Hex", ui)) {
+            if (parcel_put(K_PARCEL_COLOR, "text/x-color", hexstr, hexstr, 7) >= 0)
+                snprintf(status, sizeof(status), "Copied %s to Talon", hexstr);
+            else
+                snprintf(status, sizeof(status), "Talon copy failed");
+        }
+
+        y += side_h + 4;
+        has_talon_col = talon_slot0_hex(&slot0_col);
+        if (gui_button_ex(win, gui_mkrc(8, y, bw_pick, side_h), "Pick Talon", ui,
+                          has_talon_col, 0)) {
+            colour = slot0_col;
+            if (tool == TOOL_ERASER)
+                tool = TOOL_PEN;
+            snprintf(status, sizeof(status), "Picked #%02X%02X%02X from Talon",
+                     GUI_RED(colour), GUI_GREEN(colour), GUI_BLUE(colour));
+        }
     }
 
     /* Brush sizes */
-    y += 32;
-    gui_text(win, 10, y, "brush", GUI_TEXT_DIM, GUI_TRANSPARENT);
-    y += GUI_FONT_H + 3;
-    for (i = 0; i < 5; i++) {
-        char lab[8];
-        gui_rc r = gui_mkrc(8 + (i % 3) * 34, y + (i / 3) * 26, 30, 22);
-        snprintf(lab, sizeof(lab), "%d", brushes[i]);
-        if (gui_button_ex(win, r, lab, ui, 1, i == brush)) {
-            brush = i;
-            set_status_default();
+    y += side_h + 8;
+    gui_draw_text_aa(win, 10, y, "brush", FONT_BODY, FONT_REGULAR,
+                     FONT_ROMAN, GUI_TEXT_DIM, GUI_TRANSPARENT);
+    y += fh + 3;
+    {
+        int bw = gui_measure_text_aa("16", FONT_BODY, FONT_REGULAR,
+                                     FONT_ROMAN, 0) + 12;
+        int cols, rows, bh = tool_h;
+
+        if (bw < 30)
+            bw = 30;
+        cols = (TOOL_W - 16 + 4) / (bw + 4);
+        if (cols < 1)
+            cols = 1;
+        if (cols > 5)
+            cols = 5;
+        rows = (4 + cols) / cols;
+        for (i = 0; i < 5; i++) {
+            char lab[8];
+            gui_rc r = gui_mkrc(8 + (i % cols) * (bw + 4),
+                                y + (i / cols) * (bh + 4), bw, bh);
+            snprintf(lab, sizeof(lab), "%d", brushes[i]);
+            if (gui_button_ex(win, r, lab, ui, 1, i == brush)) {
+                brush = i;
+                set_status_default();
+            }
         }
+        y += rows * (bh + 4) + 8;
     }
 
     /* Tools */
-    y += 2 * 26 + 8;
-    gui_text(win, 10, y, "tools", GUI_TEXT_DIM, GUI_TRANSPARENT);
-    y += GUI_FONT_H + 3;
-    for (i = 0; i < TOOL_COUNT; i++) {
-        gui_rc r = gui_mkrc(8 + (i % 2) * 52, y + (i / 2) * 26, 48, 22);
-        if (gui_button_ex(win, r, tool_names[i], ui, 1, i == tool)) {
-            tool = i;
-            set_status_default();
+    gui_draw_text_aa(win, 10, y, "tools", FONT_BODY, FONT_REGULAR,
+                     FONT_ROMAN, GUI_TEXT_DIM, GUI_TRANSPARENT);
+    y += fh + 3;
+    {
+        int bw = ui_tool_button_w();
+        int rows = (TOOL_COUNT + 1) / 2;
+
+        for (i = 0; i < TOOL_COUNT; i++) {
+            gui_rc r = gui_mkrc(8 + (i % 2) * (bw + 2),
+                                y + (i / 2) * (tool_h + 4), bw, tool_h);
+            if (gui_button_ex(win, r, tool_names[i], ui, 1, i == tool)) {
+                tool = i;
+                set_status_default();
+            }
         }
+        y += rows * (tool_h + 4) + 6;
     }
 
-    y += ((TOOL_COUNT + 1) / 2) * 26 + 6;
     if (gui_checkbox(win, 10, y, "Filled", &shape_filled, ui))
         set_status_default();
 

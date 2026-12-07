@@ -256,3 +256,10 @@ void exit(int code)
     for (;;)
         ;   /* SYS_EXIT does not return */
 }
+
+void kestrel_wasm_abort(void)
+{
+    syscall(SYS_EXIT, 127, 0, 0, 0);
+    for (;;)
+        ;
+}

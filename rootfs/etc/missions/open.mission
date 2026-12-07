@@ -1,0 +1,11 @@
+# Kestrel mission manifest
+app: Open
+exec: /bin/open
+mission: Open files folders and links
+display: no
+fs.read: /bin /lib /etc /share /doc ~ /tmp
+fs.write: none
+net: none
+device: none
+ipc: slip pulse
+spawn: yes

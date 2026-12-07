@@ -8,7 +8,6 @@
 
 #define DEF_W 740
 #define DEF_H 540
-#define NAV_W 178
 
 enum settings_page {
     PAGE_APPEARANCE = 0,
@@ -44,6 +43,33 @@ static const struct preset_meta presets[4] = {
     { GUI_THEME_BOREALIS, "Borealis", "Polar Teal", 2,
       0x0A1A1FU, 0x0E2228U, 0x11282FU, 0xE6F7F7U, 0x7EB3BAU, 0x295663U },
 };
+
+/* Scale-aware layout metrics.  The constants in the original fixed layout
+ * were tuned for the normal 8x16 body/6x12 small faces; these formulas
+ * reproduce those exact values at FONT_UI_SCALE_NORMAL. */
+static int ui_bw(void) { return gui_ui_font_w(); }
+static int ui_bh(void) { return gui_ui_font_h(); }
+static int ui_sh(void)
+{
+    return font_get_ui(FONT_SMALL, FONT_REGULAR, FONT_ROMAN)->h;
+}
+static int ui_lh(void)
+{
+    return font_get_ui(FONT_LARGE, FONT_BOLD, FONT_ROMAN)->h;
+}
+static int nav_w(void)
+{
+    return 178 + (ui_bw() - 8) * 10;
+}
+static int ui_btn32_h(void) { return ui_bh() + 16; } /* 32 normally */
+static int ui_btn34_h(void) { return ui_bh() + 18; } /* 34 normally */
+static void draw_body_text(gui_window *win, int x, int y, const char *s,
+                           uint32_t fg)
+{
+    gui_draw_text_aa(win, x, y, s, FONT_BODY, FONT_REGULAR, FONT_ROMAN,
+                     fg, GUI_TRANSPARENT);
+}
+#define NAV_W nav_w()
 
 static int clicked(const gui_ui *ui, gui_rc r)
 {
@@ -85,7 +111,7 @@ static void section_title(gui_window *win, int y, const char *title,
 {
     gui_draw_text_aa(win, NAV_W + 24, y, title, FONT_LARGE, FONT_BOLD,
                      FONT_ROMAN, GUI_TEXT, GUI_TRANSPARENT);
-    gui_draw_text_aa(win, NAV_W + 24, y + 26, description, FONT_SMALL,
+    gui_draw_text_aa(win, NAV_W + 24, y + ui_lh() + 2, description, FONT_SMALL,
                      FONT_REGULAR, FONT_ROMAN, GUI_TEXT_DIM, GUI_TRANSPARENT);
 }
 
@@ -109,14 +135,16 @@ static void paint_nav(gui_window *win, gui_ui *ui, int *page, int talon_n)
                      FONT_ROMAN, GUI_TEXT, GUI_TRANSPARENT);
 
     for (int i = 0; i < 3; i++) {
-        gui_rc r = gui_mkrc(12, 74 + i * 46, NAV_W - 24, 38);
+        gui_rc r = gui_mkrc(12, 74 + i * (ui_bh() + 30),
+                            NAV_W - 24, ui_bh() + 22);
 
         if (gui_icon_button(win, r, icons[i], labels[i], ui, 1, i == *page))
             *page = i;
     }
 
     if (h >= 340) {
-        gui_rc sum = gui_mkrc(12, h - 134, NAV_W - 24, 86);
+        int sum_h = 86 + (ui_sh() - 12) * 2;
+        gui_rc sum = gui_mkrc(12, h - 48 - sum_h, NAV_W - 24, sum_h);
 
         gui_fill_round_rect(win, sum, 8, GUI_SUNKEN);
         gui_stroke_round_rect(win, sum, 8, 1, GUI_BORDER);
@@ -215,7 +243,7 @@ static void paint_preview(gui_window *win, const gui_settings *settings)
         gui_draw_text_aa(win, card_l.x + 12, card_l.y + 10, pm->name,
                          FONT_SMALL, FONT_BOLD, FONT_ROMAN, pm->text,
                          GUI_TRANSPARENT);
-        gui_draw_text_aa(win, card_l.x + 12, card_l.y + 26, pm->tag,
+        gui_draw_text_aa(win, card_l.x + 12, card_l.y + 10 + ui_sh() + 4, pm->tag,
                          FONT_SMALL, FONT_REGULAR, FONT_ROMAN, pm->dim,
                          GUI_TRANSPARENT);
         if (card_l.h >= 86) {
@@ -231,7 +259,8 @@ static void paint_preview(gui_window *win, const gui_settings *settings)
                          "Anti-aliased Avionics typography",
                          FONT_BODY, FONT_BOLD, FONT_ROMAN, pm->text,
                          GUI_TRANSPARENT);
-        gui_draw_text_aa(win, card_r.x + 14, card_r.y + 36,
+        gui_draw_text_aa(win, card_r.x + 14,
+                         card_r.y + 12 + ui_bh() + 8,
                          "Broadcasts live to compositor + all windows",
                          FONT_SMALL, FONT_REGULAR, FONT_ROMAN, pm->dim,
                          GUI_TRANSPARENT);
@@ -433,7 +462,7 @@ static void value_row(gui_window *win, int y, const char *label,
 {
     gui_draw_text_aa(win, NAV_W + 42, y, label, FONT_SMALL, FONT_BOLD,
                      FONT_ROMAN, GUI_TEXT_DIM, GUI_TRANSPARENT);
-    gui_text(win, NAV_W + 190, y - 2, value, GUI_TEXT, GUI_TRANSPARENT);
+    draw_body_text(win, NAV_W + 190, y - 2, value, GUI_TEXT);
 }
 
 static void paint_system(gui_window *win, gui_ui *ui, int talon_n,
@@ -522,28 +551,46 @@ static void paint_system(gui_window *win, gui_ui *ui, int talon_n,
              (uptime_ms() / 1000) % 60);
     value_row(win, 354, "Uptime", buf);
 
-    if (btn_y + 34 > win->h - 56)
-        btn_y = win->h - 90;
-    if (gui_icon_button(win, gui_mkrc(content_x, btn_y, 176, 34),
-                        GUI_ICON_MONITOR, "System Monitor", ui, 1, 0)) {
-        char *argv[] = { "/bin/sysmon", 0 };
-        spawn("/bin/sysmon", argv);
-    }
-    if (stat_("/bin/sight", &st) == 0 && !st.is_dir) {
-        if (gui_icon_button(win, gui_mkrc(content_x + 188, btn_y, 128, 34),
-                            GUI_ICON_SEARCH, "Sight", ui, 1, 0)) {
-            char *argv[] = { "/bin/sight", 0 };
-            spawn("/bin/sight", argv);
+    {
+        int btn_h = ui_btn34_h();
+        int bw_sys = gui_measure_text_aa("System Monitor", FONT_BODY,
+                                         FONT_REGULAR, FONT_ROMAN, 0) + 64;
+        int bw_sight = gui_measure_text_aa("Sight", FONT_BODY,
+                                           FONT_REGULAR, FONT_ROMAN, 0) + 64;
+        int bw_about = gui_measure_text_aa("About", FONT_BODY,
+                                           FONT_REGULAR, FONT_ROMAN, 0) + 64;
+        int x = content_x;
+        int have_sight = stat_("/bin/sight", &st) == 0 && !st.is_dir;
+
+        if (bw_sys < 176)
+            bw_sys = 176;
+        if (bw_sight < 128)
+            bw_sight = 128;
+        if (bw_about < (have_sight ? 124 : 134))
+            bw_about = have_sight ? 124 : 134;
+        if (btn_y + btn_h > win->h - 56)
+            btn_y = win->h - 56 - btn_h;
+        if (gui_icon_button(win, gui_mkrc(x, btn_y, bw_sys, btn_h),
+                            GUI_ICON_MONITOR, "System Monitor", ui, 1, 0)) {
+            char *argv[] = { "/bin/sysmon", 0 };
+            spawn("/bin/sysmon", argv);
         }
-        if (gui_icon_button(win, gui_mkrc(content_x + 328, btn_y, 124, 34),
+        x += bw_sys + 12;
+        if (have_sight) {
+            if (x + bw_sight <= content_x + content_w &&
+                gui_icon_button(win, gui_mkrc(x, btn_y, bw_sight, btn_h),
+                                GUI_ICON_SEARCH, "Sight", ui, 1, 0)) {
+                char *argv[] = { "/bin/sight", 0 };
+                spawn("/bin/sight", argv);
+            }
+            x += bw_sight + 12;
+        }
+        if (x + bw_about <= content_x + content_w &&
+            gui_icon_button(win, gui_mkrc(x, btn_y, bw_about, btn_h),
                             GUI_ICON_INFO, "About", ui, 1, 0)) {
             char *argv[] = { "/bin/about", 0 };
             spawn("/bin/about", argv);
         }
-    } else if (gui_icon_button(win, gui_mkrc(content_x + 188, btn_y, 134, 34),
-                               GUI_ICON_INFO, "About", ui, 1, 0)) {
-        char *argv[] = { "/bin/about", 0 };
-        spawn("/bin/about", argv);
     }
 }
 
@@ -557,7 +604,8 @@ static void paint(gui_window *win, gui_ui *ui, int *page,
 
     gui_clear(win, GUI_SURFACE);
     paint_nav(win, ui, page, talon_n);
-    gui_push_clip(win, gui_mkrc(NAV_W, 0, w - NAV_W, h - 52));
+    gui_push_clip(win, gui_mkrc(NAV_W, 0, w - NAV_W,
+                                    h - (ui_btn32_h() + 20)));
     if (*page == PAGE_APPEARANCE)
         paint_appearance(win, ui, settings, saved, status);
     else if (*page == PAGE_DESKTOP)
@@ -567,10 +615,15 @@ static void paint(gui_window *win, gui_ui *ui, int *page,
     gui_pop_clip(win);
 
     changed = memcmp(settings, saved, sizeof(*settings)) != 0;
-    gui_rect(win, NAV_W, h - 52, w - NAV_W, 52, GUI_PANEL);
-    gui_rect(win, NAV_W, h - 52, w - NAV_W, 1, GUI_EDGE);
-    gui_push_clip(win, gui_mkrc(NAV_W + 14, h - 52, w - NAV_W - 220, 52));
-    gui_draw_text_aa(win, NAV_W + 18, h - 32, status, FONT_SMALL,
+    gui_rect(win, NAV_W, h - (ui_btn32_h() + 20), w - NAV_W,
+             ui_btn32_h() + 20, GUI_PANEL);
+    gui_rect(win, NAV_W, h - (ui_btn32_h() + 20), w - NAV_W, 1, GUI_EDGE);
+    gui_push_clip(win, gui_mkrc(NAV_W + 14, h - (ui_btn32_h() + 20),
+                                w - NAV_W - 220, ui_btn32_h() + 20));
+    gui_draw_text_aa(win, NAV_W + 18,
+                     h - (ui_btn32_h() + 20) +
+                         ((ui_btn32_h() + 20 - ui_sh()) / 2),
+                     status, FONT_SMALL,
                      FONT_REGULAR, FONT_ROMAN,
                      changed ? GUI_WARN : GUI_TEXT_DIM, GUI_TRANSPARENT);
     gui_pop_clip(win);
@@ -652,12 +705,12 @@ int main(int argc, char **argv)
             int w = win->w, h = win->h;
             int changed = memcmp(&settings, &saved, sizeof(settings)) != 0;
 
-            if (gui_button_ex(win, gui_mkrc(w - 200, h - 42, 84, 32),
+            if (gui_button_ex(win, gui_mkrc(w - 200, h - ui_btn32_h() - 10, 84, ui_btn32_h()),
                               "Reset", &ui, changed, 0)) {
                 settings = saved;
                 snprintf(status, sizeof(status), "Unsaved changes reverted.");
             }
-            if (gui_button_ex(win, gui_mkrc(w - 106, h - 42, 88, 32),
+            if (gui_button_ex(win, gui_mkrc(w - 106, h - ui_btn32_h() - 10, 88, ui_btn32_h()),
                               "Apply", &ui, changed, changed)) {
                 if (settings.preset >= 0 && settings.preset < 4 &&
                     settings.preset != saved.preset &&

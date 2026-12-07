@@ -38,7 +38,8 @@ COMMANDS = {
                   "test-console-scroll", "test-dns", "test-hangar-host",
                   "test-usb-hid", "test-mission", "test-virtio", "test-play",
                   "test-libc-string", "test-kstring", "test-libz",
-                  "test-kcrypto"},
+                  "test-kcrypto", "test-slipstream", "test-wasm", "test-h2", "test-http-h2", "test-kxx",
+                  "test-wm-formation", "test-wm-scratchpad", "test-wm-bindings", "test-wm-rules", "test-wm-anim"},
     "fsck": {"fsck"},
     "e2e": {"test", "test-e1000", "test-kfs-boot-recovery", "test-kfs",
             "test-hangar"},
@@ -91,7 +92,7 @@ def native_commands(commands, out_dir):
     for cmd in commands:
         cmd = [str(arg).replace(out_dir + "/", "build/")
                .replace(build.ROOT + "/", "") for arg in cmd]
-        if not cmd or cmd[0] not in {"gcc", "ld", "ar", "nasm"}:
+        if not cmd or cmd[0] not in {"gcc", "g++", "ld", "ar", "nasm", "rustc"}:
             continue
         if cmd[0] == "nasm" and "elf64" not in cmd:
             continue
@@ -112,7 +113,8 @@ def main():
                         "--header", out_dir + "/config.h", "--mk",
                         out_dir + "/config.mk", "--quiet"])
         make_args = ["make", "--no-print-directory", "BUILD=" + out_dir,
-                     "CC=gcc", "LD=ld", "AR=ar", "NASM=nasm", "OBJCOPY=objcopy"]
+                     "CC=gcc", "LD=ld", "AR=ar", "NASM=nasm", "OBJCOPY=objcopy",
+                     "RUSTC=rustc", "CXX=g++"]
         database = command_output(make_args + ["-np", "all"])
         phony = set()
         for line in database.splitlines():
@@ -123,10 +125,10 @@ def main():
         ok &= compare("Python subcommands", set(COMMANDS), python_actions())
         dry_run = command_output(make_args + ["-Bn", "all"])
         make_commands = [shlex.split(line) for line in dry_run.replace("\\\n", " ").splitlines()
-                         if line.startswith(("gcc ", "ld ", "ar ", "nasm "))]
+                         if line.startswith(("gcc ", "g++ ", "ld ", "ar ", "nasm ", "rustc "))]
         recorded = []
-        tc = {"cc": "gcc", "ld": "ld", "ar": "ar", "nasm": "nasm",
-              "objcopy": "objcopy", "is_clang": False,
+        tc = {"cc": "gcc", "cxx": "g++", "ld": "ld", "ar": "ar", "nasm": "nasm",
+              "rustc": "rustc", "objcopy": "objcopy", "is_clang": False,
               "has_nowarn_rwx": "--no-warn-rwx-segments" in command_output(["ld", "--help"])}
         # Execute Python's real rule construction, replacing only effects/probes.
         with contextlib.ExitStack() as stack:

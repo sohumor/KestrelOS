@@ -27,6 +27,7 @@ Usage:
 import atexit
 import argparse
 import base64
+import hashlib
 import collections
 import http.client
 import http.server
@@ -44,6 +45,7 @@ import tempfile
 import threading
 import time
 import wave
+import zlib
 from unittest import mock
 
 def find_qemu():
@@ -78,6 +80,23 @@ def find_openssl():
             if os.path.isfile(cand):
                 return cand
     return None
+
+
+def find_nm():
+    env_nm = os.environ.get("NM")
+    if env_nm and os.path.isfile(env_nm):
+        return env_nm
+    for name in ("nm", "llvm-nm"):
+        p = shutil.which(name)
+        if p:
+            return p
+    if sys.platform == "win32":
+        for cand in (
+            r"C:\Program Files\LLVM\bin\llvm-nm.exe",
+        ):
+            if os.path.isfile(cand):
+                return cand
+    return "nm"
 
 
 QEMU_NICS = {
@@ -453,6 +472,15 @@ class Harness:
         # QEMU queues PS/2 packets in a small buffer; give the guest time
         # to drain each one so no movement is dropped.
         time.sleep(0.15)
+        self._monitor.setblocking(False)
+        try:
+            while self._monitor.recv(65536):
+                pass
+        except BlockingIOError:
+            pass
+        finally:
+            self._monitor.setblocking(True)
+            self._monitor.settimeout(10)
 
     def kill(self):
         if self._monitor is not None:
@@ -1899,6 +1927,894 @@ class BrowserFixtureServers:
             self.temp = None
 
 
+
+class WebSocketEchoServer:
+    """Small stdlib-only RFC 6455 echo endpoint used by browser-websocket.
+
+    The same TCP port serves a one-page HTTP fixture at / and the WebSocket
+    endpoint at /ws. The page uses location.host, so no port-dependent guest
+    files or edits to the controlled HTTP fixture are needed.
+    """
+
+    GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    MARKER = "WS-E2E-ECHO-7F3A-OK"
+
+    def __init__(self, secure=False, cert=None, key=None):
+        bind_host = "127.0.0.1" if sys.platform == "win32" else "0.0.0.0"
+        self.secure = secure
+        self.cert = cert
+        self.key = key
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind((bind_host, 0))
+        self.sock.listen(8)
+        self.sock.settimeout(0.5)
+        self.port = self.sock.getsockname()[1]
+        self.stop = threading.Event()
+        self.lock = threading.Lock()
+        self.clients = []
+        self.threads = []
+        self.handshakes = 0
+        self.messages = []
+        self.close_payloads = []
+        self.errors = []
+        self.accept_thread = None
+
+    @staticmethod
+    def _exact(conn, n):
+        out = bytearray()
+        while len(out) < n:
+            part = conn.recv(n - len(out))
+            if not part:
+                raise EOFError("peer closed during WebSocket frame")
+            out += part
+        return bytes(out)
+
+    def _record_error(self, text):
+        with self.lock:
+            self.errors.append(text)
+
+    def _frame(self, opcode, payload):
+        n = len(payload)
+        if n < 126:
+            header = bytes((0x80 | opcode, n))
+        elif n < 65536:
+            header = bytes((0x80 | opcode, 126)) + n.to_bytes(2, "big")
+        else:
+            header = bytes((0x80 | opcode, 127)) + n.to_bytes(8, "big")
+        return header + payload
+
+    def _read_frame(self, conn):
+        head = self._exact(conn, 2)
+        fin = bool(head[0] & 0x80)
+        opcode = head[0] & 15
+        masked = bool(head[1] & 0x80)
+        n = head[1] & 0x7f
+        if n == 126:
+            n = int.from_bytes(self._exact(conn, 2), "big")
+        elif n == 127:
+            n = int.from_bytes(self._exact(conn, 8), "big")
+        if n > 65536:
+            raise ValueError("WebSocket test frame too large")
+        mask = self._exact(conn, 4) if masked else b""
+        payload = bytearray(self._exact(conn, n))
+        if masked:
+            for i in range(n):
+                payload[i] ^= mask[i & 3]
+        return fin, opcode, bytes(payload), masked
+
+    def _serve_websocket(self, conn, headers):
+        key = headers.get("sec-websocket-key", "")
+        if not key:
+            raise ValueError("missing Sec-WebSocket-Key")
+        accept = base64.b64encode(
+            hashlib.sha1((key + self.GUID).encode("ascii")).digest())
+        response = (
+            b"HTTP/1.1 101 Switching Protocols\r\n"
+            b"Upgrade: websocket\r\n"
+            b"Connection: Upgrade\r\n"
+            b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n")
+        conn.sendall(response)
+        with self.lock:
+            self.handshakes += 1
+        while not self.stop.is_set():
+            fin, opcode, payload, masked = self._read_frame(conn)
+            if not masked:
+                raise ValueError("client frame was not masked")
+            if opcode in (1, 2):
+                with self.lock:
+                    self.messages.append(payload)
+                conn.sendall(self._frame(opcode, payload))
+            elif opcode == 8:
+                with self.lock:
+                    self.close_payloads.append(payload)
+                conn.sendall(self._frame(8, payload))
+                return
+            elif opcode == 9:
+                conn.sendall(self._frame(10, payload))
+            elif opcode == 10:
+                continue
+            elif not fin:
+                raise ValueError("test echo server does not expect fragments")
+            else:
+                raise ValueError("unsupported WebSocket opcode %d" % opcode)
+
+    def _http_page(self):
+        marker = self.MARKER
+        html = """<!doctype html><html><head><title>ws fixture</title></head>
+<body><h1>WS-FIXTURE-START</h1><script>
+var out=document.createElement('p');
+out.id='wsout';
+out.textContent='WS-PENDING';
+document.body.appendChild(out);
+var ws=new WebSocket('%(scheme)s://'+location.host+'/ws');
+ws.onopen=function(){ws.send('%(marker)s');};
+ws.onmessage=function(ev){
+ if(ev.data==='%(marker)s'){
+  out.textContent='%(marker)s';
+  setTimeout(function(){ws.close(1000,'done');},250);
+ }else{
+  out.textContent='WS-E2E-BAD-ECHO';
+ }
+};
+ws.onclose=function(ev){
+ out.textContent=out.textContent+' WS-CLOSE-'+ev.code+'-'+ev.reason+'-'+ev.wasClean;
+};
+ws.onerror=function(){out.textContent='WS-E2E-ERROR';};
+</script></body></html>""" % {
+            "marker": marker,
+            "scheme": "wss" if self.secure else "ws",
+        }
+        body = html.encode("ascii")
+        return (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: text/html; charset=us-ascii\r\n"
+            b"Content-Length: " + str(len(body)).encode("ascii") + b"\r\n"
+            b"Connection: close\r\n\r\n" + body)
+
+    def _client(self, conn, addr):
+        del addr
+        try:
+            conn.settimeout(5)
+            data = bytearray()
+            while b"\r\n\r\n" not in data and len(data) < 16384:
+                part = conn.recv(1024)
+                if not part:
+                    return
+                data += part
+            if b"\r\n\r\n" not in data:
+                return
+            head = bytes(data).split(b"\r\n\r\n", 1)[0].decode("latin1")
+            lines = head.split("\r\n")
+            headers = {}
+            for line in lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+            if "websocket" in headers.get("upgrade", "").lower():
+                self._serve_websocket(conn, headers)
+            else:
+                conn.sendall(self._http_page())
+        except (EOFError, OSError, ValueError) as e:
+            if not self.stop.is_set():
+                self._record_error(str(e))
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _accept_loop(self):
+        while not self.stop.is_set():
+            try:
+                conn, addr = self.sock.accept()
+            except socket.timeout:
+                continue
+            except OSError as e:
+                if not self.stop.is_set():
+                    self._record_error("accept/TLS: %s" % e)
+                    continue
+                return
+            with self.lock:
+                self.clients.append(conn)
+            thread = threading.Thread(target=self._client,
+                                      args=(conn, addr), daemon=True)
+            thread.start()
+            self.threads.append(thread)
+
+    def start(self):
+        if self.secure:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.minimum_version = ssl.TLSVersion.TLSv1_3
+            context.maximum_version = ssl.TLSVersion.TLSv1_3
+            context.load_cert_chain(self.cert, self.key)
+            self.sock = context.wrap_socket(self.sock, server_side=True)
+        self.accept_thread = threading.Thread(target=self._accept_loop,
+                                              daemon=True)
+        self.accept_thread.start()
+        return self
+
+    def close(self):
+        self.stop.set()
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+        if self.accept_thread:
+            self.accept_thread.join(timeout=2)
+        with self.lock:
+            clients = list(self.clients)
+        for conn in clients:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        for thread in self.threads:
+            thread.join(timeout=1)
+
+
+def t_browser_websocket(h):
+    """Real browser WebSocket open/send/echo/close against an RFC 6455 peer."""
+    server = WebSocketEchoServer().start()
+    end = "BROWSER-WS-END"
+    try:
+        url = "http://%s:%d/" % (QEMU_HOST, server.port)
+        h.send("/bin/browser -t %s; echo BROWSER-WS-STATUS-$?; echo %s"
+               % (url, end))
+        block = h.capture_until(r"\n%s\n" % end, timeout=NET_TIMEOUT,
+                                regex=True)
+        print("  websocket transcript markers: %r" %
+              [line for line in block.splitlines() if "WS-" in line][-8:])
+        if WebSocketEchoServer.MARKER not in block:
+            raise TimeoutError("WebSocket echo success marker was absent")
+        if "WS-CLOSE-1000-done-true" not in block:
+            raise TimeoutError("clean WebSocket close metadata was absent")
+        statuses = re.findall(r"(?m)^BROWSER-WS-STATUS-(-?\d+)$", block)
+        if statuses != ["0"]:
+            raise TimeoutError("browser websocket status was %r" % statuses)
+        want = WebSocketEchoServer.MARKER.encode("ascii")
+        if server.handshakes != 1:
+            raise TimeoutError("websocket handshake count was %d"
+                               % server.handshakes)
+        if want not in server.messages:
+            raise TimeoutError("echo server did not receive masked text %r"
+                               % server.messages)
+        if not server.close_payloads:
+            raise TimeoutError("echo server did not receive a close frame")
+        if server.close_payloads[0][:2] != (1000).to_bytes(2, "big"):
+            raise TimeoutError("close code payload was %r"
+                               % server.close_payloads[0])
+        if server.errors:
+            raise TimeoutError("websocket echo server errors: %r"
+                               % server.errors)
+    finally:
+        server.close()
+    wait_prompt(h, timeout=NET_TIMEOUT)
+
+
+def _run_openssl(cmd, what):
+    made = subprocess.run(cmd, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True)
+    if made.returncode != 0:
+        raise RuntimeError("cannot generate %s: %s" %
+                           (what, made.stderr.strip()))
+
+
+def make_wss_certificates(tempdir):
+    """Create a tiny CA and a server certificate for QEMU's host address."""
+    openssl = find_openssl()
+    if not openssl:
+        raise RuntimeError("openssl is required for browser wss E2E")
+    ca_cert = os.path.join(tempdir, "wss-ca.pem")
+    ca_key = os.path.join(tempdir, "wss-ca-key.pem")
+    cert = os.path.join(tempdir, "wss-server.pem")
+    key = os.path.join(tempdir, "wss-server-key.pem")
+    csr = os.path.join(tempdir, "wss-server.csr")
+    ext = os.path.join(tempdir, "wss-server.ext")
+    # QEMU's RTC can trail host wall-clock time by a few seconds.  Backdate
+    # the disposable chain so certificate generation and guest validation do
+    # not race at the notBefore boundary.
+    not_before = time.strftime("%Y%m%d%H%M%SZ",
+                               time.gmtime(time.time() - 3600))
+    _run_openssl([
+        openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+        "-sha256", "-days", "2", "-not_before", not_before,
+        "-set_serial", "101",
+        "-subj", "/CN=KestrelOS WSS Test CA",
+        "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
+        "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+        "-keyout", ca_key, "-out", ca_cert,
+    ], "wss test CA")
+    _run_openssl([
+        openssl, "req", "-newkey", "rsa:2048", "-nodes",
+        "-subj", "/CN=%s" % QEMU_HOST,
+        "-keyout", key, "-out", csr,
+    ], "wss server CSR")
+    with open(ext, "w", encoding="ascii") as f:
+        f.write("subjectAltName=IP:%s\n" % QEMU_HOST)
+        f.write("basicConstraints=critical,CA:FALSE\n")
+        f.write("keyUsage=critical,digitalSignature,keyEncipherment\n")
+        f.write("extendedKeyUsage=serverAuth\n")
+    _run_openssl([
+        openssl, "x509", "-req", "-in", csr, "-CA", ca_cert,
+        "-CAkey", ca_key, "-CAcreateserial", "-days", "2",
+        "-not_before", not_before, "-sha256",
+        "-extfile", ext, "-out", cert,
+    ], "wss server certificate")
+    with open(ca_cert, "r", encoding="ascii") as f:
+        ca_pem = f.read()
+    return ca_pem, cert, key
+
+
+def install_guest_roots(h, pem):
+    """Install a test CA into this disposable guest boot's extra roots file."""
+    h.send("mkdir /etc/ssl")
+    wait_prompt(h, timeout=NET_TIMEOUT)
+    h.send("writefile /etc/ssl/roots.pem")
+    h.expect("writefile: type text, finish with ctrl-D\n", timeout=NET_TIMEOUT)
+    if not pem.endswith("\n"):
+        pem += "\n"
+    h.send_raw(pem + "\x04")
+    h.expect("wrote %d bytes" % len(pem), timeout=NET_TIMEOUT)
+    wait_prompt(h, timeout=NET_TIMEOUT)
+
+
+def t_browser_wss(h):
+    """Trusted TLS 1.3 page plus wss:// echo against an RFC 6455 peer."""
+    temp = tempfile.TemporaryDirectory(prefix="kestrel-wss-e2e-")
+    server = None
+    end = "BROWSER-WSS-END"
+    try:
+        ca_pem, cert, key = make_wss_certificates(temp.name)
+        server = WebSocketEchoServer(True, cert, key).start()
+        install_guest_roots(h, ca_pem)
+        url = "https://%s:%d/" % (QEMU_HOST, server.port)
+        h.send("/bin/browser -t %s; echo BROWSER-WSS-STATUS-$?; echo %s"
+               % (url, end))
+        block = h.capture_until(r"\n%s\n" % end, timeout=NET_TIMEOUT,
+                                regex=True)
+        print("  wss transcript markers: %r" %
+              [line for line in block.splitlines() if "WS-" in line][-8:])
+        if WebSocketEchoServer.MARKER not in block:
+            raise TimeoutError("wss echo success marker was absent "
+                               "(handshakes=%d errors=%r)" %
+                               (server.handshakes, server.errors))
+        if "WS-CLOSE-1000-done-true" not in block:
+            raise TimeoutError("clean wss close metadata was absent")
+        statuses = re.findall(r"(?m)^BROWSER-WSS-STATUS-(-?\d+)$", block)
+        if statuses != ["0"]:
+            raise TimeoutError("browser wss status was %r" % statuses)
+        want = WebSocketEchoServer.MARKER.encode("ascii")
+        if server.handshakes != 1:
+            raise TimeoutError("wss handshake count was %d"
+                               % server.handshakes)
+        if want not in server.messages:
+            raise TimeoutError("wss echo server did not receive masked text %r"
+                               % server.messages)
+        if not server.close_payloads:
+            raise TimeoutError("wss echo server did not receive a close frame")
+        if server.close_payloads[0][:2] != (1000).to_bytes(2, "big"):
+            raise TimeoutError("wss close code payload was %r"
+                               % server.close_payloads[0])
+        if server.errors:
+            raise TimeoutError("wss echo server errors: %r" % server.errors)
+    finally:
+        if server:
+            server.close()
+        temp.cleanup()
+    wait_prompt(h, timeout=NET_TIMEOUT)
+
+
+# ---- minimal HTTP/2 fixture ------------------------------------------------
+# The browser multiplexing proof needs a server that can observe frame arrival
+# order.  Python's stdlib HTTP server is HTTP/1.x-only, so this is a small,
+# deliberately narrow HTTP/2 endpoint: enough SETTINGS/HEADERS/DATA handling
+# for simple GETs, plus a non-Huffman HPACK decoder for the deterministic
+# encoder used by libweb.  It is a test fixture, not a general server.
+
+_HPACK_STATIC = [
+    None,
+    (":authority", None), (":method", "GET"), (":method", "POST"),
+    (":path", "/"), (":path", "/index.html"), (":scheme", "http"),
+    (":scheme", "https"), (":status", "200"), (":status", "204"),
+    (":status", "206"), (":status", "304"), (":status", "400"),
+    (":status", "404"), (":status", "500"), ("accept-charset", None),
+    ("accept-encoding", "gzip, deflate"), ("accept-language", None),
+    ("accept-ranges", None), ("accept", None),
+    ("access-control-allow-origin", None), ("age", None), ("allow", None),
+    ("authorization", None), ("cache-control", None),
+    ("content-disposition", None), ("content-encoding", None),
+    ("content-language", None), ("content-length", None),
+    ("content-location", None), ("content-range", None),
+    ("content-type", None), ("cookie", None), ("date", None),
+    ("etag", None), ("expect", None), ("expires", None), ("from", None),
+    ("host", None), ("if-match", None), ("if-modified-since", None),
+    ("if-none-match", None), ("if-range", None),
+    ("if-unmodified-since", None), ("last-modified", None), ("link", None),
+    ("location", None), ("max-forwards", None), ("proxy-authenticate", None),
+    ("proxy-authorization", None), ("range", None), ("referer", None),
+    ("refresh", None), ("retry-after", None), ("server", None),
+    ("set-cookie", None), ("strict-transport-security", None),
+    ("transfer-encoding", None), ("user-agent", None), ("vary", None),
+    ("via", None), ("www-authenticate", None),
+]
+
+
+def _hpack_int(buf, pos, prefix):
+    limit = (1 << prefix) - 1
+    value = buf[pos] & limit
+    pos += 1
+    if value < limit:
+        return value, pos
+    shift = 0
+    while pos < len(buf):
+        byte = buf[pos]
+        pos += 1
+        value += (byte & 0x7f) << shift
+        shift += 7
+        if not (byte & 0x80):
+            return value, pos
+    raise ValueError("truncated HPACK integer")
+
+
+def _hpack_string(buf, pos):
+    huffman = bool(buf[pos] & 0x80)
+    length, pos = _hpack_int(buf, pos, 7)
+    if pos + length > len(buf):
+        raise ValueError("truncated HPACK string")
+    raw = buf[pos:pos + length]
+    pos += length
+    if huffman:
+        # kestrel_h2's encoder deliberately emits plain strings (see
+        # rust/kestrel_h2/src/hpack.rs); no Huffman decoder is needed here.
+        raise ValueError("unexpected Huffman HPACK string")
+    return raw.decode("latin-1"), pos
+
+
+def _hpack_lookup(index, dynamic):
+    if 0 < index < len(_HPACK_STATIC):
+        return _HPACK_STATIC[index]
+    dyn = index - len(_HPACK_STATIC)
+    if 0 <= dyn < len(dynamic):
+        return dynamic[dyn]
+    raise ValueError("bad HPACK index %d" % index)
+
+
+def _hpack_decode(block):
+    headers = []
+    dynamic = []
+    pos = 0
+    while pos < len(block):
+        byte = block[pos]
+        if byte & 0x80:
+            index, pos = _hpack_int(block, pos, 7)
+            name, value = _hpack_lookup(index, dynamic)
+            headers.append((name, value or ""))
+        elif byte & 0x40:
+            index, pos = _hpack_int(block, pos, 6)
+            if index:
+                name, _ = _hpack_lookup(index, dynamic)
+            else:
+                name, pos = _hpack_string(block, pos)
+            value, pos = _hpack_string(block, pos)
+            headers.append((name, value))
+            dynamic.insert(0, (name, value))
+        elif byte & 0x20:
+            _, pos = _hpack_int(block, pos, 5)
+        else:
+            index, pos = _hpack_int(block, pos, 4)
+            if index:
+                name, _ = _hpack_lookup(index, dynamic)
+            else:
+                name, pos = _hpack_string(block, pos)
+            value, pos = _hpack_string(block, pos)
+            headers.append((name, value))
+    return headers
+
+
+def _hpack_put_int(out, high, prefix, value):
+    limit = (1 << prefix) - 1
+    if value < limit:
+        out.append(high | value)
+        return
+    out.append(high | limit)
+    value -= limit
+    while value >= 0x80:
+        out.append((value & 0x7f) | 0x80)
+        value >>= 7
+    out.append(value)
+
+
+def _hpack_put_string(out, value):
+    raw = value.encode("latin-1")
+    _hpack_put_int(out, 0, 7, len(raw))
+    out.extend(raw)
+
+
+def _hpack_response_block(content_type):
+    out = bytearray()
+    _hpack_put_int(out, 0x80, 7, 8)          # :status: 200
+    for name_index, value in ((31, content_type), (24, "no-store")):
+        _hpack_put_int(out, 0, 4, name_index)  # literal without indexing
+        _hpack_put_string(out, value)
+    return bytes(out)
+
+
+def _h2_frame(frame_type, flags, stream_id, payload):
+    length = len(payload)
+    return (bytes(((length >> 16) & 0xff, (length >> 8) & 0xff,
+                   length & 0xff, frame_type, flags,
+                   (stream_id >> 24) & 0x7f, (stream_id >> 16) & 0xff,
+                   (stream_id >> 8) & 0xff, stream_id & 0xff)) + payload)
+
+
+class _H2ConnState:
+    def __init__(self):
+        self.send_lock = threading.Lock()
+        self.pending = {}
+        self.header_blocks = {}
+        self.flushed_groups = set()
+        self.timers_started = set()
+
+
+class H2MultiplexServer:
+    """Tiny trusted HTTPS/h2 endpoint with per-wave subresource barriers."""
+
+    HEAD_SUBRESOURCES = ("/mux.css", "/mux2.css", "/mux-a.js", "/mux-b.js")
+    IMPORT_SUBRESOURCES = ("/mux-import-a.css", "/mux-import-b.css",
+                           "/mux-import-c.css")
+    IMPORT_LEAF_SUBRESOURCES = ("/mux-leaf-a.css", "/mux-leaf-b.css",
+                                "/mux-leaf-c.css")
+    CSS_IMAGE_SUBRESOURCES = ("/mux-bg.png",)
+    IMAGE_SUBRESOURCES = ("/mux-red.png", "/mux-blue.png") + \
+        CSS_IMAGE_SUBRESOURCES
+    HIDDEN_SUBRESOURCES = ("/mux-hidden.png",)
+    SUBRESOURCES = HEAD_SUBRESOURCES + IMPORT_SUBRESOURCES + \
+        IMPORT_LEAF_SUBRESOURCES + IMAGE_SUBRESOURCES
+    BARRIER_SECONDS = 1.5
+
+    def __init__(self, cert, key):
+        self.cert = cert
+        self.key = key
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        bind_host = "127.0.0.1" if sys.platform == "win32" else "0.0.0.0"
+        self.sock.bind((bind_host, 0))
+        self.sock.listen(8)
+        self.port = self.sock.getsockname()[1]
+        self.stop = threading.Event()
+        self.lock = threading.Lock()
+        self.connections = 0
+        self.request_log = []
+        self.response_log = []
+        self.errors = []
+        self.threads = []
+        self.accept_thread = None
+
+    @staticmethod
+    def _png_pixel(rgb):
+        def chunk(kind, payload):
+            crc = zlib.crc32(kind + payload) & 0xffffffff
+            return (struct.pack(">I", len(payload)) + kind + payload +
+                    struct.pack(">I", crc))
+
+        ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+        raw = b"\x00" + bytes(rgb)
+        return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) +
+                chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+    @classmethod
+    def _barrier_group(cls, path):
+        if path in cls.HEAD_SUBRESOURCES:
+            return "head"
+        if path in cls.IMPORT_SUBRESOURCES:
+            return "imports"
+        if path in cls.IMPORT_LEAF_SUBRESOURCES:
+            return "import-leaves"
+        if path in cls.IMAGE_SUBRESOURCES:
+            return "images"
+        return None
+
+    @classmethod
+    def _group_paths(cls, group):
+        if group == "head":
+            return cls.HEAD_SUBRESOURCES
+        if group == "imports":
+            return cls.IMPORT_SUBRESOURCES
+        if group == "import-leaves":
+            return cls.IMPORT_LEAF_SUBRESOURCES
+        return cls.IMAGE_SUBRESOURCES
+
+    @classmethod
+    def _body(cls, path):
+        if path == "/":
+            return ("text/html", (
+                "<!doctype html><html><head><title>h2 multiplex fixture</title>"
+                "<link rel=stylesheet href=/mux.css>"
+                "<link rel=stylesheet href=/mux2.css>"
+                "<script src=/mux-a.js></script>"
+                "<script src=/mux-b.js></script>"
+                "</head><body><h1>H2-MUX-PAGE</h1>"
+                "<p id=order>MUX-ORDER-UNRUN</p>"
+                "<p id=cssproof style='display:none'>MUX-CSS-HIDDEN</p>"
+                "<img src=/mux-red.png width=1 height=1 alt=red>"
+                "<img src=/mux-blue.png width=1 height=1 alt=blue>"
+                "<img src=/mux-hidden.png hidden alt=hidden>"
+                "</body></html>").encode("ascii"))
+        if path == "/mux.css":
+            return ("text/css", (
+                "@import url(\"/mux-import-a.css\");"
+                "@import url(\"/mux-import-b.css\");"
+                ).encode("ascii"))
+        if path == "/mux2.css":
+            return ("text/css", (
+                "@import url(\"/mux-import-c.css\");"
+                ).encode("ascii"))
+        if path == "/mux-import-a.css":
+            return ("text/css", (
+                "@import url(\"/mux-leaf-a.css\");"
+                "#cssproof{padding-left:0}"
+                ).encode("ascii"))
+        if path == "/mux-import-b.css":
+            return ("text/css", (
+                "@import url(\"/mux-leaf-b.css\");"
+                ).encode("ascii"))
+        if path == "/mux-import-c.css":
+            return ("text/css", (
+                "@import url(\"/mux-leaf-c.css\");"
+                ).encode("ascii"))
+        if path == "/mux-leaf-a.css":
+            return ("text/css", b"#cssproof{display:none!important}")
+        if path == "/mux-leaf-b.css":
+            return ("text/css", (
+                "#cssproof{display:block!important;"
+                "background-image:url(\"/mux-bg.png\")}"
+                ).encode("ascii"))
+        if path == "/mux-leaf-c.css":
+            return ("text/css", b"h1{text-transform:none}")
+        if path == "/mux-a.js":
+            return ("text/javascript", (
+                "document.getElementById('order').textContent='MUX-ORDER-A';"
+                ).encode("ascii"))
+        if path == "/mux-b.js":
+            return ("text/javascript", (
+                "var o=document.getElementById('order');"
+                "var c=document.getElementById('cssproof');"
+                "o.textContent=(o.textContent==='MUX-ORDER-A'&&"
+                "getComputedStyle(c).display==='block')?"
+                "'MUX-ORDER-AB-CSS-OK':'MUX-ORDER-BAD';"
+                ).encode("ascii"))
+        if path == "/mux-red.png":
+            return ("image/png", cls._png_pixel((255, 0, 0)))
+        if path == "/mux-blue.png":
+            return ("image/png", cls._png_pixel((0, 0, 255)))
+        if path == "/mux-bg.png":
+            return ("image/png", cls._png_pixel((255, 255, 0)))
+        if path == "/mux-hidden.png":
+            return ("image/png", cls._png_pixel((0, 255, 0)))
+        return ("text/plain", b"not found")
+
+    def _record_error(self, text):
+        with self.lock:
+            if len(self.errors) < 8:
+                self.errors.append(text)
+
+    @staticmethod
+    def _read_exact(conn, count):
+        out = bytearray()
+        while len(out) < count:
+            chunk = conn.recv(count - len(out))
+            if not chunk:
+                raise EOFError("connection closed")
+            out.extend(chunk)
+        return bytes(out)
+
+    def _send_response(self, state, conn, stream_id, path, status=200):
+        content_type, body = self._body(path)
+        block = _hpack_response_block(content_type)
+        headers = _h2_frame(1, 0x04, stream_id, block)
+        data = _h2_frame(0, 0x01, stream_id, body)
+        with state.send_lock:
+            conn.sendall(headers + data)
+        if path in self.SUBRESOURCES:
+            with self.lock:
+                self.response_log.append((path, time.monotonic(), stream_id))
+
+    def _flush_barrier(self, state, conn, group, complete):
+        paths = self._group_paths(group)
+        with self.lock:
+            if group in state.flushed_groups:
+                return
+            state.flushed_groups.add(group)
+            pending = [(wanted, stream_id)
+                       for wanted, stream_id in state.pending.items()
+                       if wanted in paths]
+        # Complete responses in an order different from discovery order.  The
+        # browser may consume bytes as they finish, but CSS cascade order and
+        # classic script execution must remain independent of network order.
+        orders = {
+            "head": ["/mux-b.js", "/mux2.css", "/mux.css", "/mux-a.js"],
+            "imports": ["/mux-import-c.css", "/mux-import-b.css",
+                        "/mux-import-a.css"],
+            "import-leaves": ["/mux-leaf-c.css", "/mux-leaf-b.css",
+                              "/mux-leaf-a.css"],
+            "images": ["/mux-bg.png", "/mux-blue.png", "/mux-red.png"],
+        }
+        for path in orders.get(group, paths):
+            for wanted, stream_id in pending:
+                if wanted == path:
+                    self._send_response(state, conn, stream_id, path)
+        with self.lock:
+            self.request_log.append(("barrier-%s-complete" % group if complete
+                                     else "barrier-%s-timeout" % group,
+                                     time.monotonic(), 0))
+
+    def _request(self, state, conn, stream_id, path):
+        now = time.monotonic()
+        group = self._barrier_group(path)
+        flush = False
+        send_now = False
+        start_timer = False
+        with self.lock:
+            self.request_log.append((path, now, stream_id))
+            if group:
+                # Once a wave barrier has opened (complete or timed out),
+                # later requests flow normally.  This also lets a serialized
+                # client finish instead of deadlocking; the timing proof still
+                # fails it because its first response preceded the later
+                # request HEADERS.
+                if group in state.flushed_groups:
+                    send_now = True
+                else:
+                    paths = self._group_paths(group)
+                    state.pending[path] = stream_id
+                    arrived = sum(1 for wanted in state.pending
+                                  if wanted in paths)
+                    if arrived >= len(paths):
+                        flush = True
+                    elif group not in state.timers_started:
+                        state.timers_started.add(group)
+                        start_timer = True
+            else:
+                send_now = True
+        if flush:
+            self._flush_barrier(state, conn, group, True)
+        elif send_now:
+            self._send_response(state, conn, stream_id, path)
+        if start_timer:
+            timer = threading.Timer(
+                self.BARRIER_SECONDS,
+                lambda: self._flush_barrier(state, conn, group, False))
+            timer.daemon = True
+            timer.start()
+
+    def _client(self, conn, addr):
+        del addr
+        state = _H2ConnState()
+        try:
+            conn.settimeout(8)
+            conn.do_handshake()
+            if conn.selected_alpn_protocol() != "h2":
+                raise ValueError("ALPN selected %r" %
+                                 (conn.selected_alpn_protocol(),))
+            with self.lock:
+                self.connections += 1
+            conn.sendall(_h2_frame(4, 0, 0, b""))
+            preface = self._read_exact(conn, 24)
+            if preface != b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n":
+                raise ValueError("bad HTTP/2 client preface")
+            while not self.stop.is_set():
+                head = self._read_exact(conn, 9)
+                length = (head[0] << 16) | (head[1] << 8) | head[2]
+                frame_type, flags = head[3], head[4]
+                stream_id = ((head[5] & 0x7f) << 24) | (head[6] << 16) | \
+                            (head[7] << 8) | head[8]
+                payload = self._read_exact(conn, length) if length else b""
+                if frame_type == 4:                    # SETTINGS
+                    if not (flags & 1):
+                        conn.sendall(_h2_frame(4, 1, 0, b""))
+                elif frame_type == 6 and len(payload) == 8:  # PING
+                    if not (flags & 1):
+                        conn.sendall(_h2_frame(6, 1, 0, payload))
+                elif frame_type in (1, 9) and stream_id:
+                    block = state.header_blocks.setdefault(
+                        stream_id, bytearray())
+                    block.extend(payload)
+                    if frame_type == 1 and not (flags & 0x04):
+                        continue
+                    headers = _hpack_decode(bytes(block))
+                    state.header_blocks.pop(stream_id, None)
+                    path = "/"
+                    for name, value in headers:
+                        if name == ":path":
+                            path = value
+                            break
+                    self._request(state, conn, stream_id, path)
+                elif frame_type == 3:
+                    state.pending = {k: v for k, v in state.pending.items()
+                                     if v != stream_id}
+        except (EOFError, OSError, ValueError, ssl.SSLError) as exc:
+            if not self.stop.is_set():
+                text = str(exc)
+                if "EOFError" not in text and "connection closed" not in text:
+                    self._record_error(text)
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _accept_loop(self):
+        while not self.stop.is_set():
+            try:
+                conn, addr = self.sock.accept()
+            except OSError:
+                break
+            thread = threading.Thread(target=self._client,
+                                      args=(conn, addr), daemon=True)
+            thread.start()
+            self.threads.append(thread)
+
+    def start(self):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
+        context.maximum_version = ssl.TLSVersion.TLSv1_3
+        context.set_alpn_protocols(["h2"])
+        context.load_cert_chain(self.cert, self.key)
+        self.sock = context.wrap_socket(self.sock, server_side=True)
+        self.accept_thread = threading.Thread(target=self._accept_loop,
+                                              daemon=True)
+        self.accept_thread.start()
+        return self
+
+    def close(self):
+        self.stop.set()
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+        if self.accept_thread:
+            self.accept_thread.join(timeout=2)
+        for thread in self.threads:
+            thread.join(timeout=1)
+
+    def proof(self):
+        """Return per-wave arrival/response overlap and hidden-image telemetry."""
+        with self.lock:
+            requests = list(self.request_log)
+            responses = list(self.response_log)
+
+        def wave(paths):
+            arrivals = [item for item in requests if item[0] in paths]
+            wave_responses = [item for item in responses if item[0] in paths]
+            first_response = min((t for _, t, _ in wave_responses),
+                                 default=None)
+            before = 0
+            if first_response is not None:
+                before = sum(1 for _, t, _ in arrivals
+                             if t < first_response)
+            return {
+                "all-before-first": before == len(paths),
+                "arrivals": len(arrivals),
+                "responses": len(wave_responses),
+            }
+
+        return {
+            "head": wave(self.HEAD_SUBRESOURCES),
+            "imports": wave(self.IMPORT_SUBRESOURCES),
+            "import_leaves": wave(self.IMPORT_LEAF_SUBRESOURCES),
+            "images": wave(self.IMAGE_SUBRESOURCES),
+            "css_images": wave(self.CSS_IMAGE_SUBRESOURCES),
+            "arrivals": sum(1 for item in requests
+                            if item[0] in self.SUBRESOURCES),
+            "responses": len(responses),
+            "hidden_arrivals": sum(1 for item in requests
+                                   if item[0] in self.HIDDEN_SUBRESOURCES),
+            "barriers": [item[0] for item in requests
+                         if item[0].startswith("barrier-")],
+        }
+
+
 PROMPT = "kestrel:"
 DOTTED_QUAD = r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b"
 
@@ -2554,7 +3470,7 @@ def t_elf_banner_quiet(h):
     """ELF diagnostics stay on serial, not in the VGA console cell grid."""
     symbols = {}
     for line in subprocess.check_output(
-            ["nm", "-S", "build/kernel.elf"], text=True).splitlines():
+            [find_nm(), "-S", "build/kernel.elf"], text=True).splitlines():
         fields = line.split()
         if fields[-1] in ("cell_ch", "KERNEL_OFFSET"):
             symbols[fields[-1]] = fields
@@ -2603,7 +3519,8 @@ def t_elf_banner_quiet(h):
                     raise TimeoutError("ELF pipeline diagnostics missing from serial")
                 dump = os.path.join(tmp, "console.bin")
                 monitor.sendall(('pmemsave 0x%x %d "%s"\n'
-                                 % (address, size, dump)).encode())
+                                 % (address, size,
+                                    dump.replace("\\", "/"))).encode())
                 monitor_prompt()
                 with open(dump, "rb") as f:
                     console = f.read().decode("latin1")
@@ -2922,13 +3839,8 @@ def _validate_tls_negative_block(block, attempt):
 
 def t_browser_protected_inputs(h):
     """Exercise the GUI key path, not the text-mode renderer."""
-    monitor = socket.create_connection(("127.0.0.1", h.monitor_port))
-    monitor.settimeout(2)
-
     def cmd(command):
-        monitor.sendall((command + "\n").encode("ascii"))
-        time.sleep(0.15)
-        monitor.recv(65536)
+        h.monitor(command)
 
     def click(x, y):
         for _ in range(12):
@@ -2945,8 +3857,13 @@ def t_browser_protected_inputs(h):
         cmd("mouse_button 1")
         cmd("mouse_button 0")
 
+    desktop_pid = None
     try:
         h.send("/bin/desktop &")
+        launch_block = h.capture_until(SHELL_PROMPT, regex=True)
+        match = re.search(r"\[bg\] (\d+)", launch_block)
+        if match:
+            desktop_pid = int(match.group(1))
         time.sleep(3)
         url = browser_fixtures.http_url.replace("/plain", "/protected-inputs")
         h.send("/bin/browser %s &" % url)
@@ -2954,13 +3871,13 @@ def t_browser_protected_inputs(h):
         shot = os.environ.get("E2E_INPUT_SCREENSHOT")
         if shot:
             cmd("screendump %s.loaded.ppm" % shot)
-        for x, y in [(100, 239), (100, 317), (100, 395)]:
+        for x, y in [(100, 274), (100, 352), (100, 430)]:
             click(x, y)
             for key in ("x", "backspace", "x", "ctrl-c", "ctrl-v"):
                 cmd("sendkey " + key)
         if shot:
             cmd("screendump %s.ppm" % shot)
-        click(90, 436)
+        click(60, 472)
         time.sleep(3)
         with browser_fixtures.http._get_count_lock:
             paths = [p for p in browser_fixtures.http._path_counts
@@ -2969,7 +3886,7 @@ def t_browser_protected_inputs(h):
         if paths != ["/input-check/DISABLED/READONLY/EDITxEDITx"]:
             raise TimeoutError("protected values changed or GUI editing did not execute")
         submissions = browser_fixtures.http.path_count("/readonly-submit")
-        click(100, 317)
+        click(100, 352)
         cmd("sendkey ret")
         time.sleep(3)
         if browser_fixtures.http.path_count("/readonly-submit") != submissions + 1:
@@ -2977,97 +3894,103 @@ def t_browser_protected_inputs(h):
         print("  readonly input Enter submitted its form")
     finally:
         cmd("sendkey ctrl-q")
-        monitor.close()
+        time.sleep(2)
+        if desktop_pid is not None:
+            h.send("kill %d" % desktop_pid)
+            wait_prompt(h)
+        h.send("echo BROWSER-PROTECTED-END")
+        h.expect("\nBROWSER-PROTECTED-END", timeout=WALK_TIMEOUT)
+        wait_prompt(h)
 
 
 def t_browser_button_types(h):
     """Real pointer clicks must not submit non-submit form buttons."""
     if not browser_fixtures:
         raise TimeoutError("controlled browser servers were not started")
-    with tempfile.TemporaryDirectory(prefix="kestrel-buttons-") as tmp:
-        monitor = os.path.join(tmp, "qmp")
-        vm = Harness(qemu_command("e1000", 2) +
-                     ["-qmp", "unix:%s,server=on,wait=off" % monitor])
-        vm.start()
-        try:
-            t_boot(vm)
-            t_login(vm)
-            t_prompt(vm)
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            sock.connect(monitor)
-            stream = sock.makefile("rwb", buffering=0)
-            json.loads(stream.readline())
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        qmp_port = probe.getsockname()[1]
+    vm = Harness(qemu_command("e1000", 2) +
+                 ["-qmp", "tcp:127.0.0.1:%d,server=on,wait=off" % qmp_port])
+    vm.start()
+    try:
+        t_boot(vm)
+        t_login(vm)
+        t_prompt(vm)
+        sock = socket.create_connection(("127.0.0.1", qmp_port), timeout=10)
+        stream = sock.makefile("rwb", buffering=0)
+        json.loads(stream.readline())
 
-            def qmp(command, arguments=None):
-                stream.write((json.dumps({"execute": command,
-                                          "arguments": arguments or {}}) + "\n").encode())
-                while True:
-                    reply = json.loads(stream.readline())
-                    if "error" in reply:
-                        raise TimeoutError(str(reply))
-                    if "return" in reply:
-                        return reply["return"]
+        def qmp(command, arguments=None):
+            stream.write((json.dumps({"execute": command,
+                                      "arguments": arguments or {}}) + "\n").encode())
+            while True:
+                reply = json.loads(stream.readline())
+                if "error" in reply:
+                    raise TimeoutError(str(reply))
+                if "return" in reply:
+                    return reply["return"]
 
-            qmp("qmp_capabilities")
-            url = browser_fixtures.http_url.rsplit('/', 1)[0]
-            before = browser_fixtures.http.path_count("/button-types")
-            vm.send("browser %s/button-types" % url)
-            deadline = time.monotonic() + NET_TIMEOUT
-            while browser_fixtures.http.path_count("/button-types") == before:
-                if time.monotonic() > deadline:
-                    raise TimeoutError("button fixture was not loaded")
-                time.sleep(0.1)
-            time.sleep(2)
+        qmp("qmp_capabilities")
+        url = browser_fixtures.http_url.rsplit('/', 1)[0]
+        before = browser_fixtures.http.path_count("/button-types")
+        vm.send("browser %s/button-types" % url)
+        deadline = time.monotonic() + NET_TIMEOUT
+        while browser_fixtures.http.path_count("/button-types") == before:
+            if time.monotonic() > deadline:
+                raise TimeoutError("button fixture was not loaded")
+            time.sleep(0.1)
+        time.sleep(2)
 
-            pointer = [0, 0]
+        pointer = [0, 0]
 
-            def click(x, y):
-                if pointer == [0, 0]:
-                    for _ in range(30):
-                        qmp("input-send-event", {"events": [
-                            {"type": "rel", "data": {"axis": "x", "value": -100}},
-                            {"type": "rel", "data": {"axis": "y", "value": -100}}]})
-                        time.sleep(0.04)
-                dx, dy = (x - pointer[0]) * 2 // 3, (y - pointer[1]) * 2 // 3
-                while dx or dy:
-                    sx, sy = max(-80, min(80, dx)), max(-80, min(80, dy))
+        def click(x, y):
+            if pointer == [0, 0]:
+                for _ in range(30):
                     qmp("input-send-event", {"events": [
-                        {"type": "rel", "data": {"axis": "x", "value": sx}},
-                        {"type": "rel", "data": {"axis": "y", "value": sy}}]})
-                    dx, dy = dx - sx, dy - sy
+                        {"type": "rel", "data": {"axis": "x", "value": -100}},
+                        {"type": "rel", "data": {"axis": "y", "value": -100}}]})
                     time.sleep(0.04)
-                pointer[:] = [x, y]
-                time.sleep(0.2)
+            dx, dy = (x - pointer[0]) * 2 // 3, (y - pointer[1]) * 2 // 3
+            while dx or dy:
+                sx, sy = max(-80, min(80, dx)), max(-80, min(80, dy))
                 qmp("input-send-event", {"events": [
-                    {"type": "btn", "data": {"button": "left", "down": True}}]})
-                time.sleep(0.2)
-                qmp("input-send-event", {"events": [
-                    {"type": "btn", "data": {"button": "left", "down": False}}]})
-                time.sleep(1)
+                    {"type": "rel", "data": {"axis": "x", "value": sx}},
+                    {"type": "rel", "data": {"axis": "y", "value": sy}}]})
+                dx, dy = dx - sx, dy - sy
+                time.sleep(0.04)
+            pointer[:] = [x, y]
+            time.sleep(0.2)
+            qmp("input-send-event", {"events": [
+                {"type": "btn", "data": {"button": "left", "down": True}}]})
+            time.sleep(0.2)
+            qmp("input-send-event", {"events": [
+                {"type": "btn", "data": {"button": "left", "down": False}}]})
+            time.sleep(1)
 
+        submitted = browser_fixtures.http.path_count("/button-submitted")
+        click(140, 290)
+        screenshot = os.environ.get("E2E_BUTTON_SCREENSHOT")
+        if screenshot:
+            qmp("screendump", {"filename": os.path.abspath(screenshot)})
+        if browser_fixtures.http.path_count("/button-submitted") != submitted:
+            raise TimeoutError("type=button submitted the form")
+        click(340, 290)
+        if browser_fixtures.http.path_count("/button-submitted") != submitted:
+            raise TimeoutError("type=reset submitted the form")
+        click(140, 350)
+        if browser_fixtures.http.path_count("/button-submitted") != submitted + 1:
+            raise TimeoutError("type=submit did not submit the form")
+        for x, kind in ((340, "missing"), (540, "empty"), (740, "invalid")):
+            click(65, 80)
             submitted = browser_fixtures.http.path_count("/button-submitted")
-            click(140, 290)
-            screenshot = os.environ.get("E2E_BUTTON_SCREENSHOT")
-            if screenshot:
-                qmp("screendump", {"filename": os.path.abspath(screenshot)})
-            if browser_fixtures.http.path_count("/button-submitted") != submitted:
-                raise TimeoutError("type=button submitted the form")
-            click(340, 290)
-            if browser_fixtures.http.path_count("/button-submitted") != submitted:
-                raise TimeoutError("type=reset submitted the form")
-            click(140, 350)
+            click(x, 350)
             if browser_fixtures.http.path_count("/button-submitted") != submitted + 1:
-                raise TimeoutError("type=submit did not submit the form")
-            for x, kind in ((340, "missing"), (540, "empty"), (740, "invalid")):
-                click(65, 80)
-                submitted = browser_fixtures.http.path_count("/button-submitted")
-                click(x, 350)
-                if browser_fixtures.http.path_count("/button-submitted") != submitted + 1:
-                    raise TimeoutError("%s button type did not default to submit" % kind)
-            stream.close()
-            sock.close()
-        finally:
-            vm.kill()
+                raise TimeoutError("%s button type did not default to submit" % kind)
+        stream.close()
+        sock.close()
+    finally:
+        vm.kill()
 
 
 def t_browser_text(h):
@@ -3117,6 +4040,33 @@ def t_browser_home(h):
     h.expect("TLS 1.3", timeout=WALK_TIMEOUT)
     h.expect(r"(?:^|\n)BROWSER-HOME-STATUS-0\n", regex=True,
              timeout=WALK_TIMEOUT)
+    wait_prompt(h, timeout=WALK_TIMEOUT)
+
+
+def t_browser_kestrel_proto(h):
+    """Flight-native kestrel:// pages use the normal browser pipeline."""
+    h.send("browser -t kestrel://cockpit; echo KCPIT-STATUS-$?")
+    h.expect("KestrelOS Cockpit", timeout=WALK_TIMEOUT)
+    h.expect("Slipstream", timeout=WALK_TIMEOUT)
+    h.expect("Missions", timeout=WALK_TIMEOUT)
+    h.expect(r"(?:^|\n)KCPIT-STATUS-0\n", regex=True, timeout=WALK_TIMEOUT)
+    wait_prompt(h, timeout=WALK_TIMEOUT)
+
+    h.send("browser -t kestrel://wm; echo KWM-STATUS-$?")
+    h.expect("Avionics WM", timeout=WALK_TIMEOUT)
+    h.expect("formation", timeout=WALK_TIMEOUT)
+    h.expect(r"(?:^|\n)KWM-STATUS-0\n", regex=True, timeout=WALK_TIMEOUT)
+    wait_prompt(h, timeout=WALK_TIMEOUT)
+
+    h.send("browser -t kestrel://wasm; echo KWASM-PAGE-STATUS-$?")
+    h.expect("WASM-LAB-OK: fib(10)=55 mem=OK sqrt=3", timeout=WALK_TIMEOUT)
+    h.expect(r"(?:^|\n)KWASM-PAGE-STATUS-0\n", regex=True,
+             timeout=WALK_TIMEOUT)
+    wait_prompt(h, timeout=WALK_TIMEOUT)
+
+    h.send("browser -t kestrel://sys/procs; echo KPROCS-STATUS-$?")
+    h.expect("init", timeout=WALK_TIMEOUT)
+    h.expect(r"(?:^|\n)KPROCS-STATUS-0\n", regex=True, timeout=WALK_TIMEOUT)
     wait_prompt(h, timeout=WALK_TIMEOUT)
 
 
@@ -3393,12 +4343,18 @@ def t_browser_select_menu(h):
         return srv.path_count("/select-picked/%s" % label)
 
     loads = srv.path_count("/select")
-    h.send("browser %s &" % browser_fixtures.select_url)
-    wait_prompt(h)
+    h.send("browser %s & sleep 5; kctl clients" % browser_fixtures.select_url)
     try:
         if not _wait_path(srv, "/select", loads, NET_TIMEOUT):
             raise TimeoutError("browser never loaded the select fixture")
-        time.sleep(4)               # let the first frame reach the screen
+        block = h.capture_until(SHELL_PROMPT, regex=True, timeout=NET_TIMEOUT)
+        match = re.search(
+            r"(?im)^\s*\d+\s+\d+\s+(-?\d+),(-?\d+)\s+\d+x\d+\s+"
+            r"0x[0-9a-f]+\s+\S+\s+.*Kestrel Browser.*$",
+            block)
+        win_x, win_y = (int(match.group(1)), int(match.group(2))) if match else (40, 40)
+        select_at = (win_x + 100, win_y + 102)
+        last_row_at = (win_x + 100, win_y + 282)
         mouse = _GuestMouse(h)
         problems = []
 
@@ -3567,6 +4523,129 @@ def t_browser_https(h):
     wait_prompt(h, timeout=NET_TIMEOUT)
 
 
+def t_browser_h2(h):
+    """Fetch a public HTTP/2 origin and prove the negotiated application protocol.
+
+    Cloudflare's plaintext trace endpoint reports the HTTP version seen by
+    its edge.  Since KestrelOS offers h2 before HTTP/1.1 in ALPN, success
+    requires the Rust HPACK/framing machine rather than merely an HTTPS fetch.
+    """
+    h.send("/bin/browser -t -v https://www.cloudflare.com/cdn-cgi/trace; "
+           "echo BROWSER-H2-STATUS-$?")
+    block = h.capture_until(
+        r"(?:^|\n)BROWSER-H2-STATUS-\d+\n",
+        timeout=NET_TIMEOUT, regex=True)
+    if "http=http/2" not in block:
+        raise TimeoutError("HTTP/2 trace marker http=http/2 was absent")
+    if not re.search(r"(?:^|\n)BROWSER-H2-STATUS-0\n", block):
+        raise TimeoutError("browser HTTP/2 fetch did not report status 0")
+    if re.search(r"(?i)\n(?:browser:|cannot load page|"
+                 r"certificate(?: |:)|network unavailable|"
+                 r"dns lookup failed|cannot connect)[^\n]*\n", block):
+        raise TimeoutError("browser HTTP/2 output also contained a load error")
+    wait_prompt(h, timeout=NET_TIMEOUT)
+
+    # Controlled multiplexing proof.  The fixture deliberately holds each
+    # wave's responses until every request in that wave arrives (or a timeout
+    # unsticks a serial client).  CSS/scripts form the first wave.  The two
+    # @import dependency depths and the visible image/background-image wave
+    # then have to form their own concurrent batches.  Within any wave, all
+    # request HEADERS can precede that wave's first response only when the
+    # browser really started them concurrently on one h2 connection.
+    temp = tempfile.TemporaryDirectory(prefix="kestrel-h2mux-e2e-")
+    server = None
+    end = "BROWSER-H2-MUX-END"
+    try:
+        ca_pem, cert, key = make_wss_certificates(temp.name)
+        server = H2MultiplexServer(cert, key).start()
+        install_guest_roots(h, ca_pem)
+        url = "https://%s:%d/" % (QEMU_HOST, server.port)
+        h.send("/bin/browser -t -v %s; echo BROWSER-H2-MUX-STATUS-$?; echo %s"
+               % (url, end))
+        mux_block = h.capture_until(r"\n%s\n" % end, timeout=NET_TIMEOUT,
+                                    regex=True)
+        if "MUX-ORDER-AB-CSS-OK" not in mux_block:
+            raise TimeoutError("h2 multiplex fixture did not execute CSS+JS "
+                               "in document order")
+        statuses = re.findall(r"(?m)^BROWSER-H2-MUX-STATUS-(-?\d+)$",
+                              mux_block)
+        if statuses != ["0"]:
+            raise TimeoutError("browser h2 multiplex status was %r" % statuses)
+        if not re.search(r"(?m)^subresources: 12  resource-bytes: \d+  "
+                         r"resource-errors: 0$", mux_block):
+            raise TimeoutError("h2 multiplex resource/decode summary was "
+                               "missing or unhealthy")
+        proof = server.proof()
+        print("  h2 fixture: connections=%d subresource-arrivals=%d "
+              "responses=%d head-before-first-response=%s "
+              "import-arrivals=%d import-responses=%d "
+              "imports-before-first-import-response=%s "
+              "import-leaf-arrivals=%d import-leaf-responses=%d "
+              "import-leaves-before-first-leaf-response=%s "
+              "image-arrivals=%d image-responses=%d "
+              "images-before-first-image-response=%s "
+              "css-image-arrivals=%d hidden-image-arrivals=%d barriers=%s"
+              % (server.connections, proof["arrivals"], proof["responses"],
+                 proof["head"]["all-before-first"],
+                 proof["imports"]["arrivals"], proof["imports"]["responses"],
+                 proof["imports"]["all-before-first"],
+                 proof["import_leaves"]["arrivals"],
+                 proof["import_leaves"]["responses"],
+                 proof["import_leaves"]["all-before-first"],
+                 proof["images"]["arrivals"], proof["images"]["responses"],
+                 proof["images"]["all-before-first"],
+                 proof["css_images"]["arrivals"],
+                 proof["hidden_arrivals"], ",".join(proof["barriers"])))
+        if server.errors:
+            raise TimeoutError("h2 fixture server errors: %r" % server.errors)
+        if server.connections != 1:
+            raise TimeoutError("h2 multiplex fixture used %d connections, not 1"
+                               % server.connections)
+        if proof["arrivals"] != len(H2MultiplexServer.SUBRESOURCES) or \
+                proof["responses"] != len(H2MultiplexServer.SUBRESOURCES):
+            raise TimeoutError(
+                "h2 multiplex fixture saw arrivals=%d responses=%d"
+                % (proof["arrivals"], proof["responses"]))
+        if proof["head"]["arrivals"] != len(H2MultiplexServer.HEAD_SUBRESOURCES) or \
+                proof["head"]["responses"] != len(H2MultiplexServer.HEAD_SUBRESOURCES) or \
+                not proof["head"]["all-before-first"]:
+            raise TimeoutError("head requests did not all precede the first "
+                               "head response (serialized fetch)")
+        if proof["imports"]["arrivals"] != len(H2MultiplexServer.IMPORT_SUBRESOURCES) or \
+                proof["imports"]["responses"] != len(H2MultiplexServer.IMPORT_SUBRESOURCES) or \
+                not proof["imports"]["all-before-first"]:
+            raise TimeoutError("first-depth @import requests did not all "
+                               "precede their first response "
+                               "(serialized fetch)")
+        if proof["import_leaves"]["arrivals"] != len(H2MultiplexServer.IMPORT_LEAF_SUBRESOURCES) or \
+                proof["import_leaves"]["responses"] != len(H2MultiplexServer.IMPORT_LEAF_SUBRESOURCES) or \
+                not proof["import_leaves"]["all-before-first"]:
+            raise TimeoutError("nested @import requests did not all precede "
+                               "their first response (serialized fetch)")
+        if proof["images"]["arrivals"] != len(H2MultiplexServer.IMAGE_SUBRESOURCES) or \
+                proof["images"]["responses"] != len(H2MultiplexServer.IMAGE_SUBRESOURCES) or \
+                not proof["images"]["all-before-first"]:
+            raise TimeoutError("image requests did not all precede the first "
+                               "image response (serialized fetch)")
+        if proof["css_images"]["arrivals"] != len(H2MultiplexServer.CSS_IMAGE_SUBRESOURCES) or \
+                proof["css_images"]["responses"] != len(H2MultiplexServer.CSS_IMAGE_SUBRESOURCES):
+            raise TimeoutError("stylesheet background-image was not fetched "
+                               "with the image wave")
+        if proof["hidden_arrivals"] != 0:
+            raise TimeoutError("hidden image was fetched despite display:none")
+        for barrier in ("barrier-head-complete", "barrier-imports-complete",
+                        "barrier-import-leaves-complete",
+                        "barrier-images-complete"):
+            if barrier not in proof["barriers"]:
+                raise TimeoutError("a multiplex barrier timed out: %r"
+                                   % proof["barriers"])
+    finally:
+        if server:
+            server.close()
+        temp.cleanup()
+    wait_prompt(h, timeout=NET_TIMEOUT)
+
+
 def t_curl_https(h):
     """The shared libc HTTP client must negotiate and verify HTTPS too."""
     h.send("curl -s https://example.com/; echo CURL-HTTPS-STATUS-$?")
@@ -3710,8 +4789,8 @@ def mission_probe_end(h, mid):
 def t_mission_grant(h):
     block = mission_command(h, "mission list")
     for name in ("sight", "notes", "kjs", "edit", "browser", "terminal", "gfiles",
-                 "sysmon", "gpaint", "gcalc", "gclock", "settings", "about",
-                 "cat", "curl", "ping", "sh", "missionprobe"):
+                 "sysmon", "gpaint", "gview", "gcalc", "gclock", "settings", "about",
+                 "cat", "curl", "ping", "sh", "missionprobe", "slip", "atlas"):
         assert re.search(r"\n%s:" % name, block), block
     block = mission_command(h, "mission show sh")
     assert "exec: /bin/sh" in block and "spawn" in block, block
@@ -3774,6 +4853,133 @@ def t_kjs_cli(h):
            'print(Kestrel.parcelGet(0).text);"')
     h.expect("\nJS-OK-true\n", regex=True)
     wait_prompt(h)
+
+
+def t_slipstream(h):
+    block = mission_command(h, "slip selftest")
+    assert "SLIPSTREAM SELFTEST OK" in block, block
+    block = mission_command(h, "cat /dev/slipstream")
+    assert "@krec handle:hex name:str" in block, block
+    block = mission_command(h, "mission run slip --no-ipc -- selftest")
+    assert "SLIPSTREAM SELFTEST OK" not in block, block
+    assert "FAIL bind" in block or "[exit 1]" in block, block
+
+
+def t_atlas(h):
+    block = mission_command(h, "atlas --dump")
+    assert "ATLAS TOPOLOGY:" in block, block
+    assert "init" in block, block
+    block = mission_command(h, 'atlas --dump -r | where "kind == proc" | pick label')
+    assert re.search(r"(?m)^init$", block), block
+
+
+def t_kctl(h):
+    block = mission_command(h, "kctl selftest")
+    assert "KCTL SELFTEST OK" in block, block
+    block = mission_command(h, 'kctl status -r | where "key == formation"')
+    assert re.search(r"(?m)^formation\s+(free|wingman|grid|deck|bsp|monocle)$", block), block
+
+def t_wm_binds(h):
+    """Upload a user binding and drive it through QEMU's PS/2 keyboard."""
+    conf = "/.wm.conf"       # the E2E session logs in as root, whose home is /
+    end = "WM-BINDS-END"
+    desktop_pid = None
+    h.send("/bin/desktop &")
+    launch_block = h.capture_until(SHELL_PROMPT, regex=True)
+    match = re.search(r"\[bg\] (\d+)", launch_block)
+    if match:
+        desktop_pid = int(match.group(1))
+    time.sleep(3)
+    try:
+        block = mission_command(h, "kctl binds")
+        assert "ALT+TAB" in block and "focus-cycle" in block, block
+        assert "ALT+SPACE" in block, block
+        assert "ALT+SHIFT+MINUS" in block and "scratchpad move" in block, block
+        assert "ALT+MINUS" in block and "scratchpad show" in block, block
+
+        h.send("echo bind = CTRL+ALT+Z, exec echo WMBINDEXECOK > %s" % conf)
+        wait_prompt(h)
+        h.send("echo unbind = ALT+SPACE >> %s" % conf)
+        wait_prompt(h)
+        h.send("echo windowrule = float, terminal >> %s" % conf)
+        wait_prompt(h)
+        h.send("echo windowrule = size 320x200, app:term* >> %s" % conf)
+        wait_prompt(h)
+        h.send("echo windowrule = center, title:* >> %s" % conf)
+        wait_prompt(h)
+        h.send("echo windowrule = nofocus, app:!terminal >> %s" % conf)
+        wait_prompt(h)
+        block = mission_command(h, "kctl reload")
+        assert "kctl: reloaded" in block, block
+
+        block = mission_command(h, "kctl binds")
+        assert "ALT+CTRL+Z" in block and "exec" in block, block
+        assert "ALT+SPACE" not in block, block
+        block = mission_command(h, "kctl rules")
+        assert "float, terminal" in block, block
+        assert "size 320x200, term*" in block, block
+        assert "center, title:*" in block, block
+        assert "nofocus, app:!terminal" in block, block
+
+        h.monitor("sendkey ctrl-alt-z")
+        h.expect("\nWMBINDEXECOK\n", timeout=25, regex=True)
+
+        # Exercise the rule engine without depending on interactive input while
+        # the terminal owns focus: one shell line launches it, waits, and writes
+        # the client listing; Alt-F4 then returns input to the serial shell.
+        h.send("/bin/terminal & sleep 3; kctl clients > /tmp/wmbind-clients")
+        wait_prompt(h, timeout=10)
+        h.monitor("sendkey alt-f4")
+        time.sleep(1)
+        block = mission_command(h, "cat /tmp/wmbind-clients")
+        match = re.search(
+            r"(?im)^\s*\d+\s+\d+\s+(-?\d+),(-?\d+)\s+(\d+)x(\d+)\s+"
+            r"(0x[0-9a-f]+)\s+\S+\s+.*terminal.*$",
+            block)
+        assert match, block
+        x, y = int(match.group(1)), int(match.group(2))
+        width, height = int(match.group(3)), int(match.group(4))
+        state = int(match.group(5), 16)
+        assert state & 0x10, block  # K_WIN_STATE_FLOATING
+        assert (width, height) == (320, 200), block
+        # The smallest selectable framebuffer is 1024x768. A centered
+        # 320x200 client therefore starts well inside the right/bottom half,
+        # unlike the bounded diagonal cascade used for ordinary free windows.
+        assert x >= 300 and y >= 200, block
+    finally:
+        h.send("rm %s /tmp/wmbind-clients" % conf)
+        wait_prompt(h)
+        h.send("kctl reload")
+        wait_prompt(h)
+        if desktop_pid is not None:
+            h.send("kill %d" % desktop_pid)
+            wait_prompt(h)
+        h.send("echo %s" % end)
+        h.expect("\n%s\n" % end, timeout=DEFAULT_TIMEOUT)
+        wait_prompt(h)
+
+
+def t_kwasm(h):
+    block = mission_command(h, "kwasm selftest")
+    assert "KWASM SELFTEST OK" in block, block
+
+
+def t_workflow(h):
+    cases = [
+        ("https://example.com", "browser"),
+        ("/doc/home.html", "browser"),
+        ("/etc/wm.conf", "edit"),
+        ("/tmp/demo.wasm", "kwasm"),
+        ("/doc/gview-demo.png", "gview"),
+        ("/tmp/PHOTO.JPG", "gview"),
+        ("/tmp/icon.ico", "gview"),
+        ("/tmp/pic.bmp", "gview"),
+        ("/doc", "gfiles"),
+    ]
+    for target, handler in cases:
+        block = mission_command(h, "open --dry-run " + target)
+        want = "route: %s %s" % (handler, target)
+        assert want in block, block
 
 
 def t_hda_absent(h):
@@ -3844,6 +5050,12 @@ TESTS = [
     ("elf-banner-quiet", t_elf_banner_quiet),
     ("krec-pipeline", t_krec_pipeline),
     ("talon-cli", t_talon_cli),
+    ("slipstream", t_slipstream),
+    ("atlas", t_atlas),
+    ("kctl", t_kctl),
+    ("wm-binds", t_wm_binds),
+    ("kwasm", t_kwasm),
+    ("workflow", t_workflow),
     ("inspect-cli", t_inspect_cli),
     ("kjs-cli", t_kjs_cli),
     ("dev", t_dev),
@@ -3858,6 +5070,9 @@ TESTS = [
     ("browser-text", t_browser_text),
     ("browser-button-types", t_browser_button_types),
     ("browser-home", t_browser_home),
+    ("browser-websocket", t_browser_websocket),
+    ("browser-wss", t_browser_wss),
+    ("browser-kestrel-proto", t_browser_kestrel_proto),
     ("browser-http-controlled", t_browser_http_controlled),
     ("wget-origin-index", t_wget_origin_index),
     ("browser-web-compat", t_browser_web_compat),
@@ -3866,6 +5081,7 @@ TESTS = [
     ("browser-module-policy", t_browser_module_policy),
     ("browser-tls-cert-negative", t_browser_tls_certificate_negative),
     ("browser-https", t_browser_https),
+    ("browser-h2", t_browser_h2),
     ("curl-https", t_curl_https),
     ("kpkg-list", t_kpkg_list),
     ("kpkg-install", t_kpkg_install),
@@ -4293,11 +5509,26 @@ def usb_hid_test(nic, cpus, machine):
 
 
 def check_audio_wav(path):
-    with wave.open(path, "rb") as wav:
-        if wav.getsampwidth() != 2 or wav.getnchannels() != 2:
-            raise ValueError("expected stereo s16 WAV")
-        rate = wav.getframerate()
-        raw = wav.readframes(wav.getnframes())
+    try:
+        with wave.open(path, "rb") as wav:
+            if wav.getsampwidth() != 2 or wav.getnchannels() != 2:
+                raise ValueError("expected stereo s16 WAV")
+            rate = wav.getframerate()
+            raw = wav.readframes(wav.getnframes())
+    except wave.Error:
+        with open(path, "rb") as f:
+            data = f.read()
+        if (len(data) < 44 or data[:4] != b"RIFF" or
+                data[8:16] != b"WAVEfmt " or data[36:40] != b"data"):
+            raise
+        riff_size, = struct.unpack("<I", data[4:8])
+        fmt_size, fmt_tag, channels, rate, _, _, bits = (
+            struct.unpack("<IHHIIHH", data[16:36]))
+        data_size, = struct.unpack("<I", data[40:44])
+        if (riff_size != 0 or data_size != 0 or fmt_size != 16 or
+                fmt_tag != 1 or channels != 2 or bits != 16):
+            raise
+        raw = data[44:len(data) - ((len(data) - 44) % 4)]
     samples = [s[0] for s in struct.iter_unpack("<hh", raw)]
     active = [i for i, s in enumerate(samples) if abs(s) > 500]
     if not active:
@@ -4413,6 +5644,10 @@ def main():
         return usb_hid_test(args.nic, args.cpus, args.usb_machine)
 
     if args.only:
+        selected_names = []
+        for item in args.only:
+            selected_names.extend(name.strip() for name in item.split(",") if name.strip())
+        args.only = selected_names
         available = dict(TESTS, **{"hda-audio": run_audio_test})
         missing = [name for name in args.only if name not in available]
         if missing:
@@ -4440,12 +5675,7 @@ def main():
     h = Harness(qemu_command(args.nic, args.cpus, args.disk, args.virtio_mode,
                              args.accel))
     if any(name == "browser-protected-inputs" for name, _ in tests):
-        with socket.socket() as port:
-            port.bind(("127.0.0.1", 0))
-            h.monitor_port = port.getsockname()[1]
-        h.cmd.extend(["-monitor", "tcp:127.0.0.1:%d,server=on,wait=off"
-                      % h.monitor_port, "-m", "512M", "-device",
-                      "VGA,vgamem_mb=32"])
+        h.cmd.extend(["-m", "512M", "-device", "VGA,vgamem_mb=32"])
     h.disk = args.disk
     h.nic = args.nic
     h.virtio_mode = args.virtio_mode

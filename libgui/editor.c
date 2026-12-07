@@ -16,6 +16,55 @@
 #define ED_ARR_INIT_CAP  16
 #define ED_BAR_W         12
 #define CARET_BLINK_MS   500
+#define ED_DND_THRESHOLD 6
+
+/* Editor text is terminal-shaped but user-scaled.  These helpers are the
+ * single geometry source for layout, mouse hit-testing, selection and
+ * rendering; unlike the fixed legacy gui_text cell they follow font_get_ui. */
+static int ed_fw(void)
+{
+    return gui_ui_font_w();
+}
+
+static int ed_fh(void)
+{
+    return gui_ui_font_h();
+}
+
+static const struct font *ed_font(void)
+{
+    return gui_ui_body_font();
+}
+
+static int ed_text_w(const char *s)
+{
+    return font_text_width(ed_font(), s);
+}
+
+/* Draw one scaled glyph with the same clipping semantics as gui_char. */
+static int ed_draw_text(gui_window *win, int x, int y, const char *s,
+                        uint32_t fg)
+{
+    font_surface fs;
+    font_rc clip;
+
+    if (!win || !win->px || !s)
+        return x;
+    fs = font_surface_of(win->px, win->w, win->h,
+                         win->row_stride ? win->row_stride : win->w);
+    clip = font_mkrc(win->clip.x, win->clip.y, win->clip.w, win->clip.h);
+    return x + font_draw_text(&fs, clip, x, y, s, ed_font(), fg,
+                              FONT_TRANSPARENT);
+}
+
+static int ed_draw_char(gui_window *win, int x, int y, char c, uint32_t fg)
+{
+    char one[2];
+
+    one[0] = c;
+    one[1] = '\0';
+    return ed_draw_text(win, x, y, one, fg);
+}
 
 /* ---------------------------------------------------------- char helpers */
 
@@ -182,6 +231,7 @@ static void clamp_cursor(gui_editor *ed)
 static int gutter_width(const gui_editor *ed)
 {
     int n, digits = 1;
+    int fw = ed_fw();
 
     if (!ed->show_lineno)
         return 0;
@@ -192,7 +242,7 @@ static int gutter_width(const gui_editor *ed)
     }
     if (digits < 3)
         digits = 3;
-    return digits * GUI_FONT_W + 14;
+    return digits * fw + fw + 6;
 }
 
 static void compute_layout(const gui_editor *ed, gui_rc r, int *line_h_out,
@@ -200,7 +250,8 @@ static void compute_layout(const gui_editor *ed, gui_rc r, int *line_h_out,
                            int *vis_cols_out, gui_rc *text_rc_out,
                            gui_rc *sb_rc_out)
 {
-    int lh = ed->line_h > 0 ? ed->line_h : GUI_FONT_H + 4;
+    int fw = ed_fw();
+    int lh = ed->line_h > 0 ? ed->line_h : ed_fh() + 4;
     int gw = gutter_width(ed);
     int inner_h = r.h - 4;
     int vis_l = inner_h > lh ? inner_h / lh : 1;
@@ -209,9 +260,9 @@ static void compute_layout(const gui_editor *ed, gui_rc r, int *line_h_out,
     int text_w = r.w - 4 - gw - 6 - (has_sb ? ED_BAR_W : 0);
     int vis_c;
 
-    if (text_w < GUI_FONT_W)
-        text_w = GUI_FONT_W;
-    vis_c = text_w / GUI_FONT_W;
+    if (text_w < fw)
+        text_w = fw;
+    vis_c = text_w / fw;
     if (vis_c < 1)
         vis_c = 1;
     if (line_h_out)
@@ -278,6 +329,68 @@ static void norm_sel(const gui_editor *ed, int *sl, int *sc, int *el, int *ec)
         *el = b_l;
         *ec = b_c;
     }
+}
+
+int gui_editor_selection_text(const gui_editor *ed, char *buf, int cap)
+{
+    int sl, sc, el, ec, i, total = 0, pos = 0;
+
+    if (!ed || !ed->sel_active || ed->nlines <= 0) {
+        if (buf && cap > 0)
+            buf[0] = '\0';
+        return 0;
+    }
+    norm_sel(ed, &sl, &sc, &el, &ec);
+    if (sl < 0)
+        sl = 0;
+    if (el >= ed->nlines)
+        el = ed->nlines - 1;
+
+    for (i = sl; i <= el && i < ed->nlines; i++) {
+        const gui_editor_line *ln = &ed->lines[i];
+        int a = (i == sl) ? sc : 0;
+        int b = (i == el) ? ec : ln->len;
+        int take;
+
+        if (a < 0)
+            a = 0;
+        if (a > ln->len)
+            a = ln->len;
+        if (b < a)
+            b = a;
+        if (b > ln->len)
+            b = ln->len;
+        take = b - a;
+        total += take + (i < el ? 1 : 0);
+        if (buf && cap > 1 && take > 0 && pos < cap - 1) {
+            int n = take;
+
+            if (n > cap - 1 - pos)
+                n = cap - 1 - pos;
+            memcpy(buf + pos, ln->text + a, (unsigned long)n);
+            pos += n;
+        }
+        if (i < el && buf && cap > 1 && pos < cap - 1)
+            buf[pos++] = '\n';
+    }
+    if (buf && cap > 0)
+        buf[pos] = '\0';
+    return total;
+}
+
+static int pos_less(int al, int ac, int bl, int bc)
+{
+    return al < bl || (al == bl && ac < bc);
+}
+
+static int selection_contains_pos(const gui_editor *ed, int line, int col)
+{
+    int sl, sc, el, ec;
+
+    if (!ed->sel_active)
+        return 0;
+    norm_sel(ed, &sl, &sc, &el, &ec);
+    return !pos_less(line, col, sl, sc) && pos_less(line, col, el, ec);
 }
 
 static void delete_selection(gui_editor *ed)
@@ -531,7 +644,7 @@ void gui_editor_init(gui_editor *ed)
     ed->show_lineno = 1;
     ed->focus = 1;
     ed->tab_size = 4;
-    ed->line_h = GUI_FONT_H + 4;
+    ed->line_h = 0;             /* 0 = derive from the scaled UI body face */
     if (lines_reserve(ed, 1) == 0) {
         if (line_init(&ed->lines[0], "", 0) == 0)
             ed->nlines = 1;
@@ -640,6 +753,20 @@ void gui_editor_set_syntax(gui_editor *ed, int syntax)
     ed->syntax = syntax;
 }
 
+void gui_editor_set_dnd(gui_editor *ed, int enabled)
+{
+    if (!ed)
+        return;
+    ed->dnd_enabled = enabled ? 1 : 0;
+    if (!ed->dnd_enabled) {
+        if (ed->dnd_active)
+            (void)gui_dnd_cancel();
+        ed->drag_pending = 0;
+        ed->dnd_active = 0;
+        ed->dnd_failed = 0;
+    }
+}
+
 int gui_editor_syntax_for_path(const char *path)
 {
     const char *dot;
@@ -675,13 +802,14 @@ static void point_to_pos(const gui_editor *ed, gui_rc text_rc, int lh,
                          int px, int py, int *out_line, int *out_col)
 {
     int line = ed->scroll_y + (py - text_rc.y) / lh;
+    int fw = ed_fw();
     int col;
 
     if (line < 0)
         line = 0;
     if (line >= ed->nlines)
         line = ed->nlines - 1;
-    col = ed->scroll_x + (px - text_rc.x + GUI_FONT_W / 2) / GUI_FONT_W;
+    col = ed->scroll_x + (px - text_rc.x + fw / 2) / fw;
     if (col < 0)
         col = 0;
     if (col > ed->lines[line].len)
@@ -715,21 +843,98 @@ int gui_editor_event(gui_editor *ed, gui_rc r, gui_ui *ui)
                 int l, c;
 
                 point_to_pos(ed, text_rc, lh, ui->down_x, ui->down_y, &l, &c);
-                ed->cursor_line = l;
-                ed->cursor_col = c;
-                ed->sel_line = l;
-                ed->sel_col = c;
-                ed->sel_active = 0;
+                if (ed->dnd_enabled && ed->sel_active &&
+                    selection_contains_pos(ed, l, c)) {
+                    /* A press inside an existing selection is a potential
+                     * drag. Keep the selection intact until the gesture either
+                     * crosses the drag threshold or ends as an ordinary click. */
+                    ed->drag_pending = 1;
+                    ed->dnd_active = 0;
+                    ed->dnd_failed = 0;
+                    ed->drag_down_x = ui->down_x;
+                    ed->drag_down_y = ui->down_y;
+                } else {
+                    ed->drag_pending = 0;
+                    ed->dnd_active = 0;
+                    ed->dnd_failed = 0;
+                    ed->cursor_line = l;
+                    ed->cursor_col = c;
+                    ed->sel_line = l;
+                    ed->sel_col = c;
+                    ed->sel_active = 0;
+                }
+            } else {
+                ed->drag_pending = 0;
+                ed->dnd_active = 0;
+                ed->dnd_failed = 0;
             }
             changed |= 1;
         } else {
             if (ed->focus)
                 changed |= 1;
             ed->focus = 0;
+            ed->drag_pending = 0;
+            ed->dnd_active = 0;
+            ed->dnd_failed = 0;
         }
     }
 
-    if (ui->dbl && gui_hit(text_rc, ui->up_x, ui->up_y)) {
+    if (ed->drag_pending && (ui->buttons & (unsigned)K_MOUSE_LEFT) &&
+        !ed->dnd_active && !ed->dnd_failed) {
+        int dx = ui->mx - ed->drag_down_x;
+        int dy = ui->my - ed->drag_down_y;
+
+        if (dx < 0)
+            dx = -dx;
+        if (dy < 0)
+            dy = -dy;
+        if (dx >= ED_DND_THRESHOLD || dy >= ED_DND_THRESHOLD) {
+            int len = gui_editor_selection_text(ed, 0, 0);
+            char *buf = len > 0 ? (char *)malloc((unsigned long)len + 1) : 0;
+
+            if (buf) {
+                gui_editor_selection_text(ed, buf, len + 1);
+                if (gui_dnd_begin_text(buf, len, "Editor selection") == 0)
+                    ed->dnd_active = 1;
+                else
+                    ed->dnd_failed = 1;
+                free(buf);
+            } else {
+                ed->dnd_failed = 1;
+            }
+            changed |= 1;
+        }
+    }
+
+    if (ui->up && ed->drag_pending) {
+        int was_active = ed->dnd_active;
+        int dx = ui->up_x - ed->drag_down_x;
+        int dy = ui->up_y - ed->drag_down_y;
+
+        if (dx < 0)
+            dx = -dx;
+        if (dy < 0)
+            dy = -dy;
+        if (was_active) {
+            (void)gui_dnd_end();
+        } else if (!ed->dnd_failed && dx < ED_DND_THRESHOLD &&
+                   dy < ED_DND_THRESHOLD &&
+                   gui_hit(text_rc, ui->up_x, ui->up_y)) {
+            int l, c;
+
+            /* It was a plain click inside the selection, not a drag. */
+            point_to_pos(ed, text_rc, lh, ui->up_x, ui->up_y, &l, &c);
+            ed->cursor_line = l;
+            ed->cursor_col = c;
+            ed->sel_line = l;
+            ed->sel_col = c;
+            ed->sel_active = 0;
+        }
+        ed->drag_pending = 0;
+        ed->dnd_active = 0;
+        ed->dnd_failed = 0;
+        changed |= 1;
+    } else if (ui->dbl && gui_hit(text_rc, ui->up_x, ui->up_y)) {
         int l, c, a, b;
         const gui_editor_line *ln;
 
@@ -749,7 +954,8 @@ int gui_editor_event(gui_editor *ed, gui_rc r, gui_ui *ui)
             ed->sel_active = 1;
             changed |= 1;
         }
-    } else if ((ui->buttons & (unsigned)K_MOUSE_LEFT) &&
+    } else if (!ed->drag_pending &&
+               (ui->buttons & (unsigned)K_MOUSE_LEFT) &&
                gui_hit(text_rc, ui->down_x, ui->down_y) &&
                (ui->mx != ui->down_x || ui->my != ui->down_y)) {
         int l, c;
@@ -769,6 +975,16 @@ int gui_editor_event(gui_editor *ed, gui_rc r, gui_ui *ui)
         int k = ui->key;
         int handled = 1;
         int text_edited = 0;
+
+        if (k == 27 && ed->drag_pending) {
+            if (ed->dnd_active)
+                (void)gui_dnd_cancel();
+            ed->dnd_active = 0;
+            ed->dnd_failed = 1;
+            ui->key = 0;
+            changed |= 1;
+            return changed;
+        }
 
         switch (k) {
         case KEY_UP:
@@ -1093,6 +1309,7 @@ static void draw_tok_span(gui_window *win, const gui_editor *ed, int text_x,
                           int y, int vis_cols, const char *s, int start,
                           int count, uint32_t color)
 {
+    int fw = ed_fw();
     int k;
 
     for (k = 0; k < count; k++) {
@@ -1102,8 +1319,8 @@ static void draw_tok_span(gui_window *win, const gui_editor *ed, int text_x,
             continue;
         if (col >= ed->scroll_x + vis_cols)
             break;
-        gui_char(win, text_x + (col - ed->scroll_x) * GUI_FONT_W, y,
-                 s[col], color, GUI_TRANSPARENT);
+        ed_draw_char(win, text_x + (col - ed->scroll_x) * fw, y,
+                     s[col], color);
     }
 }
 
@@ -1415,6 +1632,7 @@ void gui_editor_draw(gui_window *win, gui_rc r, gui_editor *ed, gui_ui *ui)
     gui_rc text_rc, sb_rc;
     struct syn_palette pal;
     uint32_t gutter_bg, cur_line_bg, sel_bg;
+    int fw = ed_fw(), fh = ed_fh();
     int is_light;
 
     if (!win || !ed || ed->nlines <= 0 || r.w <= 4 || r.h <= 4)
@@ -1459,7 +1677,7 @@ void gui_editor_draw(gui_window *win, gui_rc r, gui_editor *ed, gui_ui *ui)
     for (i = 0; i < vis_lines; i++) {
         int li = ed->scroll_y + i;
         int ly = text_rc.y + i * lh;
-        int ty = ly + (lh - GUI_FONT_H) / 2;
+        int ty = ly + (lh - fh) / 2;
 
         if (li >= ed->nlines)
             break;
@@ -1472,10 +1690,9 @@ void gui_editor_draw(gui_window *win, gui_rc r, gui_editor *ed, gui_ui *ui)
             int nw;
 
             snprintf(lnum, sizeof(lnum), "%d", li + 1);
-            nw = gui_text_w(lnum);
-            gui_text(win, r.x + gw - nw - 6, ty, lnum,
-                     li == ed->cursor_line ? GUI_ACCENT : GUI_TEXT_DIM,
-                     GUI_TRANSPARENT);
+            nw = ed_text_w(lnum);
+            ed_draw_text(win, r.x + gw - nw - 6, ty, lnum,
+                         li == ed->cursor_line ? GUI_ACCENT : GUI_TEXT_DIM);
         }
 
         if (ed->sel_active && li >= sl && li <= el) {
@@ -1487,8 +1704,8 @@ void gui_editor_draw(gui_window *win, gui_rc r, gui_editor *ed, gui_ui *ui)
             if (vb > vis_cols)
                 vb = vis_cols;
             if (vb > va)
-                gui_rect(win, text_rc.x + va * GUI_FONT_W, ly,
-                         (vb - va) * GUI_FONT_W, lh, sel_bg);
+                gui_rect(win, text_rc.x + va * fw, ly,
+                         (vb - va) * fw, lh, sel_bg);
         }
 
         gui_push_clip(win, text_rc);
@@ -1500,7 +1717,7 @@ void gui_editor_draw(gui_window *win, gui_rc r, gui_editor *ed, gui_ui *ui)
             ((uptime_ms() / CARET_BLINK_MS) & 1) == 0) {
             int cc = ed->cursor_col - ed->scroll_x;
             if (cc >= 0 && cc <= vis_cols) {
-                int cx = text_rc.x + cc * GUI_FONT_W;
+                int cx = text_rc.x + cc * fw;
                 gui_rect(win, cx, ly + 1, 2, lh - 2, GUI_ACCENT);
             }
         }

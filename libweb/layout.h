@@ -459,7 +459,10 @@ int lay_boxes_for_node(const struct lay_document *L, const struct dom_node *n,
 /* Map a CSS pixel font size onto one of the four bitmap faces. */
 int lay_font_size_class(int32_t px);
 
-/* The face a computed style resolves to. Never 0. */
+/* The face a computed style resolves to. Never 0.  This is the
+ * antialiased UI face: web text is user-interface text, and every
+ * picker user -- measurement included -- sees the same metrics
+ * either way, so coverage here only smooths the painted edges. */
 const struct font *lay_font_for(const struct computed_style *cs);
 
 /* The used line-height of a style in pixels. */

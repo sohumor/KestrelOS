@@ -968,6 +968,7 @@ static const struct prop_info props[CSS_PROP_COUNT] = {
     [CSS_PROP_FONT_WEIGHT]         = { 1, PA_NUM, kw_fontweight },
     [CSS_PROP_FONT_STYLE]          = { 1, 0, kw_fontstyle },
     [CSS_PROP_COLOR]               = { 1, PA_COLOR, 0 },
+    [CSS_PROP_CONTENT]             = { 0, 0, 0 },
     [CSS_PROP_COLOR_SCHEME]        = { 1, 0, kw_colorscheme },
     [CSS_PROP_OPACITY]             = { 0, PA_NUM|PA_PCT|PA_NEG, 0 },
     [CSS_PROP_BACKGROUND_COLOR]    = { 0, PA_COLOR, 0 },
@@ -1017,7 +1018,18 @@ static const struct prop_info props[CSS_PROP_COUNT] = {
     [CSS_PROP_LETTER_SPACING]      = { 1, PA_LEN|PA_NEG, kw_normal_only },
     [CSS_PROP_TRANSFORM]           = { 0, 0, kw_none_only },
     [CSS_PROP_WORD_SPACING]        = { 1, PA_LEN|PA_NEG, kw_normal_only },
-    [CSS_PROP_TABLE_LAYOUT]        = { 0, 0, kw_tablelayout }
+    [CSS_PROP_TABLE_LAYOUT]        = { 0, 0, kw_tablelayout },
+    [CSS_PROP_FILTER]              = { 0, 0, kw_none_only },
+    [CSS_PROP_ANIMATION_NAME]      = { 0, 0, kw_none_only },
+    [CSS_PROP_ANIMATION_DURATION]  = { 0, 0, 0 },
+    [CSS_PROP_ANIMATION_DELAY]     = { 0, 0, 0 },
+    [CSS_PROP_ANIMATION_TIMING]    = { 0, 0, kw_none_only },
+    [CSS_PROP_ANIMATION_ITERATION] = { 0, PA_NUM, kw_none_only },
+    [CSS_PROP_ANIMATION_DIRECTION] = { 0, 0, kw_none_only },
+    [CSS_PROP_TRANSITION_PROPERTY] = { 0, 0, kw_none_only },
+    [CSS_PROP_TRANSITION_DURATION] = { 0, 0, 0 },
+    [CSS_PROP_TRANSITION_DELAY]    = { 0, 0, 0 },
+    [CSS_PROP_TRANSITION_TIMING]   = { 0, 0, kw_none_only }
 };
 
 static int css_stricmp_n(const char *a, const char *b, unsigned long n)
@@ -1128,6 +1140,8 @@ struct css_stylesheet {
     struct css_arena arena;
     struct css_rule *rules;
     int nrule, crule;
+    struct css_keyframes *kfs[CSS_MAX_KEYFRAMES];
+    int nkf;
     struct media_block **media;
     int nmedia, cmedia;
     const char *imports[CSS_MAX_IMPORTS];
@@ -1163,6 +1177,8 @@ struct css_stylesheet {
 #define CSS_RAW_FONT       10
 #define CSS_RAW_LIST_STYLE 11
 #define CSS_RAW_OUTLINE    12
+#define CSS_RAW_ANIMATION  13
+#define CSS_RAW_TRANSITION 14
 
 struct css_parser {
     struct css_lex lex;
@@ -1287,6 +1303,14 @@ static int is_expr_fn(const char *fname)
            css_stricmp(fname, "clamp") == 0 ||
            css_stricmp(fname, "light-dark") == 0 ||
            css_stricmp(fname, "linear-gradient") == 0 ||
+           css_stricmp(fname, "radial-gradient") == 0 ||
+           css_stricmp(fname, "color-mix") == 0 ||
+           css_stricmp(fname, "grayscale") == 0 ||
+           css_stricmp(fname, "invert") == 0 ||
+           css_stricmp(fname, "sepia") == 0 ||
+           css_stricmp(fname, "brightness") == 0 ||
+           css_stricmp(fname, "contrast") == 0 ||
+           css_stricmp(fname, "opacity") == 0 ||
            css_stricmp(fname, "repeat") == 0 ||
            css_stricmp(fname, "minmax") == 0;
 }
@@ -1891,8 +1915,12 @@ static int validate_expr_raw(const char *s)
             } else if (css_stricmp(t.text, "light-dark") == 0) {
                 if (!validate_fn_args_count(&L, 2, 2))
                     return 0;
-            } else if (css_stricmp(t.text, "linear-gradient") == 0) {
+            } else if (css_stricmp(t.text, "linear-gradient") == 0 ||
+                       css_stricmp(t.text, "radial-gradient") == 0) {
                 if (!validate_fn_args_count(&L, 2, 0))
+                    return 0;
+            } else if (css_stricmp(t.text, "color-mix") == 0) {
+                if (!validate_fn_args_count(&L, 3, 3))
                     return 0;
             }
         }
@@ -2689,6 +2717,56 @@ static int store_font_family(struct css_parser *p, int first, int important)
     return 1;
 }
 
+/* content: strings concatenate with no inserted separator; normal and
+ * none are the only keywords in scope. The stored text is capped at
+ * CSS_MAX_CONTENT-1 bytes so generated content cannot amplify a sheet. */
+static int store_content(struct css_parser *p, int important)
+{
+    struct css_value v;
+    char buf[CSS_MAX_CONTENT];
+    int len = 0, i;
+
+    if (p->ncomp == 1 && (p->comp[0].type == CSS_VAL_INHERIT ||
+                          p->comp[0].type == CSS_VAL_INITIAL ||
+                          p->comp[0].type == CSS_VAL_UNSET)) {
+        emit(p, CSS_PROP_CONTENT, &p->comp[0], important);
+        return 1;
+    }
+    if (p->ncomp == 1 && p->comp[0].type == CSS_VAL_IDENT) {
+        int kw = -1;
+
+        if (css_stricmp(p->comp[0].str, "normal") == 0)
+            kw = CSS_CONTENT_NORMAL;
+        else if (css_stricmp(p->comp[0].str, "none") == 0)
+            kw = CSS_CONTENT_NONE;
+        if (kw < 0)
+            return 0;
+        memset(&v, 0, sizeof(v));
+        v.type = CSS_VAL_KEYWORD;
+        v.kw = (int16_t)kw;
+        emit(p, CSS_PROP_CONTENT, &v, important);
+        return 1;
+    }
+    if (!p->ncomp)
+        return 0;
+    for (i = 0; i < p->ncomp; i++) {
+        const char *s;
+        if (p->comp[i].type != CSS_VAL_STRING || !p->comp[i].str)
+            return 0;
+        s = p->comp[i].str;
+        while (*s && len < CSS_MAX_CONTENT - 1)
+            buf[len++] = *s++;
+    }
+    buf[len] = 0;
+    memset(&v, 0, sizeof(v));
+    v.type = CSS_VAL_STRING;
+    v.str = arena_str(&p->ss->arena, buf, (unsigned long)len);
+    if (!v.str)
+        return 0;
+    emit(p, CSS_PROP_CONTENT, &v, important);
+    return 1;
+}
+
 static int store_text_decoration(struct css_parser *p, int important)
 {
     int i, bits = 0;
@@ -3078,12 +3156,320 @@ static int store_aspect_ratio(struct css_parser *p, int important)
     return 0;
 }
 
+
+/* ================================================================== *
+ * animation/transition raw-value validation
+ * ================================================================== */
+
+static void anim_lex_init(struct css_lex *L, const char *s)
+{
+    L->s = s;
+    L->n = strlen(s);
+    L->i = 0;
+}
+
+static void anim_lex_next(struct css_lex *L, struct css_tok *t)
+{
+    do {
+        lex_next(L, t);
+    } while (t->type == T_WS);
+}
+
+static int tok_time_ms(const struct css_tok *t, int32_t *out)
+{
+    int64_t v;
+    if (t->type != T_DIMENSION)
+        return 0;
+    if (css_stricmp(t->unit, "ms") == 0)
+        v = t->num / 1000;
+    else if (css_stricmp(t->unit, "s") == 0)
+        v = t->num;
+    else
+        return 0;
+    if (v > 2147483647LL || v < -2147483648LL)
+        return 0;
+    *out = (int32_t)v;
+    return 1;
+}
+
+static int timing_name(const char *s)
+{
+    static const char *const names[] = {
+        "linear", "ease", "ease-in", "ease-out", "ease-in-out",
+        "step-start", "step-end", 0
+    };
+    return kw_index(names, s);
+}
+
+static int direction_name(const char *s)
+{
+    static const char *const names[] = {
+        "normal", "reverse", "alternate", "alternate-reverse", 0
+    };
+    return kw_index(names, s);
+}
+
+static int is_global_keyword(const char *s)
+{
+    return css_stricmp(s, "inherit") == 0 ||
+           css_stricmp(s, "initial") == 0 ||
+           css_stricmp(s, "unset") == 0;
+}
+
+typedef int (*anim_item_fn)(const struct css_tok *t, void *ctx);
+
+static int validate_anim_list(const char *s, anim_item_fn item_fn, void *ctx,
+                              int max_items)
+{
+    struct css_lex L;
+    struct css_tok t;
+    int n = 0, expect_item = 1;
+
+    anim_lex_init(&L, s);
+    for (;;) {
+        anim_lex_next(&L, &t);
+        if (t.type == T_EOF)
+            return !expect_item && n > 0;
+        if (t.type == T_COMMA) {
+            if (expect_item)
+                return 0;
+            expect_item = 1;
+            continue;
+        }
+        if (!expect_item)
+            return 0;
+        if (!item_fn(&t, ctx))
+            return 0;
+        n++;
+        if (n > max_items)
+            return 0;
+        expect_item = 0;
+    }
+}
+
+static int time_item_nonneg(const struct css_tok *t, void *ctx)
+{
+    int32_t ms;
+    (void)ctx;
+    return tok_time_ms(t, &ms) && ms >= 0;
+}
+
+static int time_item_any(const struct css_tok *t, void *ctx)
+{
+    int32_t ms;
+    (void)ctx;
+    return tok_time_ms(t, &ms);
+}
+
+static int timing_item(const struct css_tok *t, void *ctx)
+{
+    (void)ctx;
+    return t->type == T_IDENT && timing_name(t->text) >= 0;
+}
+
+static int trans_prop_item(const struct css_tok *t, void *ctx)
+{
+    (void)ctx;
+    if (t->type != T_IDENT)
+        return 0;
+    if (css_stricmp(t->text, "all") == 0 ||
+        css_stricmp(t->text, "none") == 0)
+        return 1;
+    return css_property_id(t->text) != CSS_PROP_NONE;
+}
+
+static int one_token_of_kind(const char *s, anim_item_fn fn)
+{
+    struct css_lex L;
+    struct css_tok t, end;
+
+    if (is_global_keyword(s))
+        return 1;
+    anim_lex_init(&L, s);
+    anim_lex_next(&L, &t);
+    if (t.type == T_EOF || !fn(&t, 0))
+        return 0;
+    anim_lex_next(&L, &end);
+    return end.type == T_EOF;
+}
+
+static int anim_name_item(const struct css_tok *t, void *ctx)
+{
+    (void)ctx;
+    return t->type == T_IDENT || t->type == T_STRING;
+}
+
+static int anim_iteration_item(const struct css_tok *t, void *ctx)
+{
+    (void)ctx;
+    if (t->type == T_IDENT && css_stricmp(t->text, "infinite") == 0)
+        return 1;
+    return t->type == T_NUMBER && t->num > 0;
+}
+
+static int anim_direction_item(const struct css_tok *t, void *ctx)
+{
+    (void)ctx;
+    return t->type == T_IDENT && direction_name(t->text) >= 0;
+}
+
+static int validate_animation_longhand(int prop, const char *s)
+{
+    if (is_global_keyword(s))
+        return 1;
+    switch (prop) {
+    case CSS_PROP_ANIMATION_NAME:
+        return one_token_of_kind(s, anim_name_item);
+    case CSS_PROP_ANIMATION_DURATION:
+        return one_token_of_kind(s, time_item_nonneg);
+    case CSS_PROP_ANIMATION_DELAY:
+        return one_token_of_kind(s, time_item_any);
+    case CSS_PROP_ANIMATION_TIMING:
+        return one_token_of_kind(s, timing_item);
+    case CSS_PROP_ANIMATION_ITERATION:
+        return one_token_of_kind(s, anim_iteration_item);
+    case CSS_PROP_ANIMATION_DIRECTION:
+        return one_token_of_kind(s, anim_direction_item);
+    default:
+        return 0;
+    }
+}
+
+static int validate_animation_shorthand(const char *s)
+{
+    struct css_lex L;
+    struct css_tok t;
+    int ntime = 0, niter = 0, ntiming = 0, ndir = 0, nname = 0;
+
+    if (is_global_keyword(s))
+        return 1;
+    anim_lex_init(&L, s);
+    for (;;) {
+        int32_t ms;
+        anim_lex_next(&L, &t);
+        if (t.type == T_EOF)
+            break;
+        if (tok_time_ms(&t, &ms)) {
+            if (++ntime > 2 || (ntime == 1 && ms < 0))
+                return 0;
+            continue;
+        }
+        if (t.type == T_NUMBER && t.num > 0) {
+            if (++niter > 1)
+                return 0;
+            continue;
+        }
+        if (t.type == T_IDENT) {
+            if (css_stricmp(t.text, "infinite") == 0) {
+                if (++niter > 1) return 0;
+                continue;
+            }
+            if (timing_name(t.text) >= 0) {
+                if (++ntiming > 1) return 0;
+                continue;
+            }
+            if (direction_name(t.text) >= 0) {
+                if (++ndir > 1) return 0;
+                continue;
+            }
+            if (++nname > 1)
+                return 0;
+            continue;
+        }
+        if (t.type == T_STRING) {
+            if (++nname > 1)
+                return 0;
+            continue;
+        }
+        return 0;
+    }
+    return ntime + niter + ntiming + ndir + nname > 0;
+}
+
+static int validate_transition_longhand(int prop, const char *s)
+{
+    if (is_global_keyword(s))
+        return 1;
+    switch (prop) {
+    case CSS_PROP_TRANSITION_PROPERTY:
+        return validate_anim_list(s, trans_prop_item, 0, CSS_MAX_TRANSITIONS);
+    case CSS_PROP_TRANSITION_DURATION:
+        return validate_anim_list(s, time_item_nonneg, 0, CSS_MAX_TRANSITIONS);
+    case CSS_PROP_TRANSITION_DELAY:
+        return validate_anim_list(s, time_item_any, 0, CSS_MAX_TRANSITIONS);
+    case CSS_PROP_TRANSITION_TIMING:
+        return validate_anim_list(s, timing_item, 0, CSS_MAX_TRANSITIONS);
+    default:
+        return 0;
+    }
+}
+
+static int validate_transition_shorthand(const char *s)
+{
+    struct css_lex L;
+    struct css_tok t;
+    int nprop = 0, ntime = 0, ntiming = 0, items = 0, groups = 0;
+
+    if (is_global_keyword(s))
+        return 1;
+    anim_lex_init(&L, s);
+    for (;;) {
+        int32_t ms;
+        anim_lex_next(&L, &t);
+        if (t.type == T_EOF || t.type == T_COMMA) {
+            if (!items || groups >= CSS_MAX_TRANSITIONS)
+                return 0;
+            groups++;
+            items = nprop = ntime = ntiming = 0;
+            if (t.type == T_EOF)
+                return 1;
+            continue;
+        }
+        if (tok_time_ms(&t, &ms)) {
+            if (++ntime > 2 || (ntime == 1 && ms < 0))
+                return 0;
+            items++;
+            continue;
+        }
+        if (t.type == T_IDENT && timing_name(t.text) >= 0) {
+            if (++ntiming > 1)
+                return 0;
+            items++;
+            continue;
+        }
+        if (t.type == T_IDENT &&
+            (css_stricmp(t.text, "all") == 0 ||
+             css_stricmp(t.text, "none") == 0 ||
+             css_property_id(t.text) != CSS_PROP_NONE)) {
+            if (++nprop > 1)
+                return 0;
+            items++;
+            continue;
+        }
+        return 0;
+    }
+}
+
+static int validate_animation_property(const char *name, const char *raw)
+{
+    int prop = css_property_id(name);
+    if (css_stricmp(name, "animation") == 0)
+        return validate_animation_shorthand(raw);
+    if (css_stricmp(name, "transition") == 0)
+        return validate_transition_shorthand(raw);
+    if (prop >= CSS_PROP_ANIMATION_NAME && prop <= CSS_PROP_ANIMATION_DIRECTION)
+        return validate_animation_longhand(prop, raw);
+    if (prop >= CSS_PROP_TRANSITION_PROPERTY && prop <= CSS_PROP_TRANSITION_TIMING)
+        return validate_transition_longhand(prop, raw);
+    return 0;
+}
+
 enum {
     SH_NONE = 0, SH_MARGIN, SH_PADDING, SH_BORDER, SH_BORDER_TOP,
     SH_BORDER_RIGHT, SH_BORDER_BOTTOM, SH_BORDER_LEFT, SH_BORDER_WIDTH,
     SH_BORDER_STYLE, SH_BORDER_COLOR, SH_BORDER_RADIUS, SH_BACKGROUND,
     SH_FONT, SH_LIST_STYLE, SH_FLEX, SH_GAP, SH_GRID_COL, SH_GRID_ROW,
-    SH_OUTLINE, SH_WORD_WRAP
+    SH_OUTLINE, SH_WORD_WRAP, SH_ANIMATION, SH_TRANSITION
 };
 
 static int shorthand_id(const char *n)
@@ -3108,6 +3494,8 @@ static int shorthand_id(const char *n)
     if (css_stricmp(n, "grid-row") == 0)      return SH_GRID_ROW;
     if (css_stricmp(n, "outline") == 0)       return SH_OUTLINE;
     if (css_stricmp(n, "word-wrap") == 0)     return SH_WORD_WRAP;
+    if (css_stricmp(n, "animation") == 0)     return SH_ANIMATION;
+    if (css_stricmp(n, "transition") == 0)    return SH_TRANSITION;
     return SH_NONE;
 }
 
@@ -3208,6 +3596,20 @@ static int emit_raw_for_decl(struct css_parser *p, const char *name,
             return 1;
         case SH_WORD_WRAP:
             emit_raw(p, CSS_PROP_OVERFLOW_WRAP, CSS_RAW_NONE, s, important);
+            return 1;
+        case SH_ANIMATION:
+            emit_raw(p, CSS_PROP_ANIMATION_NAME, CSS_RAW_ANIMATION, s, important);
+            emit_raw(p, CSS_PROP_ANIMATION_DURATION, CSS_RAW_ANIMATION, s, important);
+            emit_raw(p, CSS_PROP_ANIMATION_DELAY, CSS_RAW_ANIMATION, s, important);
+            emit_raw(p, CSS_PROP_ANIMATION_TIMING, CSS_RAW_ANIMATION, s, important);
+            emit_raw(p, CSS_PROP_ANIMATION_ITERATION, CSS_RAW_ANIMATION, s, important);
+            emit_raw(p, CSS_PROP_ANIMATION_DIRECTION, CSS_RAW_ANIMATION, s, important);
+            return 1;
+        case SH_TRANSITION:
+            emit_raw(p, CSS_PROP_TRANSITION_PROPERTY, CSS_RAW_TRANSITION, s, important);
+            emit_raw(p, CSS_PROP_TRANSITION_DURATION, CSS_RAW_TRANSITION, s, important);
+            emit_raw(p, CSS_PROP_TRANSITION_DELAY, CSS_RAW_TRANSITION, s, important);
+            emit_raw(p, CSS_PROP_TRANSITION_TIMING, CSS_RAW_TRANSITION, s, important);
             return 1;
         default:
             return 0;
@@ -3350,6 +3752,8 @@ static int apply_declaration(struct css_parser *p, const char *name,
             return 1;
         }
         return store_text_decoration(p, important);
+    case CSS_PROP_CONTENT:
+        return store_content(p, important);
     case CSS_PROP_LINE_HEIGHT:
         return store_line_height(p, important);
     case CSS_PROP_FONT_WEIGHT:
@@ -3405,10 +3809,25 @@ static int parse_decl_value_and_apply(struct css_parser *p, const char *name,
     int is_grid_tracks = (css_stricmp(name, "grid-template-columns") == 0 ||
                           css_stricmp(name, "grid-template-rows") == 0);
     int is_transform = (css_stricmp(name, "transform") == 0);
+    int is_anim = (css_stricmp(name, "animation") == 0 ||
+                   css_stricmp(name, "transition") == 0 ||
+                   (css_property_id(name) >= CSS_PROP_ANIMATION_NAME &&
+                    css_property_id(name) <= CSS_PROP_TRANSITION_TIMING));
     char raw_buf[CSS_RAW_CAP];
     int raw_len = 0, raw_ok = 0, ok = 0;
 
     *important = 0;
+    if (is_anim) {
+        p->lex = colon_lex;
+        raw_ok = read_raw_span(&p->lex, raw_buf, sizeof(raw_buf), &raw_len,
+                               important, stop_rparen, 0);
+        nx(p);
+        if (!raw_ok || raw_len == 0)
+            return 0;
+        if (!validate_animation_property(name, raw_buf))
+            return 0;
+        return emit_raw_for_decl(p, name, raw_buf, *important);
+    }
     if (is_shadow || is_grid_tracks || is_transform) {
         p->lex = colon_lex;
         raw_ok = read_raw_span(&p->lex, raw_buf, sizeof(raw_buf), &raw_len,
@@ -3434,7 +3853,8 @@ static int parse_decl_value_and_apply(struct css_parser *p, const char *name,
             prop != CSS_PROP_ASPECT_RATIO &&
             prop != CSS_PROP_GRID_COL_START && prop != CSS_PROP_GRID_COL_END &&
             prop != CSS_PROP_GRID_ROW_START && prop != CSS_PROP_GRID_ROW_END &&
-            prop != CSS_PROP_BACKGROUND_IMAGE && p->ncomp != 1)
+            prop != CSS_PROP_BACKGROUND_IMAGE && prop != CSS_PROP_FILTER &&
+            p->ncomp != 1)
             return 0;
         if (!stop_rparen && p->tok.type != T_SEMI &&
             p->tok.type != T_RBRACE && p->tok.type != T_EOF)
@@ -3538,11 +3958,13 @@ struct sel_build {
     struct css_compound *parts;   /* p->compounds */
     int nparts;
     int spec_a, spec_b, spec_c;
+    int pseudo_element;       /* CSS_PE_* terminating this selector */
     int overflowed;
-    /* A selector this engine understands but cannot honour - a pseudo
-     * element, an unknown pseudo class - only removes itself from the
-     * list. An actual syntax error invalidates the whole rule, which is
-     * what browsers do and what feature-detection CSS relies on. */
+    /* A selector this engine understands but cannot honour - an unknown
+     * pseudo class or misplaced/unsupported pseudo-element - only removes
+     * itself from the list. An actual syntax error invalidates the whole
+     * rule, which is what browsers do and what feature-detection CSS relies
+     * on. */
     int unsupported;
 };
 
@@ -3568,6 +3990,15 @@ static int parse_compound(struct css_parser *p, struct sel_build *sb,
 
     for (;;) {
         struct css_simple *s;
+        if (sb->pseudo_element &&
+            (p->tok.type == T_IDENT || p->tok.type == T_HASH ||
+             p->tok.type == T_LBRACK || p->tok.type == T_COLON ||
+             (p->tok.type == T_DELIM &&
+              (p->tok.delim == '*' || p->tok.delim == '.')))) {
+            /* A pseudo-element is terminal inside its compound. */
+            sb->unsupported = 1;
+            return 0;
+        }
         if (p->tok.type == T_DELIM && p->tok.delim == '*') {
             s = sb_add(sb);
             if (!s) return 0;
@@ -3701,6 +4132,10 @@ static int parse_compound(struct css_parser *p, struct sel_build *sb,
                 int fn_not = (css_stricmp(pname, "not") == 0);
                 int fn_nth = (css_stricmp(pname, "nth-child") == 0);
                 int fn_nthl = (css_stricmp(pname, "nth-last-child") == 0);
+                int fn_ntype = (css_stricmp(pname, "nth-of-type") == 0);
+                int fn_nltype = (css_stricmp(pname, "nth-last-of-type") == 0);
+                int fn_is = (css_stricmp(pname, "is") == 0);
+                int fn_where = (css_stricmp(pname, "where") == 0);
                 if (!allow_pseudo && fn_not)
                     return 0;
                 nx(p);
@@ -3708,6 +4143,7 @@ static int parse_compound(struct css_parser *p, struct sel_build *sb,
                     struct css_compound *cp;
                     int base = sb->nsimple;
                     int base_parts = sb->nparts;
+                    int outer_pe = sb->pseudo_element;
                     int n;
                     skip_ws(p);
                     /* :not() takes one compound and no combinators. Its
@@ -3719,6 +4155,9 @@ static int parse_compound(struct css_parser *p, struct sel_build *sb,
                      * is deliberately left alone here. */
                     if (!parse_compound(p, sb, 0))
                         return 0;
+                    if (sb->pseudo_element != outer_pe)
+                        return 0;   /* pseudo-elements cannot nest in :not() */
+                    sb->pseudo_element = outer_pe;
                     sb->nparts = base_parts;
                     skip_ws(p);
                     if (p->tok.type != T_RPAREN)
@@ -3752,18 +4191,101 @@ static int parse_compound(struct css_parser *p, struct sel_build *sb,
                     count++;
                     continue;
                 }
-                if (fn_nth || fn_nthl) {
+                if (fn_nth || fn_nthl || fn_ntype || fn_nltype) {
                     int32_t a = 0, b = 0;
                     if (!parse_nth(p, &a, &b))
                         return 0;
                     s = sb_add(sb);
                     if (!s) return 0;
                     s->kind = CSS_SIMPLE_PSEUDO;
-                    s->pseudo = (uint8_t)(fn_nth ? CSS_PSEUDO_NTH_CHILD
-                                                 : CSS_PSEUDO_NTH_LAST_CHILD);
+                    s->pseudo = (uint8_t)(fn_nth ? CSS_PSEUDO_NTH_CHILD :
+                                          fn_nthl ? CSS_PSEUDO_NTH_LAST_CHILD :
+                                          fn_ntype ? CSS_PSEUDO_NTH_OF_TYPE :
+                                                     CSS_PSEUDO_NTH_LAST_OF_TYPE);
                     s->a = a;
                     s->b = b;
                     sb->spec_b++;
+                    count++;
+                    continue;
+                }
+                if (fn_is || fn_where) {
+                    struct css_compound tmp[8];
+                    struct css_compound *list;
+                    int base = sb->nsimple;
+                    int base_parts = sb->nparts;
+                    int sa0 = sb->spec_a, sb0 = sb->spec_b, sc0 = sb->spec_c;
+                    int best_a = 0, best_b = 0, best_c = 0;
+                    int narg = 0;
+                    for (;;) {
+                        int first_arg, n, da, db, dc;
+                        int cur_a, cur_b, cur_c;
+                        struct css_simple *cpy;
+                        skip_ws(p);
+                        if (narg >= 8)
+                            return 0;
+                        int outer_pe = sb->pseudo_element;
+                        first_arg = sb->nsimple;
+                        cur_a = sb->spec_a;
+                        cur_b = sb->spec_b;
+                        cur_c = sb->spec_c;
+                        if (!parse_compound(p, sb, 1))
+                            return 0;
+                        if (sb->pseudo_element != outer_pe)
+                            return 0;   /* pseudo-elements cannot nest in :is() */
+                        sb->pseudo_element = outer_pe;
+                        sb->nparts = base_parts;
+                        n = sb->nsimple - first_arg;
+                        if (n <= 0)
+                            return 0;
+                        cpy = (struct css_simple *)arena_alloc(&p->ss->arena,
+                                  sizeof(struct css_simple) * (unsigned long)n);
+                        if (!cpy)
+                            return 0;
+                        memcpy(cpy, &sb->simples[first_arg],
+                               sizeof(struct css_simple) * (unsigned long)n);
+                        tmp[narg].simples = cpy;
+                        tmp[narg].n = n;
+                        tmp[narg].combinator = CSS_COMB_NONE;
+                        narg++;
+                        da = sb->spec_a - cur_a;
+                        db = sb->spec_b - cur_b;
+                        dc = sb->spec_c - cur_c;
+                        if (narg == 1 || da > best_a ||
+                            (da == best_a && db > best_b) ||
+                            (da == best_a && db == best_b && dc > best_c)) {
+                            best_a = da; best_b = db; best_c = dc;
+                        }
+                        skip_ws(p);
+                        if (p->tok.type == T_COMMA) {
+                            nx(p);
+                            continue;
+                        }
+                        if (p->tok.type != T_RPAREN)
+                            return 0;
+                        nx(p);
+                        break;
+                    }
+                    list = (struct css_compound *)arena_alloc(&p->ss->arena,
+                               sizeof(struct css_compound) * (unsigned long)narg);
+                    if (!list)
+                        return 0;
+                    memcpy(list, tmp,
+                           sizeof(struct css_compound) * (unsigned long)narg);
+                    sb->spec_a = sa0;
+                    sb->spec_b = sb0;
+                    sb->spec_c = sc0;
+                    if (fn_is) {
+                        sb->spec_a += best_a;
+                        sb->spec_b += best_b;
+                        sb->spec_c += best_c;
+                    }
+                    sb->nsimple = base;
+                    s = sb_add(sb);
+                    if (!s) return 0;
+                    s->kind = CSS_SIMPLE_PSEUDO;
+                    s->pseudo = (uint8_t)(fn_is ? CSS_PSEUDO_IS : CSS_PSEUDO_WHERE);
+                    s->sub = list;
+                    s->a = narg;
                     count++;
                     continue;
                 }
@@ -3784,10 +4306,23 @@ static int parse_compound(struct css_parser *p, struct sel_build *sb,
                 return 0;
             }
             nx(p);
+            if (css_stricmp(pname, "before") == 0 ||
+                css_stricmp(pname, "after") == 0) {
+                /* CSS2 syntax used one colon for these two; the double
+                 * colon form is the CSS3 spelling of the same elements. */
+                if (!allow_pseudo || sb->pseudo_element) {
+                    sb->unsupported = 1;
+                    return 0;
+                }
+                sb->pseudo_element = css_stricmp(pname, "before") == 0
+                    ? CSS_PE_BEFORE : CSS_PE_AFTER;
+                sb->spec_c++;          /* pseudo-elements count as types */
+                count++;
+                continue;
+            }
             if (is_element) {
-                /* ::before / ::after generate content we cannot render,
-                 * so this selector is dropped - but its siblings in the
-                 * list survive. */
+                /* Other pseudo-elements are parsed far enough to drop only
+                 * this selector; its comma-list siblings survive. */
                 sb->unsupported = 1;
                 return 0;
             }
@@ -3958,6 +4493,7 @@ static int parse_selector(struct css_parser *p, struct sel_build *sb)
     sb->nsimple = 0;
     sb->nparts = 0;
     sb->spec_a = sb->spec_b = sb->spec_c = 0;
+    sb->pseudo_element = CSS_PE_NONE;
     sb->overflowed = 0;
     sb->unsupported = 0;
 
@@ -3983,6 +4519,11 @@ static int parse_selector(struct css_parser *p, struct sel_build *sb)
             comb = CSS_COMB_DESCENDANT;
         } else {
             break;
+        }
+        if (sb->pseudo_element) {
+            /* A pseudo-element may only terminate the rightmost compound. */
+            sb->unsupported = 1;
+            return 0;
         }
         if (!parse_compound(p, sb, 1))
             return 0;
@@ -4077,6 +4618,7 @@ static void parse_qualified_rule(struct css_parser *p)
                 sels[nsel].nparts = sb.nparts;
                 sels[nsel].specificity =
                     pack_spec(sb.spec_a, sb.spec_b, sb.spec_c);
+                sels[nsel].pseudo_element = (uint8_t)sb.pseudo_element;
                 nsel++;
             }
         }
@@ -4625,6 +5167,162 @@ static int parse_supports_or(struct css_parser *p)
     return value;
 }
 
+
+/* Parse the body of @keyframes. The at-keyword itself and the white space
+ * before the name have already been consumed by parse_at_rule(). Malformed
+ * stop selectors invalidate only their own block; malformed declarations are
+ * dropped by the ordinary declaration parser. */
+static void parse_keyframes_rule(struct css_parser *p)
+{
+    char namebuf[CSS_MAX_IDENT];
+    const char *name = 0;
+    struct css_keyframes *kf;
+
+    skip_ws(p);
+    if ((p->tok.type == T_IDENT || p->tok.type == T_STRING) &&
+        p->tok.tlen < CSS_MAX_IDENT) {
+        memcpy(namebuf, p->tok.text, (unsigned long)p->tok.tlen + 1);
+        name = arena_str(&p->ss->arena, namebuf, (unsigned long)p->tok.tlen);
+        nx(p);
+    }
+    skip_ws(p);
+    if (!name || p->tok.type != T_LBRACE) {
+        while (p->tok.type != T_LBRACE && p->tok.type != T_SEMI &&
+               p->tok.type != T_EOF)
+            nx(p);
+        if (p->tok.type == T_SEMI) {
+            nx(p);
+            return;
+        }
+        if (p->tok.type == T_LBRACE) {
+            nx(p);
+            skip_block(p);
+        }
+        return;
+    }
+    nx(p);                         /* consume the outer '{' */
+
+    if (p->ss->nkf >= CSS_MAX_KEYFRAMES) {
+        p->ss->truncated = 1;
+        skip_block(p);
+        return;
+    }
+    kf = (struct css_keyframes *)arena_alloc(&p->ss->arena, sizeof(*kf));
+    if (!kf) {
+        skip_block(p);
+        return;
+    }
+    memset(kf, 0, sizeof(*kf));
+    kf->name = name;
+    p->ss->kfs[p->ss->nkf++] = kf;
+
+    for (;;) {
+        int32_t offsets[CSS_MAX_KEYFRAME_STOPS];
+        int noff = 0, valid = 1, expect_sel = 1;
+        struct css_decl *decls = 0;
+        int ndecl = 0, i;
+
+        skip_ws(p);
+        if (p->tok.type == T_RBRACE) {
+            nx(p);
+            break;
+        }
+        if (p->tok.type == T_EOF)
+            break;
+
+        while (p->tok.type != T_LBRACE && p->tok.type != T_EOF &&
+               p->tok.type != T_RBRACE) {
+            skip_ws(p);
+            if (p->tok.type == T_LBRACE || p->tok.type == T_EOF ||
+                p->tok.type == T_RBRACE)
+                break;
+            if (expect_sel) {
+                int32_t off = -1;
+                if (p->tok.type == T_PERCENT &&
+                    p->tok.num >= 0 && p->tok.num <= 100000) {
+                    off = p->tok.num / 100;
+                } else if (p->tok.type == T_IDENT &&
+                           css_stricmp(p->tok.text, "from") == 0) {
+                    off = 0;
+                } else if (p->tok.type == T_IDENT &&
+                           css_stricmp(p->tok.text, "to") == 0) {
+                    off = 1000;
+                } else {
+                    valid = 0;
+                }
+                if (off >= 0) {
+                    if (noff < CSS_MAX_KEYFRAME_STOPS)
+                        offsets[noff++] = off;
+                    else {
+                        valid = 0;
+                        p->ss->truncated = 1;
+                    }
+                }
+                expect_sel = 0;
+                nx(p);
+                continue;
+            }
+            if (p->tok.type == T_COMMA) {
+                expect_sel = 1;
+                nx(p);
+                continue;
+            }
+            valid = 0;
+            nx(p);
+        }
+        if (expect_sel && noff > 0)
+            valid = 0;               /* trailing comma */
+        skip_ws(p);
+        if (p->tok.type == T_EOF)
+            break;
+        if (p->tok.type == T_RBRACE) {
+            nx(p);
+            break;
+        }
+        if (p->tok.type != T_LBRACE)
+            continue;
+        nx(p);
+        if (!valid || noff <= 0) {
+            skip_block(p);
+            continue;
+        }
+
+        parse_block(p);              /* consumes the stop block's '}' */
+        ndecl = p->nblock;
+        if (ndecl > 0) {
+            decls = (struct css_decl *)arena_alloc(&p->ss->arena,
+                        sizeof(struct css_decl) * (unsigned long)ndecl);
+            if (decls)
+                memcpy(decls, p->block,
+                       sizeof(struct css_decl) * (unsigned long)ndecl);
+            else
+                ndecl = 0;
+        }
+        for (i = 0; i < noff; i++) {
+            if (kf->nstops >= CSS_MAX_KEYFRAME_STOPS) {
+                p->ss->truncated = 1;
+                break;
+            }
+            kf->stops[kf->nstops].offset = offsets[i];
+            kf->stops[kf->nstops].decls = decls;
+            kf->stops[kf->nstops].ndecl = decls ? ndecl : 0;
+            kf->nstops++;
+        }
+    }
+
+    /* Stops are sorted by offset but the sort is stable, so duplicate stops
+     * keep source order; interpolation uses the last duplicate. */
+    {
+        int i, j;
+        for (i = 1; i < kf->nstops; i++) {
+            struct css_keyframe_stop tmp = kf->stops[i];
+            for (j = i; j > 0 && kf->stops[j - 1].offset > tmp.offset; j--)
+                kf->stops[j] = kf->stops[j - 1];
+            kf->stops[j] = tmp;
+        }
+    }
+}
+
 static void parse_at_rule(struct css_parser *p)
 {
     char name[CSS_MAX_IDENT];
@@ -4632,6 +5330,10 @@ static void parse_at_rule(struct css_parser *p)
     memcpy(name, p->tok.text, (unsigned long)p->tok.tlen + 1);
     nx(p);
 
+    if (css_stricmp(name, "keyframes") == 0) {
+        parse_keyframes_rule(p);
+        return;
+    }
     if (css_stricmp(name, "media") == 0) {
         int idx = parse_media_list(p, current_media(p));
         if (p->tok.type != T_LBRACE) {
@@ -5019,6 +5721,7 @@ struct css_stylesheet *css_parse_style_attr(const char *text)
             ss->rules[0].sel.parts = cp;
             ss->rules[0].sel.nparts = 1;
             ss->rules[0].sel.specificity = 0;
+            ss->rules[0].sel.pseudo_element = CSS_PE_NONE;
             ss->rules[0].decls = d;
             ss->rules[0].ndecl = p->nblock;
             ss->rules[0].customs = cd;
@@ -5056,6 +5759,32 @@ const struct css_rule *css_rule_at(const struct css_stylesheet *ss, int i)
     if (!ss || i < 0 || i >= ss->nrule)
         return 0;
     return &ss->rules[i];
+}
+
+int css_keyframes_count(const struct css_stylesheet *ss)
+{
+    return ss ? ss->nkf : 0;
+}
+
+const struct css_keyframes *css_keyframes_at(const struct css_stylesheet *ss, int i)
+{
+    if (!ss || i < 0 || i >= ss->nkf)
+        return 0;
+    return ss->kfs[i];
+}
+
+const struct css_keyframes *css_keyframes_find(const struct css_stylesheet *ss,
+                                                const char *name)
+{
+    int i;
+    if (!ss || !name)
+        return 0;
+    /* Later rules win, as they do for every other CSS construct. */
+    for (i = ss->nkf - 1; i >= 0; i--)
+        if (ss->kfs[i] && ss->kfs[i]->name &&
+            strcmp(ss->kfs[i]->name, name) == 0)
+            return ss->kfs[i];
+    return 0;
 }
 
 int css_truncated(const struct css_stylesheet *ss)
@@ -5284,6 +6013,26 @@ static int nth_ok(int index, int32_t a, int32_t b)
 static int match_compound(const struct css_compound *cp, void *e,
                           const struct css_elem_ops *ops, int depth);
 
+static int sibling_type_index(void *e, const struct css_elem_ops *ops,
+                              int from_end)
+{
+    void *(*step)(void *) = from_end ? ops->next : ops->prev;
+    const char *tag = ops->tag ? ops->tag(e) : 0;
+    void *q;
+    int i = 1;
+    if (!step || !tag)
+        return 1;
+    for (q = step(e); q; q = step(q)) {
+        const char *qt = ops->tag ? ops->tag(q) : 0;
+        if (qt && strcmp(qt, tag) == 0) {
+            i++;
+            if (i > 100000)
+                break;
+        }
+    }
+    return i;
+}
+
 static int match_pseudo(const struct css_simple *s, void *e,
                         const struct css_elem_ops *ops, int depth)
 {
@@ -5301,6 +6050,10 @@ static int match_pseudo(const struct css_simple *s, void *e,
         return nth_ok(sibling_index(e, ops, 0), s->a, s->b);
     case CSS_PSEUDO_NTH_LAST_CHILD:
         return nth_ok(sibling_index(e, ops, 1), s->a, s->b);
+    case CSS_PSEUDO_NTH_OF_TYPE:
+        return nth_ok(sibling_type_index(e, ops, 0), s->a, s->b);
+    case CSS_PSEUDO_NTH_LAST_OF_TYPE:
+        return nth_ok(sibling_type_index(e, ops, 1), s->a, s->b);
     case CSS_PSEUDO_FIRST_OF_TYPE: {
         const char *t = ops->tag(e);
         void *q;
@@ -5349,7 +6102,9 @@ static int match_pseudo(const struct css_simple *s, void *e,
     case CSS_PSEUDO_FOCUS:
         return (st & CSS_STATE_FOCUS) != 0;
     case CSS_PSEUDO_CHECKED:
-        return (st & CSS_STATE_CHECKED) != 0;
+        return (st & CSS_STATE_CHECKED) != 0 ||
+               (ops->attr && (ops->attr(e, "checked") != 0 ||
+                              ops->attr(e, "selected") != 0));
     case CSS_PSEUDO_DISABLED:
         return (st & CSS_STATE_DISABLED) != 0 ||
                (ops->attr && ops->attr(e, "disabled") != 0);
@@ -5360,6 +6115,16 @@ static int match_pseudo(const struct css_simple *s, void *e,
         if (!s->sub || depth >= 2)
             return 0;
         return !match_compound(s->sub, e, ops, depth + 1);
+    case CSS_PSEUDO_IS:
+    case CSS_PSEUDO_WHERE: {
+        int i;
+        if (!s->sub || depth >= 2)
+            return 0;
+        for (i = 0; i < s->a; i++)
+            if (match_compound(&s->sub[i], e, ops, depth + 1))
+                return 1;
+        return 0;
+    }
     default:
         return 0;
     }
@@ -5451,13 +6216,21 @@ int css_selector_matches(const struct css_selector *sel, void *e,
 {
     if (!sel || !e || !ops || !ops->tag || sel->nparts <= 0)
         return 0;
+    if (sel->pseudo_element != CSS_PE_NONE)
+        return 0;   /* pseudo-elements are not members of the element tree */
     return match_chain(sel, sel->nparts - 1, e, ops);
+}
+
+int css_rule_pseudo_element(const struct css_rule *r)
+{
+    return r ? r->sel.pseudo_element : CSS_PE_NONE;
 }
 
 #define MAX_CAND_LISTS 40
 
-int css_match(const struct css_stylesheet *ss, void *e,
-              const struct css_elem_ops *ops, css_match_fn cb, void *ctx)
+int css_match_ex(const struct css_stylesheet *ss, void *e,
+                 const struct css_elem_ops *ops, css_match_fn cb, void *ctx,
+                 unsigned flags)
 {
     const int *lists[MAX_CAND_LISTS];
     int lens[MAX_CAND_LISTS], pos[MAX_CAND_LISTS];
@@ -5530,6 +6303,9 @@ int css_match(const struct css_stylesheet *ss, void *e,
             const struct css_rule *r = &ss->rules[bestv];
             if (!rule_enabled(ss, r))
                 continue;
+            if (r->sel.pseudo_element != CSS_PE_NONE &&
+                !(flags & CSS_MATCH_F_INCLUDE_PSEUDO))
+                continue;
             if (!match_chain(&r->sel, r->sel.nparts - 1, e, ops))
                 continue;
             stat_matched++;
@@ -5539,4 +6315,10 @@ int css_match(const struct css_stylesheet *ss, void *e,
         }
     }
     return found;
+}
+
+int css_match(const struct css_stylesheet *ss, void *e,
+              const struct css_elem_ops *ops, css_match_fn cb, void *ctx)
+{
+    return css_match_ex(ss, e, ops, cb, ctx, 0);
 }

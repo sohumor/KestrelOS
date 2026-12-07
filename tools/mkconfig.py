@@ -120,7 +120,7 @@ OPTIONS = [
     Option("CONFIG_WM", "y",
            kernel=["kernel/wm.c"],
            apps=["about", "browser", "desktop", "gcalc", "gclock",
-                 "gfiles", "gpaint", "settings", "sysmon", "terminal"],
+                 "gfiles", "gpaint", "gview", "settings", "sysmon", "terminal"],
            requires=["CONFIG_GRAPHICS"],
            help="Compositor, window manager and the GUI apps."),
     Option("CONFIG_MOUSE", "y",

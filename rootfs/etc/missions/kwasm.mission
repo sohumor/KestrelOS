@@ -1,0 +1,10 @@
+# Kestrel mission manifest
+app: KWasm
+exec: /bin/kwasm
+mission: Run sandboxed WebAssembly 1.0 modules
+fs.read: /lib /etc /doc ~ /tmp
+fs.write: none
+net: none
+device: none
+ipc: slip pulse
+spawn: no

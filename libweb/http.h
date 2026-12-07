@@ -122,7 +122,7 @@ struct http_header {
 
 struct http_response {
     int status;                 /* 100..599 */
-    int http_minor;             /* 0 or 1 */
+    int http_minor;             /* 0, 1, or 2 */
     char *reason;
     struct http_header *headers;
     int nheaders;
@@ -222,6 +222,22 @@ void http_client_stats(const struct http_client *c, struct http_stats *out);
  * and must http_response_free() it. */
 int http_fetch(struct http_client *c, const struct http_request *req,
                struct http_response *res);
+
+/* Fetch up to eight independent requests as one batch. Entries which are
+ * simple GET/HEAD HTTPS requests with no body and with both HTTP_F_NO_CACHE
+ * and HTTP_F_NO_REDIRECT set are eligible for HTTP/2 multiplexing; contiguous
+ * eligible entries for one origin are started together before the client
+ * waits for any response. Every other entry transparently uses the ordinary
+ * serialized http_fetch() path, preserving redirect/cache/cookie semantics.
+ *
+ * `errors[i]` receives the per-entry result. Entries with HTTP_OK own
+ * `responses[i]` and must be released with http_response_free(). The return
+ * value is HTTP_OK when every entry succeeded, otherwise the first negative
+ * per-entry error. `errors` may be NULL only when count is zero. */
+#define HTTP_FETCH_MANY_MAX 8
+int http_fetch_many(struct http_client *c, const struct http_request *reqs,
+                    struct http_response *responses, int *errors,
+                    unsigned long count);
 
 /* One-shot GET into memory. */
 int http_get_url(struct http_client *c, const char *url,

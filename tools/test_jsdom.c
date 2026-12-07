@@ -6,6 +6,7 @@
 
 #include "../libweb/dom.h"
 #include "../libweb/jsdom.h"
+#include "../libweb/ws.h"
 
 static int checks;
 static int failures;
@@ -775,6 +776,312 @@ static void test_wave8b_features(void)
           ((px >> 8) & 0xffu) > 210u && al >= 120u && al <= 135u,
           "w8b translated gradient + globalAlpha scales alpha and shifts stops");
 
+    jsdom_free(j);
+    dom_document_free(doc);
+}
+
+/* Deterministic in-memory WebSocket echo server used through the jsdom
+ * websocket transport injection point. Client frames are masked; the mock
+ * validates and unmasks them, then queues an unmasked server echo. */
+struct ws_mock_transport {
+    unsigned char inbuf[8192];
+    unsigned long inlen;
+    unsigned long inpos;
+    unsigned char outbuf[8192];
+    unsigned long outlen;
+    unsigned int echoed_frames;
+};
+
+static int ws_out_has(const struct ws_mock_transport *m,
+                      const char *needle)
+{
+    unsigned long n = strlen(needle);
+    unsigned long i;
+
+    if (!m || n > m->outlen)
+        return 0;
+    for (i = 0; i + n <= m->outlen; i++)
+        if (!memcmp(m->outbuf + i, needle, n))
+            return 1;
+    return 0;
+}
+
+static int ws_mock_read(void *user, void *buf, int len)
+{
+    struct ws_mock_transport *m = (struct ws_mock_transport *)user;
+    unsigned long avail = m->inlen - m->inpos;
+
+    if (!avail)
+        return WS_E_WOULDBLOCK;
+    if ((unsigned long)len > avail)
+        len = (int)avail;
+    memcpy(buf, m->inbuf + m->inpos, (unsigned long)len);
+    m->inpos += (unsigned long)len;
+    return len;
+}
+
+static void ws_mock_server_frame(struct ws_mock_transport *m, int opcode,
+                                 const void *payload, unsigned long len)
+{
+    unsigned char frame[1024];
+    unsigned long frame_len = 0;
+
+    if (len > 512)
+        return;
+    if (ws_frame_build(frame, sizeof(frame), opcode, 1, payload, len, 0,
+                       &frame_len) != WS_OK)
+        return;
+    if (m->inlen + frame_len <= sizeof(m->inbuf)) {
+        memcpy(m->inbuf + m->inlen, frame, frame_len);
+        m->inlen += frame_len;
+        m->echoed_frames++;
+    }
+}
+
+static int ws_mock_write(void *user, const void *buf, int len)
+{
+    struct ws_mock_transport *m = (struct ws_mock_transport *)user;
+    struct ws_frame_info info;
+    unsigned char payload[1024];
+    const unsigned char *wire = (const unsigned char *)buf;
+
+    if (m->outlen + (unsigned long)len <= sizeof(m->outbuf)) {
+        memcpy(m->outbuf + m->outlen, buf, (unsigned long)len);
+        m->outlen += (unsigned long)len;
+    }
+    /* HTTP starts with 'G'; client data frames start with FIN set. The test
+     * payloads are small enough that every frame is written in one chunk. */
+    if (len >= 2 && (wire[0] & 0x80) &&
+        (wire[0] & 15) != 0 && (wire[0] & 15) <= 10 &&
+        ws_frame_parse_header(wire, (unsigned long)len, &info) == WS_OK &&
+        info.masked && info.header_len + info.payload_len <= (uint64_t)len &&
+        info.payload_len <= sizeof(payload)) {
+        memcpy(payload, wire + info.header_len,
+               (unsigned long)info.payload_len);
+        ws_frame_apply_mask(payload, (unsigned long)info.payload_len,
+                            info.mask);
+        if (info.opcode == WS_OP_TEXT || info.opcode == WS_OP_BINARY ||
+            info.opcode == WS_OP_CLOSE)
+            ws_mock_server_frame(m, info.opcode, payload,
+                                 (unsigned long)info.payload_len);
+    }
+    return len;
+}
+
+static int ws_mock_timeout(void *user, int ms)
+{
+    (void)user;
+    (void)ms;
+    return 0;
+}
+
+static void ws_mock_close(void *user)
+{
+    (void)user;
+}
+
+static int ws_mock_open(void *user, const char *host, int port, int secure,
+                        struct ws_transport *out, char *err,
+                        unsigned long errsz)
+{
+    struct ws_mock_transport *m = (struct ws_mock_transport *)user;
+
+    (void)port; (void)secure; (void)err; (void)errsz;
+    if (!host || strcmp(host, "ws.example.test"))
+        return WS_E_DNS;
+    memset(out, 0, sizeof(*out));
+    out->ctx = m;
+    out->read = ws_mock_read;
+    out->write = ws_mock_write;
+    out->set_timeout = ws_mock_timeout;
+    out->close = ws_mock_close;
+    return WS_OK;
+}
+
+static int ws_mock_random(void *user, uint8_t *out, unsigned long len)
+{
+    unsigned long i;
+
+    (void)user;
+    for (i = 0; i < len; i++)
+        out[i] = (uint8_t)(i * 17 + 3);
+    return 0;
+}
+
+static void ws_mock_handshake(struct ws_mock_transport *m)
+{
+    /* ws_mock_random produces client key AxQlNkdYaXqLnK2+z+DxAg==. */
+    static const char response[] =
+        "HTTP/1.1 101 Switching Protocols\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Accept: 0dUxmzmR6DcB2mK90oFaPbhS9rE=\r\n"
+        "Sec-WebSocket-Protocol: chat\r\n"
+        "\r\n";
+
+    memset(m, 0, sizeof(*m));
+    memcpy(m->inbuf, response, sizeof(response) - 1);
+    m->inlen = sizeof(response) - 1;
+}
+
+static struct jsdom *ws_test_dom(struct dom_document **doc_out,
+                                 struct ws_mock_transport *mock,
+                                 const char *url)
+{
+    static const char html[] = "<!doctype html><html><body></body></html>";
+    struct jsdom_config cfg;
+    struct ws_open_config ws;
+    struct dom_document *doc;
+    struct jsdom *j;
+
+    doc = html_parse_document(html, sizeof(html) - 1);
+    if (!doc)
+        return 0;
+    ws_mock_handshake(mock);
+    ws_open_config_default(&ws);
+    ws.open = ws_mock_open;
+    ws.user = mock;
+    ws.random = ws_mock_random;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.url = url;
+    cfg.websocket = &ws;
+    j = jsdom_new(doc, &cfg);
+    if (!j) {
+        dom_document_free(doc);
+        return 0;
+    }
+    *doc_out = doc;
+    return j;
+}
+
+static void test_websocket_features(void)
+{
+    struct ws_mock_transport mock;
+    struct dom_document *doc = 0;
+    struct jsdom *j;
+    char err[256];
+    const char *v;
+
+    j = ws_test_dom(&doc, &mock, "https://example.test/ws-text");
+    CHECK(j != 0, "WebSocket text jsdom created");
+    if (!j)
+        return;
+    CHECK(jsdom_eval(j,
+          "var ws=new WebSocket('ws://ws.example.test/socket','chat');"
+          "window.wslog=[];"
+          "if(!(ws instanceof WebSocket) || !(ws instanceof EventTarget))"
+          " throw Error('WebSocket prototype chain');"
+          "if(ws.readyState!==WebSocket.CONNECTING || ws.readyState!==0)"
+          " throw Error('constructor readyState');"
+          "if(ws.url!=='ws://ws.example.test/socket' || ws.protocol!=='' ||"
+          " ws.bufferedAmount!==0 || ws.binaryType!=='blob' || ws.extensions!=='' || ws.OPEN!==1 || ws.CLOSED!==3)"
+          " throw Error('initial WebSocket properties');"
+          "var early=false; try{ws.send('early');}catch(e){early=true;}"
+          "if(!early) throw Error('send before open accepted');"
+          "var badclose=false; try{ws.close(1005);}catch(e){badclose=true;}"
+          "if(!badclose) throw Error('reserved close code accepted');"
+          "var badreason=false;"
+          "try{ws.close(1000,new Array(125).join('x'));}catch(e){badreason=true;}"
+          "if(!badreason) throw Error('long close reason accepted');"
+          "ws.onopen=function(ev){"
+          " wslog.push('open:'+ws.readyState+':'+ws.protocol+':'+ev.type);"
+          " ws.send('hello');"
+          "};"
+          "ws.onmessage=function(ev){"
+          " wslog.push('message:'+ws.readyState+':'+ev.data+':'+(typeof ev.data));"
+          " ws.close(1000,'done');"
+          "};"
+          "ws.onerror=function(){wslog.push('error');};"
+          "ws.onclose=function(ev){"
+          " wslog.push('close:'+ws.readyState+':'+ev.code+':'+ev.reason+':'+ev.wasClean);"
+          " document.body.setAttribute('data-ws-events',wslog.join('|'));"
+          "};"
+          "if(wslog.length!==0) throw Error('open fired synchronously');",
+          "websocket-text.js", err, sizeof(err)) == 0,
+          err[0] ? err : "WebSocket constructor and validation");
+    CHECK(!dom_get_attr(doc->body, "data-ws-events"),
+          "WebSocket events wait for jsdom_pump checkpoint");
+    CHECK(jsdom_pump(j, err, sizeof(err)) > 0,
+          err[0] ? err : "WebSocket pump progresses connection");
+    v = dom_get_attr(doc->body, "data-ws-events");
+    CHECK(v != 0, "WebSocket close handler serialized events");
+    CHECK(v && strstr(v, "open:1:chat:open") != 0,
+          "WebSocket open event, OPEN readyState and selected protocol");
+    CHECK(v && strstr(v, "message:1:hello:string") != 0,
+          "WebSocket echo text message event data");
+    CHECK(v && strstr(v, "close:3:1000:done:true") != 0,
+          "WebSocket close metadata and clean handshake");
+    CHECK(v && strstr(v, "open:1:chat:open|message:1:hello:string|close:3:1000:done:true") != 0,
+          "WebSocket event order open-message-close");
+    CHECK(mock.echoed_frames >= 2,
+          "mock server echoed text and close frames");
+    CHECK(ws_out_has(&mock, "Sec-WebSocket-Key: AxQlNkdYaXqLnK2+z+DxAg=="),
+          "WebSocket client sent deterministic upgrade key");
+    CHECK(ws_out_has(&mock, "Sec-WebSocket-Protocol: chat"),
+          "WebSocket client offered subprotocol");
+    CHECK(ws_out_has(&mock, "Origin: https://example.test"),
+          "WebSocket client sends page Origin");
+    err[0] = 0;
+    CHECK(jsdom_eval(j,
+          "try{"
+          " var abortws=new WebSocket('ws://example.test/chat');"
+          " window.abortlog=[];"
+          " abortws.onerror=function(){window.abortlog.push('error'+abortws.readyState);};"
+          " abortws.onclose=function(ev){window.abortlog.push('close'+abortws.readyState+':'+ev.code+':'+ev.wasClean);"
+          "  document.body.setAttribute('data-ws-connect-close',window.abortlog.join('|'));};"
+          " abortws.close();"
+          " if(abortws.readyState!==2)throw Error('closing state');"
+          "}catch(e){document.body.setAttribute('data-ws-connect-close','throw:'+e.message);}",
+          "websocket-connect-close.js", err, sizeof(err)) == JS_OK,
+          "WebSocket close while CONNECTING evaluates");
+    CHECK(jsdom_pump(j, err, sizeof(err)) >= 0,
+          "WebSocket close-while-connecting pump");
+    v = dom_get_attr(doc->body, "data-ws-connect-close");
+    CHECK(v && !strcmp(v, "error2|close3:1006:false"),
+          "WebSocket close while CONNECTING fails asynchronously");
+    jsdom_free(j);
+    dom_document_free(doc);
+
+    j = ws_test_dom(&doc, &mock, "https://example.test/ws-binary");
+    CHECK(j != 0, "WebSocket binary jsdom created");
+    if (!j)
+        return;
+    CHECK(jsdom_eval(j,
+          "var ws=new WebSocket('ws://ws.example.test/binary','chat');"
+          "window.binlog=[];"
+          "ws.onopen=function(){"
+          " ws.binaryType='arraybuffer';"
+          " var bytes=new Uint8Array(3); bytes[0]=1; bytes[1]=2; bytes[2]=3;"
+          " ws.send(bytes.buffer);"
+          "};"
+          "ws.onmessage=function(ev){"
+          " if(ev.data instanceof ArrayBuffer){"
+          "  var view=new Uint8Array(ev.data);"
+          "  binlog.push('ab:'+ev.data.byteLength+':'+view[0]+','+view[1]+','+view[2]);"
+          "  ws.binaryType='blob';"
+          "  var bytes=new Uint8Array(3); bytes[0]=4; bytes[1]=5; bytes[2]=6;"
+          "  ws.send(bytes.buffer);"
+          " } else if(ev.data instanceof Blob){"
+          "  binlog.push('blob:'+ev.data.size+':'+ev.data.type);"
+          "  ws.close();"
+          " } else throw Error('binary message type');"
+          "};"
+          "ws.onclose=function(ev){"
+          " document.body.setAttribute('data-ws-binary',binlog.join('|')+':ready'+ws.readyState+':code'+ev.code);"
+          "};",
+          "websocket-binary.js", err, sizeof(err)) == 0,
+          err[0] ? err : "WebSocket binary constructor");
+    CHECK(jsdom_pump(j, err, sizeof(err)) > 0,
+          err[0] ? err : "WebSocket binary pump");
+    v = dom_get_attr(doc->body, "data-ws-binary");
+    CHECK(v && strstr(v, "ab:3:1,2,3") != 0,
+          "WebSocket binary echo honors ArrayBuffer binaryType");
+    CHECK(v && strstr(v, "blob:3:") != 0,
+          "WebSocket binaryType blob produces Blob");
+    CHECK(v && strstr(v, ":ready3:code1005") != 0,
+          "WebSocket close event observes CLOSED state and no-status code");
+    CHECK(mock.echoed_frames >= 3,
+          "mock server echoed two binary frames and close");
     jsdom_free(j);
     dom_document_free(doc);
 }
@@ -2889,6 +3196,7 @@ int main(void)
     dom_document_free(doc);
     web_storage_free(session_store);
     web_storage_free(local_store);
+    test_websocket_features();
     test_wave5b_features();
     test_wave8b_features();
     printf("%d passed, %d failed\n", checks - failures, failures);

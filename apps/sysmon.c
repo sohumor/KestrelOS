@@ -10,7 +10,6 @@
 
 #define DEF_W          820
 #define DEF_H          560
-#define HEADER_H       46
 #define MAX_PROCS      128
 #define MAX_PULSES     256
 #define HIST_LEN       60
@@ -36,6 +35,36 @@ enum flight_subview {
 };
 
 static int active_tab = TAB_RESOURCES;
+
+/* Scale-aware chrome metrics.  Each formula is exact for the historical
+ * 8x16 normal tier (body) and 6x12 small tier. */
+static int ui_bw(void) { return gui_ui_font_w(); }
+static int ui_bh(void) { return gui_ui_font_h(); }
+static int ui_sh(void)
+{
+    return font_get_ui(FONT_SMALL, FONT_REGULAR, FONT_ROMAN)->h;
+}
+static int header_h(void) { return ui_bh() + 30; }      /* 46 normally */
+static int ui_ctl_h(void) { return ui_bh() + 10; }      /* 26 normally */
+static int ui_bigbtn_h(void) { return ui_bh() + 18; }   /* 34 normally */
+static int ui_hdr_h(void) { return ui_sh() + 12; }      /* 24 normally */
+static int ui_row_body(void) { return ui_bh() + 8; }    /* 24 normally */
+static int ui_row_small(void) { return ui_sh() + 10; }  /* 22 normally */
+static int ui_foot_h(void) { return ui_sh() + 16; }     /* 28 normally */
+static int ui_xscale(int px) { return (px * ui_bw() + 4) / 8; }
+static int ui_button_w(const char *label, int minimum)
+{
+    int w = gui_measure_text_aa(label, FONT_BODY, FONT_REGULAR,
+                                FONT_ROMAN, 0) + 16;
+    return w > minimum ? w : minimum;
+}
+static void draw_mono_scaled(gui_window *win, int x, int y, const char *s,
+                             uint32_t fg, long bg)
+{
+    gui_draw_text_aa(win, x, y, s, FONT_BODY, FONT_REGULAR, FONT_ROMAN,
+                     fg, bg);
+}
+#define HEADER_H header_h()
 
 /* System telemetry state */
 static int cpu_hist[HIST_LEN];
@@ -502,11 +531,15 @@ static void paint_header(gui_window *win, gui_ui *ui)
     tabs[2] = "Kernel Pulses";
     tabs[3] = "Flight Deck";
 
-    x = w >= 680 ? 174 : 158;
+    x = 44 + gui_measure_text_aa("System Monitor", FONT_BODY, FONT_BOLD,
+                                   FONT_ROMAN, 0) + 18;
+    if (w < 680)
+        x -= 16;
     for (int i = 0; i < 4; i++) {
+        int tab_h = ui_sh() + 18;
         int tw = gui_measure_text_aa(tabs[i], FONT_SMALL, FONT_BOLD,
                                      FONT_ROMAN, 0) + 20;
-        gui_rc tr = gui_mkrc(x, 8, tw, 30);
+        gui_rc tr = gui_mkrc(x, (HEADER_H - tab_h) / 2, tw, tab_h);
         int act = (active_tab == i);
         int hov = gui_hit(tr, ui->mx, ui->my);
 
@@ -517,7 +550,7 @@ static void paint_header(gui_window *win, gui_ui *ui)
                                 : (hov ? GUI_PANEL_HI : GUI_SUNKEN));
         gui_stroke_round_rect(win, tr, 7, 1,
                               act ? GUI_ACCENT : (hov ? GUI_EDGE : GUI_BORDER));
-        gui_draw_text_aa(win, tr.x + 10, tr.y + 9, tabs[i], FONT_SMALL,
+        gui_draw_text_aa(win, tr.x + 10, tr.y + (tr.h - ui_sh()) / 2, tabs[i], FONT_SMALL,
                          FONT_BOLD, FONT_ROMAN,
                          act ? GUI_WHITE : GUI_TEXT, GUI_TRANSPARENT);
         if (clicked(ui, tr)) {
@@ -530,11 +563,17 @@ static void paint_header(gui_window *win, gui_ui *ui)
         x += tw + 6;
     }
 
-    if (x + 142 <= w) {
-        snprintf(badge, sizeof(badge), "CPU %d%%  MEM %d%%",
-                 cur_cpu_pct, cur_mem_pct);
-        gui_badge(win, gui_mkrc(w - 148, 10, 134, 26), badge,
-                  cur_mem_pct > 85 ? GUI_WARN : GUI_OK);
+    snprintf(badge, sizeof(badge), "CPU %d%%  MEM %d%%",
+             cur_cpu_pct, cur_mem_pct);
+    {
+        int bw = gui_measure_text_aa(badge, FONT_BODY, FONT_REGULAR,
+                                     FONT_ROMAN, 0) + 14;
+        if (bw < 134)
+            bw = 134;
+        if (x + bw + 8 <= w)
+            gui_badge(win, gui_mkrc(w - bw - 14, (HEADER_H - ui_ctl_h()) / 2,
+                                    bw, ui_ctl_h()), badge,
+                      cur_mem_pct > 85 ? GUI_WARN : GUI_OK);
     }
 }
 
@@ -577,7 +616,7 @@ static void paint_resources(gui_window *win, gui_ui *ui)
     int kpi_h = two_rows ? 78 : 82;
     int kpi_rows_h = two_rows ? (2 * kpi_h + gap) : kpi_h;
     int spark_y = kpi_y + kpi_rows_h + 12;
-    int foot_h = 30;
+    int foot_h = ui_sh() + 18;
     int avail_h = h - spark_y - foot_h - 10;
     int top_sp_h, bot_sp_h;
     char val[96], sub[64], ip[16];
@@ -802,25 +841,27 @@ static void launch_sight_inspect(int pid)
 static void paint_processes(gui_window *win, gui_ui *ui)
 {
     int w = win->w, h = win->h;
-    int pad = 16, row_h = 24, bar_w = 12, act_h = 56;
+    int pad = 16, row_h = ui_row_body(), bar_w = 12;
+    int act_h = ui_bigbtn_h() + 22;
     int hdr_y = HEADER_H + 12;
-    gui_rc tbl = gui_mkrc(pad, hdr_y + 26, w - 2 * pad,
-                          h - (hdr_y + 26) - act_h - 8);
+    int hdr_h = ui_hdr_h();
+    gui_rc tbl = gui_mkrc(pad, hdr_y + hdr_h + 2, w - 2 * pad,
+                          h - (hdr_y + hdr_h + 2) - act_h - 8);
     gui_rc rows = gui_mkrc(tbl.x + 1, tbl.y + 1,
                            tbl.w - 2 - (nprocs > 0 ? bar_w : 0), tbl.h - 2);
     int visible = rows.h / row_h;
-    int col_pid = tbl.x + 10;
-    int col_ppid = tbl.x + 68;
-    int col_uid = tbl.x + 126;
-    int col_st = tbl.x + 178;
-    int col_name = tbl.x + 244;
+    int col_pid = tbl.x + ui_xscale(10);
+    int col_ppid = tbl.x + ui_xscale(68);
+    int col_uid = tbl.x + ui_xscale(126);
+    int col_st = tbl.x + ui_xscale(178);
+    int col_name = tbl.x + ui_xscale(244);
     int inspect_req = -1;
 
     if (visible < 1)
         visible = 1;
 
     /* Table column header */
-    gui_fill_round_rect(win, gui_mkrc(pad, hdr_y, w - 2 * pad, 24), 6,
+    gui_fill_round_rect(win, gui_mkrc(pad, hdr_y, w - 2 * pad, hdr_h), 6,
                         GUI_PANEL);
     gui_draw_text_aa(win, col_pid, hdr_y + 6, "PID", FONT_SMALL, FONT_BOLD,
                      FONT_ROMAN, GUI_TEXT_DIM, GUI_TRANSPARENT);
@@ -935,25 +976,31 @@ static void paint_processes(gui_window *win, gui_ui *ui)
         }
 
         snprintf(num, sizeof(num), "%5d", p->pid);
-        gui_draw_text_mono(win, col_pid, y + 4, num, row_fg, GUI_TRANSPARENT);
+        draw_mono_scaled(win, col_pid, y + 4, num, row_fg, GUI_TRANSPARENT);
         snprintf(num, sizeof(num), "%5d", p->ppid);
-        gui_draw_text_mono(win, col_ppid, y + 4, num,
+        draw_mono_scaled(win, col_ppid, y + 4, num,
                            idx == proc_sel ? GUI_WHITE : GUI_TEXT_DIM,
                            GUI_TRANSPARENT);
         snprintf(num, sizeof(num), "%4u", p->uid);
-        gui_draw_text_mono(win, col_uid, y + 4, num,
+        draw_mono_scaled(win, col_uid, y + 4, num,
                            idx == proc_sel ? GUI_WHITE : GUI_TEXT_DIM,
                            GUI_TRANSPARENT);
 
         st_lbl = proc_state_badge(p->state, &st_col);
-        gui_draw_pill(win, gui_mkrc(col_st, y + 3, 46, row_h - 6),
+        {
+            int pw = gui_measure_text_aa(st_lbl, FONT_SMALL, FONT_BOLD,
+                                         FONT_ROMAN, 0) + 14;
+            if (pw < 46)
+                pw = 46;
+        gui_draw_pill(win, gui_mkrc(col_st, y + 3, pw, row_h - 6),
                       gui_mix(st_col, GUI_SURFACE, 170), (long)st_col);
         {
             int lw = gui_measure_text_aa(st_lbl, FONT_SMALL, FONT_BOLD,
                                          FONT_ROMAN, 0);
-            gui_draw_text_aa(win, col_st + (46 - lw) / 2, y + 6, st_lbl,
+            gui_draw_text_aa(win, col_st + (pw - lw) / 2, y + 6, st_lbl,
                              FONT_SMALL, FONT_BOLD, FONT_ROMAN,
                              GUI_TEXT, GUI_TRANSPARENT);
+        }
         }
 
         gui_draw_text_aa_run(win, col_name, y + 4, p->name, -1,
@@ -973,35 +1020,48 @@ static void paint_processes(gui_window *win, gui_ui *ui)
         int can_kill = has_sel && procs[proc_sel].pid > 1 &&
                        procs[proc_sel].pid != getpid();
 
-        if (confirm_pid < 0) {
-            int btn_x = w - 16;
+        int btn_h = ui_bigbtn_h();
+        int btn_y = h - act_h + 10;
+        int status_y = h - act_h + (act_h - ui_sh()) / 2 - 1;
 
-            gui_push_clip(win, gui_mkrc(16, h - act_h, w - 260, act_h));
-            gui_draw_text_aa(win, 16, h - 35, status, FONT_SMALL,
+        if (confirm_pid < 0) {
+            int bw_kill = ui_button_w("Kill", 96);
+            int bw_inspect = ui_button_w("Inspect", 100);
+            int kill_x = w - 16 - bw_kill;
+            int inspect_x = kill_x - 8 - bw_inspect;
+
+            gui_push_clip(win, gui_mkrc(16, h - act_h,
+                                        inspect_x - 24, act_h));
+            gui_draw_text_aa(win, 16, status_y, status, FONT_SMALL,
                              FONT_REGULAR, FONT_ROMAN, GUI_TEXT_DIM,
                              GUI_TRANSPARENT);
             gui_pop_clip(win);
 
-            btn_x -= 96;
-            if (gui_button_ex(win, gui_mkrc(btn_x, h - 46, 96, 34),
+            if (gui_button_ex(win, gui_mkrc(kill_x, btn_y, bw_kill, btn_h),
                               "Kill", ui, can_kill, 0)) {
                 confirm_pid = procs[proc_sel].pid;
                 snprintf(status, sizeof(status), "Signal %s (pid %d)?",
                          procs[proc_sel].name, confirm_pid);
             }
 
-            btn_x -= 108;
-            if (gui_button_ex(win, gui_mkrc(btn_x, h - 46, 100, 34),
+            if (gui_button_ex(win, gui_mkrc(inspect_x, btn_y, bw_inspect, btn_h),
                               "Inspect", ui, has_sel && sight_available, 0)) {
                 inspect_req = procs[proc_sel].pid;
             }
         } else {
-            gui_push_clip(win, gui_mkrc(16, h - act_h, w - 290, act_h));
-            gui_draw_text_aa(win, 16, h - 35, status, FONT_SMALL, FONT_BOLD,
+            int bw_term = ui_button_w("SIGTERM", 84);
+            int bw_kill = ui_button_w("SIGKILL", 84);
+            int bw_cancel = ui_button_w("Cancel", 78);
+            int cancel_x = w - 16 - bw_cancel;
+            int kill_x = cancel_x - 8 - bw_kill;
+            int term_x = kill_x - 8 - bw_term;
+
+            gui_push_clip(win, gui_mkrc(16, h - act_h, term_x - 24, act_h));
+            gui_draw_text_aa(win, 16, status_y, status, FONT_SMALL, FONT_BOLD,
                              FONT_ROMAN, GUI_WARN, GUI_TRANSPARENT);
             gui_pop_clip(win);
 
-            if (gui_button(win, gui_mkrc(w - 278, h - 46, 84, 34),
+            if (gui_button(win, gui_mkrc(term_x, btn_y, bw_term, btn_h),
                            "SIGTERM", ui)) {
                 if (kill(confirm_pid, SIGTERM) == 0)
                     snprintf(status, sizeof(status),
@@ -1012,7 +1072,7 @@ static void paint_processes(gui_window *win, gui_ui *ui)
                 confirm_pid = -1;
                 refresh_processes();
             }
-            if (gui_button(win, gui_mkrc(w - 186, h - 46, 84, 34),
+            if (gui_button(win, gui_mkrc(kill_x, btn_y, bw_kill, btn_h),
                            "SIGKILL", ui)) {
                 if (kill(confirm_pid, SIGKILL) == 0)
                     snprintf(status, sizeof(status),
@@ -1023,7 +1083,7 @@ static void paint_processes(gui_window *win, gui_ui *ui)
                 confirm_pid = -1;
                 refresh_processes();
             }
-            if (gui_button(win, gui_mkrc(w - 94, h - 46, 78, 34),
+            if (gui_button(win, gui_mkrc(cancel_x, btn_y, bw_cancel, btn_h),
                            "Cancel", ui)) {
                 confirm_pid = -1;
                 snprintf(status, sizeof(status), "Cancelled");
@@ -1089,24 +1149,26 @@ static void paint_pulses(gui_window *win, gui_ui *ui)
     int filtered[MAX_PULSES], nfilt = 0;
     int w = win->w, h = win->h;
     int pad = 16, ctrl_y = HEADER_H + 10;
-    int tbl_hdr_y = ctrl_y + 38;
-    int foot_h = 28, row_h = 22, bar_w = 12;
+    int ctrl_h = ui_sh() + 16;
+    int pill_h = ui_sh() + 14;
+    int tbl_hdr_y = ctrl_y + ctrl_h + 10;
+    int foot_h = ui_foot_h(), row_h = ui_row_small(), bar_w = 12;
     gui_rc tbl = gui_mkrc(pad, tbl_hdr_y + 26, w - 2 * pad,
                           h - (tbl_hdr_y + 26) - foot_h - 6);
     gui_rc rows;
     int visible, fx = pad;
-    int col_seq = tbl.x + 10;
-    int col_top = tbl.x + 86;
-    int col_kind = tbl.x + 162;
-    int col_a0 = tbl.x + 236;
-    int col_a1 = tbl.x + 332;
-    int col_tag = tbl.x + 412;
+    int col_seq = tbl.x + ui_xscale(10);
+    int col_top = tbl.x + ui_xscale(86);
+    int col_kind = tbl.x + ui_xscale(162);
+    int col_a0 = tbl.x + ui_xscale(236);
+    int col_a1 = tbl.x + ui_xscale(332);
+    int col_tag = tbl.x + ui_xscale(412);
 
     /* Controls bar: Topic filters + Follow / Pause / Clear */
     for (int i = 0; i < 6; i++) {
         int fw = gui_measure_text_aa(filters[i].label, FONT_SMALL, FONT_BOLD,
                                      FONT_ROMAN, 0) + 16;
-        gui_rc fr = gui_mkrc(fx, ctrl_y + 2, fw, 26);
+        gui_rc fr = gui_mkrc(fx, ctrl_y + 2, fw, pill_h);
         int act = (pulse_filter_mask == filters[i].mask);
 
         if (fx + fw > w - 260)
@@ -1118,16 +1180,16 @@ static void paint_pulses(gui_window *win, gui_ui *ui)
         fx += fw + 6;
     }
 
-    if (gui_button_ex(win, gui_mkrc(w - pad - 226, ctrl_y, 70, 28),
+    if (gui_button_ex(win, gui_mkrc(w - pad - 226, ctrl_y, 70, ctrl_h),
                       "Follow", ui, 1, pulse_follow)) {
         pulse_follow = !pulse_follow;
     }
-    if (gui_button_ex(win, gui_mkrc(w - pad - 150, ctrl_y, 74, 28),
+    if (gui_button_ex(win, gui_mkrc(w - pad - 150, ctrl_y, 74, ctrl_h),
                       pulse_paused ? "Resume" : "Pause", ui, 1,
                       pulse_paused)) {
         pulse_paused = !pulse_paused;
     }
-    if (gui_button(win, gui_mkrc(w - pad - 70, ctrl_y, 70, 28),
+    if (gui_button(win, gui_mkrc(w - pad - 70, ctrl_y, 70, ctrl_h),
                    "Clear", ui)) {
         npulses = 0;
         pulse_top = 0;
@@ -1140,7 +1202,7 @@ static void paint_pulses(gui_window *win, gui_ui *ui)
     }
 
     /* Column header */
-    gui_fill_round_rect(win, gui_mkrc(pad, tbl_hdr_y, w - 2 * pad, 24), 6,
+    gui_fill_round_rect(win, gui_mkrc(pad, tbl_hdr_y, w - 2 * pad, ui_hdr_h()), 6,
                         GUI_PANEL);
     gui_draw_text_aa(win, col_seq, tbl_hdr_y + 6, "SEQ", FONT_SMALL,
                      FONT_BOLD, FONT_ROMAN, GUI_TEXT_DIM, GUI_TRANSPARENT);
@@ -1220,7 +1282,7 @@ static void paint_pulses(gui_window *win, gui_ui *ui)
 
             snprintf(seq_s, sizeof(seq_s), "#%llu",
                      (unsigned long long)p->seq);
-            gui_draw_text_mono(win, col_seq, y + 3, seq_s,
+            draw_mono_scaled(win, col_seq, y + 3, seq_s,
                                GUI_TEXT_DIM, GUI_TRANSPARENT);
 
             tname = pulse_topic_name(p->topic, p->tag, &tcol);
@@ -1243,9 +1305,9 @@ static void paint_pulses(gui_window *win, gui_ui *ui)
             else
                 snprintf(a0_s, sizeof(a0_s), "%u", p->arg0);
             snprintf(a1_s, sizeof(a1_s), "%u", p->arg1);
-            gui_draw_text_mono(win, col_a0, y + 3, a0_s,
+            draw_mono_scaled(win, col_a0, y + 3, a0_s,
                                GUI_TEXT, GUI_TRANSPARENT);
-            gui_draw_text_mono(win, col_a1, y + 3, a1_s,
+            draw_mono_scaled(win, col_a1, y + 3, a1_s,
                                GUI_TEXT_DIM, GUI_TRANSPARENT);
 
             memcpy(tag_s, p->tag, 24);
@@ -1381,7 +1443,7 @@ static int fd_kpi_pill(gui_window *win, int x, int y, const char *text,
                        uint32_t dot_col, int active, gui_ui *ui)
 {
     int tw = gui_measure_text_aa(text, FONT_SMALL, FONT_BOLD, FONT_ROMAN, 0);
-    gui_rc r = gui_mkrc(x, y, tw + 30, 26);
+    gui_rc r = gui_mkrc(x, y, tw + 30, ui_sh() + 14);
     int hov = gui_hit(r, ui->mx, ui->my);
 
     gui_fill_round_rect(win, r, 13,
@@ -1399,7 +1461,7 @@ static void paint_flight_events(gui_window *win, gui_ui *ui, int pad,
                                 int tbl_hdr_y, int tbl_bottom, int *shown_out)
 {
     int w = win->w;
-    int row_h = 22;
+    int row_h = ui_row_small();
     int nfilt = 0;
     const char *want = flight_cat_filter >= 0 ? fd_cat_names[flight_cat_filter] : 0;
 
@@ -1413,15 +1475,15 @@ static void paint_flight_events(gui_window *win, gui_ui *ui, int pad,
     gui_rc tbl = gui_mkrc(pad, tbl_hdr_y + 26, w - 2 * pad,
                           tbl_bottom - (tbl_hdr_y + 26));
     gui_rc rows;
-    int col_tick = tbl.x + 10;
-    int col_cpu = tbl.x + 88;
-    int col_pid = tbl.x + 138;
-    int col_cat = tbl.x + 188;
-    int col_ev = tbl.x + 258;
-    int col_arg0 = tbl.x + 382;
-    int col_det = tbl.x + 492;
+    int col_tick = tbl.x + ui_xscale(10);
+    int col_cpu = tbl.x + ui_xscale(88);
+    int col_pid = tbl.x + ui_xscale(138);
+    int col_cat = tbl.x + ui_xscale(188);
+    int col_ev = tbl.x + ui_xscale(258);
+    int col_arg0 = tbl.x + ui_xscale(382);
+    int col_det = tbl.x + ui_xscale(492);
 
-    gui_fill_round_rect(win, gui_mkrc(pad, tbl_hdr_y, w - 2 * pad, 24), 6,
+    gui_fill_round_rect(win, gui_mkrc(pad, tbl_hdr_y, w - 2 * pad, ui_hdr_h()), 6,
                         GUI_PANEL);
     gui_draw_text_aa(win, col_tick, tbl_hdr_y + 6, "TICK", FONT_SMALL, FONT_BOLD,
                      FONT_ROMAN, GUI_TEXT_DIM, GUI_TRANSPARENT);
@@ -1473,17 +1535,17 @@ static void paint_flight_events(gui_window *win, gui_ui *ui, int pad,
             snprintf(cpu_s, sizeof(cpu_s), "cpu%d", e->cpu);
             snprintf(pid_s, sizeof(pid_s), "%d", e->pid);
 
-            gui_draw_text_mono(win, col_tick, y + 3, tick_s,
+            draw_mono_scaled(win, col_tick, y + 3, tick_s,
                                GUI_TEXT_DIM, GUI_TRANSPARENT);
-            gui_draw_text_mono(win, col_cpu, y + 3, cpu_s,
+            draw_mono_scaled(win, col_cpu, y + 3, cpu_s,
                                GUI_TEXT_DIM, GUI_TRANSPARENT);
-            gui_draw_text_mono(win, col_pid, y + 3, pid_s,
+            draw_mono_scaled(win, col_pid, y + 3, pid_s,
                                GUI_TEXT, GUI_TRANSPARENT);
             fd_draw_pill_cell(win, col_cat, y + 2, 54, row_h - 4, e->cat, ccol);
             gui_draw_text_aa_run(win, col_ev, y + 5, e->event, -1, FONT_SMALL,
                                  FONT_BOLD, FONT_ROMAN, GUI_TEXT,
                                  GUI_TRANSPARENT, col_arg0 - col_ev - 8, 1);
-            gui_draw_text_mono(win, col_arg0, y + 3, e->arg0,
+            draw_mono_scaled(win, col_arg0, y + 3, e->arg0,
                                GUI_TEXT_DIM, GUI_TRANSPARENT);
             gui_draw_text_aa_run(win, col_det, y + 5, e->detail, -1, FONT_SMALL,
                                  FONT_REGULAR, FONT_ROMAN, ccol,
@@ -1498,19 +1560,19 @@ static void paint_flight_sockets(gui_window *win, gui_ui *ui, int pad,
                                  int tbl_hdr_y, int tbl_bottom)
 {
     int w = win->w;
-    int row_h = 24;
+    int row_h = ui_row_body();
     gui_rc tbl = gui_mkrc(pad, tbl_hdr_y + 26, w - 2 * pad,
                           tbl_bottom - (tbl_hdr_y + 26));
     gui_rc rows;
-    int col_slot = tbl.x + 10;
-    int col_pid = tbl.x + 64;
-    int col_st = tbl.x + 124;
-    int col_lp = tbl.x + 252;
-    int col_peer = tbl.x + 332;
-    int col_rx = tbl.x + 530;
-    int col_tx = tbl.x + 626;
+    int col_slot = tbl.x + ui_xscale(10);
+    int col_pid = tbl.x + ui_xscale(64);
+    int col_st = tbl.x + ui_xscale(124);
+    int col_lp = tbl.x + ui_xscale(252);
+    int col_peer = tbl.x + ui_xscale(332);
+    int col_rx = tbl.x + ui_xscale(530);
+    int col_tx = tbl.x + ui_xscale(626);
 
-    gui_fill_round_rect(win, gui_mkrc(pad, tbl_hdr_y, w - 2 * pad, 24), 6,
+    gui_fill_round_rect(win, gui_mkrc(pad, tbl_hdr_y, w - 2 * pad, ui_hdr_h()), 6,
                         GUI_PANEL);
     gui_draw_text_aa(win, col_slot, tbl_hdr_y + 6, "SLOT", FONT_SMALL, FONT_BOLD,
                      FONT_ROMAN, GUI_TEXT_DIM, GUI_TRANSPARENT);
@@ -1562,19 +1624,19 @@ static void paint_flight_sockets(gui_window *win, gui_ui *ui, int pad,
             snprintf(rx_s, sizeof(rx_s), "%d", s->rx_bytes);
             snprintf(tx_s, sizeof(tx_s), "%d", s->tx_bytes);
 
-            gui_draw_text_mono(win, col_slot, y + 4, slot_s,
+            draw_mono_scaled(win, col_slot, y + 4, slot_s,
                                GUI_TEXT_DIM, GUI_TRANSPARENT);
-            gui_draw_text_mono(win, col_pid, y + 4, pid_s,
+            draw_mono_scaled(win, col_pid, y + 4, pid_s,
                                GUI_TEXT, GUI_TRANSPARENT);
             fd_draw_pill_cell(win, col_st, y + 3, 108, row_h - 6, s->state,
                               socket_state_color(s->state));
-            gui_draw_text_mono(win, col_lp, y + 4, lp_s,
+            draw_mono_scaled(win, col_lp, y + 4, lp_s,
                                GUI_ACCENT, GUI_TRANSPARENT);
-            gui_draw_text_mono(win, col_peer, y + 4, peer_s,
+            draw_mono_scaled(win, col_peer, y + 4, peer_s,
                                GUI_TEXT, GUI_TRANSPARENT);
-            gui_draw_text_mono(win, col_rx, y + 4, rx_s,
+            draw_mono_scaled(win, col_rx, y + 4, rx_s,
                                GUI_TEXT_DIM, GUI_TRANSPARENT);
-            gui_draw_text_mono(win, col_tx, y + 4, tx_s,
+            draw_mono_scaled(win, col_tx, y + 4, tx_s,
                                GUI_TEXT_DIM, GUI_TRANSPARENT);
         }
     }
@@ -1589,18 +1651,18 @@ static void paint_flight_caps_parcels(gui_window *win, gui_ui *ui, int pad,
     int gap = 10;
     int caps_sec_h = (avail_h - gap) * 54 / 100;
     int parc_sec_h = avail_h - gap - caps_sec_h;
-    int row_h = 22;
+    int row_h = ui_row_small();
 
     /* Top panel: /dev/caps */
     {
         gui_rc hdr = gui_mkrc(pad, top_y, w - 2 * pad, 24);
         gui_rc tbl = gui_mkrc(pad, top_y + 26, w - 2 * pad, caps_sec_h - 26);
         gui_rc rows;
-        int col_pid = tbl.x + 10;
-        int col_uid = tbl.x + 68;
-        int col_mask = tbl.x + 122;
-        int col_caps = tbl.x + 204;
-        int col_unveil = tbl.x + 516;
+        int col_pid = tbl.x + ui_xscale(10);
+        int col_uid = tbl.x + ui_xscale(68);
+        int col_mask = tbl.x + ui_xscale(122);
+        int col_caps = tbl.x + ui_xscale(204);
+        int col_unveil = tbl.x + ui_xscale(516);
 
         gui_fill_round_rect(win, hdr, 6, GUI_PANEL);
         gui_draw_text_aa(win, col_pid, hdr.y + 6, "PID", FONT_SMALL, FONT_BOLD,
@@ -1645,11 +1707,11 @@ static void paint_flight_caps_parcels(gui_window *win, gui_ui *ui, int pad,
             snprintf(pid_s, sizeof(pid_s), "%d", c->pid);
             snprintf(uid_s, sizeof(uid_s), "%u", c->uid);
 
-            gui_draw_text_mono(win, col_pid, y + 3, pid_s,
+            draw_mono_scaled(win, col_pid, y + 3, pid_s,
                                GUI_TEXT, GUI_TRANSPARENT);
-            gui_draw_text_mono(win, col_uid, y + 3, uid_s,
+            draw_mono_scaled(win, col_uid, y + 3, uid_s,
                                GUI_TEXT_DIM, GUI_TRANSPARENT);
-            gui_draw_text_mono(win, col_mask, y + 3, c->cap_mask,
+            draw_mono_scaled(win, col_mask, y + 3, c->cap_mask,
                                GUI_TEXT_DIM, GUI_TRANSPARENT);
             gui_draw_text_aa_run(win, col_caps, y + 5, c->caps, -1, FONT_SMALL,
                                  FONT_BOLD, FONT_ROMAN, cap_col,
@@ -1668,13 +1730,13 @@ static void paint_flight_caps_parcels(gui_window *win, gui_ui *ui, int pad,
         gui_rc hdr = gui_mkrc(pad, py, w - 2 * pad, 24);
         gui_rc tbl = gui_mkrc(pad, py + 26, w - 2 * pad, parc_sec_h - 26);
         gui_rc rows;
-        int col_id = tbl.x + 10;
-        int col_uid = tbl.x + 68;
-        int col_pid = tbl.x + 120;
-        int col_type = tbl.x + 174;
-        int col_size = tbl.x + 252;
-        int col_mime = tbl.x + 324;
-        int col_lbl = tbl.x + 480;
+        int col_id = tbl.x + ui_xscale(10);
+        int col_uid = tbl.x + ui_xscale(68);
+        int col_pid = tbl.x + ui_xscale(120);
+        int col_type = tbl.x + ui_xscale(174);
+        int col_size = tbl.x + ui_xscale(252);
+        int col_mime = tbl.x + ui_xscale(324);
+        int col_lbl = tbl.x + ui_xscale(480);
 
         gui_fill_round_rect(win, hdr, 6, GUI_PANEL);
         gui_draw_text_aa(win, col_id, hdr.y + 6, "ID", FONT_SMALL, FONT_BOLD,
@@ -1727,15 +1789,15 @@ static void paint_flight_caps_parcels(gui_window *win, gui_ui *ui, int pad,
                 snprintf(pid_s, sizeof(pid_s), "%d", p->pid);
                 snprintf(sz_s, sizeof(sz_s), "%dB", p->size);
 
-                gui_draw_text_mono(win, col_id, y + 3, id_s,
+                draw_mono_scaled(win, col_id, y + 3, id_s,
                                    GUI_TEXT_DIM, GUI_TRANSPARENT);
-                gui_draw_text_mono(win, col_uid, y + 3, uid_s,
+                draw_mono_scaled(win, col_uid, y + 3, uid_s,
                                    GUI_TEXT_DIM, GUI_TRANSPARENT);
-                gui_draw_text_mono(win, col_pid, y + 3, pid_s,
+                draw_mono_scaled(win, col_pid, y + 3, pid_s,
                                    GUI_TEXT, GUI_TRANSPARENT);
                 fd_draw_pill_cell(win, col_type, y + 2, 62, row_h - 4,
                                   p->type, tcol);
-                gui_draw_text_mono(win, col_size, y + 3, sz_s,
+                draw_mono_scaled(win, col_size, y + 3, sz_s,
                                    GUI_TEXT_DIM, GUI_TRANSPARENT);
                 gui_draw_text_aa_run(win, col_mime, y + 5, p->mime, -1,
                                      FONT_SMALL, FONT_REGULAR, FONT_ROMAN,
@@ -1758,7 +1820,8 @@ static void paint_flight(gui_window *win, gui_ui *ui)
     };
     int w = win->w, h = win->h;
     int pad = 16, kpi_y = HEADER_H + 10, bar_y = kpi_y + 34;
-    int tbl_hdr_y = bar_y + 34, foot_h = 28;
+    int pill_h = ui_sh() + 14;
+    int tbl_hdr_y = bar_y + pill_h + 8, foot_h = ui_foot_h();
     int tbl_bottom = h - foot_h - 6;
     int kx = pad, sx = pad, shown_events = nfd_events;
     char p1[32], p2[32], p3[32], foot[112];
@@ -1791,22 +1854,23 @@ static void paint_flight(gui_window *win, gui_ui *ui)
     }
 
     if (flight_subview == FD_VIEW_EVENTS) {
-        if (gui_button_ex(win, gui_mkrc(w - pad - 222, kpi_y, 68, 26),
+        if (gui_button_ex(win, gui_mkrc(w - pad - 222, kpi_y, 68, pill_h),
                           "Follow", ui, 1, flight_follow))
             flight_follow = !flight_follow;
     }
-    if (gui_button_ex(win, gui_mkrc(w - pad - 148, kpi_y, 70, 26),
+    if (gui_button_ex(win, gui_mkrc(w - pad - 148, kpi_y, 70, pill_h),
                       flight_paused ? "Resume" : "Pause", ui, 1,
                       flight_paused))
         flight_paused = !flight_paused;
-    if (gui_button(win, gui_mkrc(w - pad - 72, kpi_y, 72, 26),
+    if (gui_button(win, gui_mkrc(w - pad - 72, kpi_y, 72, pill_h),
                    "Refresh", ui))
         refresh_flight_deck(1);
 
     /* 2. Sub-view Switcher + Category Filter Pills */
     for (int i = 0; i < 3; i++) {
-        int bw = gui_text_w(sub_labels[i]) + 18;
-        if (gui_button_ex(win, gui_mkrc(sx, bar_y, bw, 26), sub_labels[i],
+        int bw = gui_measure_text_aa(sub_labels[i], FONT_BODY, FONT_REGULAR,
+                                     FONT_ROMAN, 0) + 18;
+        if (gui_button_ex(win, gui_mkrc(sx, bar_y, bw, pill_h), sub_labels[i],
                           ui, 1, flight_subview == i)) {
             flight_subview = i;
             refresh_flight_deck(1);
@@ -1816,9 +1880,10 @@ static void paint_flight(gui_window *win, gui_ui *ui)
 
     if (flight_subview == FD_VIEW_EVENTS) {
         int fx = sx + 8;
-        int aw = gui_text_w("ALL") + 16;
+        int aw = gui_measure_text_aa("ALL", FONT_BODY, FONT_REGULAR,
+                                    FONT_ROMAN, 0) + 16;
         if (fx + aw <= w - pad) {
-            if (gui_button_ex(win, gui_mkrc(fx, bar_y, aw, 26), "ALL", ui, 1,
+            if (gui_button_ex(win, gui_mkrc(fx, bar_y, aw, pill_h), "ALL", ui, 1,
                               flight_cat_filter < 0)) {
                 flight_cat_filter = -1;
                 fd_ev_top = 0;
@@ -1828,7 +1893,7 @@ static void paint_flight(gui_window *win, gui_ui *ui)
         for (int i = 0; i < FD_NUM_CATS; i++) {
             int cw = gui_measure_text_aa(fd_cat_names[i], FONT_SMALL, FONT_BOLD,
                                          FONT_ROMAN, 0) + 14;
-            gui_rc cr = gui_mkrc(fx, bar_y, cw, 26);
+            gui_rc cr = gui_mkrc(fx, bar_y, cw, pill_h);
             int act = (flight_cat_filter == i);
             int hov = gui_hit(cr, ui->mx, ui->my);
             uint32_t ccol = flight_cat_color(fd_cat_names[i]);

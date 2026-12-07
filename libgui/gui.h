@@ -1,5 +1,9 @@
 #pragma once
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* libgui - the KestrelOS userspace GUI toolkit.
  *
  * A window is a rectangle of 32-bit 0x00RRGGBB pixels that the kernel
@@ -21,11 +25,32 @@
 #include <stdint.h>
 #include <kestrel.h>
 #include "font.h"
+#include "dndproto.h"
 
 /* ---------------------------------------------------------------- font */
 
+/* Fixed geometry of the legacy 8x16 cell text API.  New scale-aware UI
+ * layout should use gui_ui_font_w/h below rather than these constants. */
 #define GUI_FONT_W 8
 #define GUI_FONT_H 16
+
+/* The scaled monospaced body face used by terminal-shaped UI widgets.
+ * These helpers are tiny because they are needed throughout layout code;
+ * all of them resolve through the central scale-aware picker in font.c. */
+static inline const struct font *gui_ui_body_font(void)
+{
+    return font_get_ui(FONT_BODY, FONT_REGULAR, FONT_ROMAN);
+}
+
+static inline int gui_ui_font_w(void)
+{
+    return gui_ui_body_font()->w;
+}
+
+static inline int gui_ui_font_h(void)
+{
+    return gui_ui_body_font()->h;
+}
 
 extern const uint8_t gui_font8x16[95][16];   /* ASCII 0x20..0x7E */
 extern const uint8_t gui_font8x16_fallback[16];
@@ -69,6 +94,7 @@ typedef struct gui_settings {
     int wallpaper;   /* 0..3 */
     int compact;     /* compact dock */
     int preset;      /* enum gui_theme_preset */
+    int font_scale;  /* FONT_UI_SCALE_* percent; 0 means normal */
 } gui_settings;
 
 const gui_theme *gui_theme_current(void);
@@ -279,8 +305,11 @@ void gui_icon(gui_window *win, int x, int y, int size, enum gui_icon icon,
 uint32_t gui_mix(uint32_t a, uint32_t b, int t);
 uint32_t gui_shade(uint32_t color, int pct);
 
-/* Text. bg may be GUI_TRANSPARENT. All return the x coordinate just past
- * the last glyph drawn. */
+/* Legacy monospaced text in the antialiased 8x16 face. bg may be
+ * GUI_TRANSPARENT. All return the x coordinate just past the last glyph
+ * drawn, and the advance remains exactly GUI_FONT_W per character.  This
+ * fixed-cell API intentionally ignores the UI font scale; use the AA or
+ * scale-aware editor/terminal paths for user-scaled text. */
 int gui_char(gui_window *win, int x, int y, char c, uint32_t fg, long bg);
 int gui_text(gui_window *win, int x, int y, const char *s, uint32_t fg,
              long bg);
@@ -350,6 +379,18 @@ void gui_label_aa(gui_window *win, int x, int y, const char *s,
 int gui_clipboard_copy(const char *text, int len, const char *label);
 int gui_clipboard_paste(char *out, int cap);
 
+/* Talon drag-and-drop. Sources publish a parcel and notify the desktop;
+ * targets bind a per-process Drop port with gui_dnd_bind_target() and only
+ * accept messages authenticated by gui_dnd_sender_is_desktop(). */
+int gui_dnd_begin(uint32_t ptype, const char *mime, const char *label,
+                  const void *data, uint32_t size);
+int gui_dnd_begin_text(const char *text, int len, const char *label);
+int gui_dnd_end(void);
+int gui_dnd_cancel(void);
+int gui_dnd_active(void);
+int gui_dnd_bind_target(void);
+int gui_dnd_sender_is_desktop(int sender_pid);
+
 /* A push button; returns 1 on the frame the click completes inside it. */
 int gui_button(gui_window *win, gui_rc r, const char *label, gui_ui *ui);
 /* enabled = 0 greys it out and never returns 1; active = 1 draws it as a
@@ -378,7 +419,7 @@ typedef struct gui_list {
     int count;
     int sel;                                   /* -1 = nothing selected */
     int top;                                   /* first visible row     */
-    int row_h;                                 /* 0 = GUI_FONT_H + 4    */
+    int row_h;                                 /* 0 = scaled font h + 4 */
     const char *(*item)(void *ctx, int index); /* row text              */
     uint32_t (*tint)(void *ctx, int index);    /* optional row colour   */
     void *ctx;
@@ -451,6 +492,15 @@ typedef struct gui_editor {
     int tab_size;
     int line_h;
     int heap_owned;
+
+    /* Talon drag-and-drop source state. drag_pending means the button went
+     * down inside the existing selection and normal selection adjustment is
+     * deferred until either the drag threshold or release. */
+    int dnd_enabled;
+    int drag_pending;
+    int dnd_active;
+    int dnd_failed;
+    int drag_down_x, drag_down_y;
 } gui_editor;
 
 gui_editor *gui_editor_create(void);
@@ -460,5 +510,13 @@ int gui_editor_set_text(gui_editor *ed, const char *text);
 int gui_editor_get_text(const gui_editor *ed, char *buf, int cap);
 void gui_editor_set_syntax(gui_editor *ed, int syntax);
 int gui_editor_syntax_for_path(const char *path);
+void gui_editor_set_dnd(gui_editor *ed, int enabled);
+/* Copy the active selection. Returns the untruncated byte length; buf may be
+ * NULL with cap zero to measure. Newlines separate selected lines. */
+int gui_editor_selection_text(const gui_editor *ed, char *buf, int cap);
 int gui_editor_event(gui_editor *ed, gui_rc r, gui_ui *ui);
 void gui_editor_draw(gui_window *win, gui_rc r, gui_editor *ed, gui_ui *ui);
+
+#ifdef __cplusplus
+}
+#endif

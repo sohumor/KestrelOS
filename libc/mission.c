@@ -151,6 +151,7 @@ int mission_parse(const char *text, size_t len, struct mission_manifest *out,
                 else if (!strcmp(p, "pulse")) bit = K_MISSION_IPC_PULSE;
                 else if (!strcmp(p, "signal")) bit = K_MISSION_IPC_SIGNAL;
                 else if (!strcmp(p, "pipe")) bit = K_MISSION_IPC_PIPE;
+                else if (!strcmp(p, "slip")) bit = K_MISSION_IPC_SLIP;
                 if (!bit) return fail(error, error_size, "unknown device or IPC kind");
                 if (k == 7) g->device_bits |= bit;
                 else g->ipc_bits |= bit;

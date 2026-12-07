@@ -4,7 +4,7 @@
 Four faces are produced from ONE piece of hand-drawn art:
 
     6x12   small   (0.75x)   antialiased
-    8x16   body    (1.00x)   the native bitmap, bit-for-bit
+    8x16   body    (1.00x)   native bitmap AND antialiased coverage
     12x24  large   (1.50x)   antialiased
     16x32  huge    (2.00x)   antialiased
 
@@ -43,8 +43,8 @@ a staircase.  Instead each glyph is treated as a *shape* and re-sampled:
     are overridden below with hand-drawn coverage art.
 
 Coverage is quantised to 4 bits (16 levels, plenty for text) and packed
-two pixels per byte, low nibble first, which keeps the whole table at
-about 41 KiB.
+two pixels per byte, low nibble first, which keeps the four coverage tables
+at about 47 KiB.
 
 Bold and italic are NOT stored: font.c synthesises them while blitting
 (a one-column coverage smear and a 1:4 shear), so the tables stay small
@@ -59,7 +59,6 @@ Usage
 """
 
 import importlib.util
-import math
 import os
 import sys
 
@@ -67,16 +66,16 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DESIGN = os.path.join(ROOT, "tools", "mkfont.py")
 OUT = os.path.join(ROOT, "libgui", "font_data.c")
 
-SRC_W = 8           # source cell, must match tools/mkfont.py
-SRC_H = 16
-SUB = 6             # sub-samples per axis per target pixel
 LEVELS = 15         # 4-bit coverage: 0..15
 
 HEX = "0123456789abcdef"
 
-# name, width, height, contour threshold, coverage gain
+# name, width, height, contour threshold, coverage gain.  The body face's
+# tuning comes from tools/mkfont.py so kernel/font.c carries exactly the
+# same 8x16 coverage table as this userspace table.
 FACES = [
     ("6x12",  6, 12, 0.44, 1.30),
+    ("8x16",  8, 16, None, None),
     ("12x24", 12, 24, 0.50, 1.00),
     ("16x32", 16, 32, 0.50, 1.00),
 ]
@@ -209,48 +208,17 @@ def load_design():
 
 
 # --------------------------------------------------------------------------
-# Bitmap -> continuous field -> coverage
+# Face construction (the re-sampler itself lives in tools/mkfont.py)
 # --------------------------------------------------------------------------
 
-def bit(bm, x, y):
-    if x < 0 or y < 0 or x >= SRC_W or y >= SRC_H:
-        return 0.0
-    return 1.0 if bm[y] & (0x80 >> x) else 0.0
-
-
-def field(bm, u, v):
-    """Bilinear reconstruction of the bitmap at source coordinate (u, v)."""
-    fx = u - 0.5
-    fy = v - 0.5
-    i = math.floor(fx)
-    j = math.floor(fy)
-    tx = fx - i
-    ty = fy - j
-    return (bit(bm, i, j) * (1.0 - tx) * (1.0 - ty)
-            + bit(bm, i + 1, j) * tx * (1.0 - ty)
-            + bit(bm, i, j + 1) * (1.0 - tx) * ty
-            + bit(bm, i + 1, j + 1) * tx * ty)
-
-
-def scale_glyph(bm, tw, th, thresh, gain):
-    """Return tw*th coverage levels (0..LEVELS), row-major."""
-    sx = SRC_W / float(tw)
-    sy = SRC_H / float(th)
-    out = []
-    for ty_ in range(th):
-        vs = [(ty_ + (b + 0.5) / SUB) * sy for b in range(SUB)]
-        for tx_ in range(tw):
-            us = [(tx_ + (a + 0.5) / SUB) * sx for a in range(SUB)]
-            hit = 0
-            for v in vs:
-                for u in us:
-                    if field(bm, u, v) >= thresh:
-                        hit += 1
-            cov = hit / float(SUB * SUB) * gain
-            if cov > 1.0:
-                cov = 1.0
-            out.append(int(round(cov * LEVELS)))
-    return out
+def face_tuning(mod, face):
+    """Resolve a FACES entry, sharing body tuning with the kernel table."""
+    name, tw, th, thresh, gain = face
+    if thresh is None:
+        thresh = mod.COVER_BODY_THRESHOLD
+    if gain is None:
+        gain = mod.COVER_BODY_GAIN
+    return name, tw, th, thresh, gain
 
 
 def parse_art(art, tw, th, what):
@@ -275,8 +243,8 @@ def parse_art(art, tw, th, what):
     return out
 
 
-def build_face(glyphs, fallback, face):
-    name, tw, th, thresh, gain = face
+def build_face(mod, glyphs, fallback, face):
+    name, tw, th, thresh, gain = face_tuning(mod, face)
     cells = []
     for i, bm in enumerate(list(glyphs) + [fallback]):
         ch = chr(32 + i) if i < len(glyphs) else None
@@ -284,20 +252,8 @@ def build_face(glyphs, fallback, face):
         if ch is not None and key in OVERRIDES:
             cells.append(parse_art(OVERRIDES[key], tw, th, f"{name} {ch!r}"))
         else:
-            cells.append(scale_glyph(bm, tw, th, thresh, gain))
+            cells.append(mod.scale_coverage(bm, tw, th, thresh, gain))
     return cells
-
-
-def pack(cells, tw, th):
-    """Two 4-bit pixels per byte, low nibble = even x."""
-    data = []
-    for cell in cells:
-        for y in range(th):
-            for x in range(0, tw, 2):
-                lo = cell[y * tw + x]
-                hi = cell[y * tw + x + 1] if x + 1 < tw else 0
-                data.append(lo | (hi << 4))
-    return data
 
 
 # --------------------------------------------------------------------------
@@ -309,8 +265,8 @@ BANNER = """\
  *
  * The userspace font tables.  gui_font8x16 is the native face designed in
  * tools/mkfont.py (there is exactly one place where the glyph art lives);
- * the gui_font_cov* tables are that same art re-sampled to 6x12, 12x24 and
- * 16x32 as 4-bit coverage, two pixels per byte, low nibble first.  Bold and
+ * the gui_font_cov* tables are that same art re-sampled to 6x12, 8x16,
+ * 12x24 and 16x32 as 4-bit coverage, two pixels per byte, low nibble first.  Bold and
  * italic are synthesised at blit time by font.c and are not stored.
  *
  * Regenerate after changing the typeface:
@@ -341,8 +297,8 @@ def emit(mod):
     total = 0
     for face in FACES:
         name, tw, th, _, _ = face
-        cells = build_face(glyphs, fallback, face)
-        data = pack(cells, tw, th)
+        cells = build_face(mod, glyphs, fallback, face)
+        data = mod.pack_coverage(cells, tw, th)
         per = tw * th // 2
         total += len(data)
         lines.append("")
@@ -375,7 +331,7 @@ def dump(mod, which, chars):
             face = f
     if face is None:
         raise SystemExit(f"mkfont_user: no face {which!r}")
-    name, tw, th, thresh, gain = face
+    name, tw, th, thresh, gain = face_tuning(mod, face)
     for ch in chars:
         code = ord(ch)
         if not mod.FIRST <= code <= mod.LAST:
@@ -386,7 +342,7 @@ def dump(mod, which, chars):
             cell = parse_art(OVERRIDES[key], tw, th, "override")
             tag = " (hand-corrected)"
         else:
-            cell = scale_glyph(bm, tw, th, thresh, gain)
+            cell = mod.scale_coverage(bm, tw, th, thresh, gain)
             tag = ""
         print(f'OVERRIDES[("{name}", "{ch}")] = """{tag}')
         for y in range(th):

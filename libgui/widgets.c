@@ -130,7 +130,7 @@ static const struct font *pick_aa_font(int size, int weight, int style)
 {
     if (size >= FONT_SIZE_COUNT)
         return font_for_height(size, weight, style);
-    return font_get(size, weight, style);
+    return font_get_ui(size, weight, style);
 }
 
 int gui_draw_text_aa_n(gui_window *win, int x, int y, const char *s, int n,
@@ -181,6 +181,47 @@ int gui_measure_text_aa(const char *s, int size, int weight, int style,
     if (out_h)
         *out_h = font_line_height(f);
     return font_text_width(f, s);
+}
+
+/* Widgets are scale-aware UI rather than fixed-cell console output.  Their
+ * labels use the scaled body face and every vertical/horizontal measurement
+ * comes from that face, so a larger preference enlarges hit targets and row
+ * geometry instead of merely painting taller glyphs into the same boxes. */
+static const struct font *widget_body_font(void)
+{
+    return font_get_ui(FONT_BODY, FONT_REGULAR, FONT_ROMAN);
+}
+
+static int widget_fw(void)
+{
+    return widget_body_font()->w;
+}
+
+static int widget_fh(void)
+{
+    return widget_body_font()->h;
+}
+
+static int widget_text_w(const char *s)
+{
+    return font_text_width(widget_body_font(), s);
+}
+
+static int widget_draw_text(gui_window *win, int x, int y, const char *s,
+                            uint32_t fg)
+{
+    return gui_draw_text_aa(win, x, y, s, FONT_BODY, FONT_REGULAR,
+                            FONT_ROMAN, fg, GUI_TRANSPARENT);
+}
+
+static int widget_draw_char(gui_window *win, int x, int y, char c,
+                            uint32_t fg)
+{
+    char one[2];
+
+    one[0] = c;
+    one[1] = '\0';
+    return widget_draw_text(win, x, y, one, fg);
 }
 
 int gui_draw_text_mono(gui_window *win, int x, int y, const char *s,
@@ -274,12 +315,12 @@ int gui_button_ex(gui_window *win, gui_rc r, const char *label, gui_ui *ui,
                     hover && enabled ? GUI_EDGE : GUI_BORDER);
 
     if (label) {
-        tx = r.x + (r.w - gui_text_w(label)) / 2;
-        ty = r.y + (r.h - GUI_FONT_H) / 2;
+        tx = r.x + (r.w - widget_text_w(label)) / 2;
+        ty = r.y + (r.h - widget_fh()) / 2;
         if (held)
             ty++;
         gui_push_clip(win, gui_mkrc(r.x + 2, r.y, r.w - 4, r.h));
-        gui_text(win, tx, ty, label, text, GUI_TRANSPARENT);
+        widget_draw_text(win, tx, ty, label, text);
         gui_pop_clip(win);
     }
     return enabled && clicked_in(ui, r);
@@ -309,8 +350,7 @@ int gui_icon_button(gui_window *win, gui_rc r, enum gui_icon icon,
     if (label) {
         tx = ix + isz + 7;
         gui_push_clip(win, gui_mkrc(tx, r.y, r.x + r.w - tx - 4, r.h));
-        gui_text(win, tx, r.y + (r.h - GUI_FONT_H) / 2, label, fg,
-                 GUI_TRANSPARENT);
+        widget_draw_text(win, tx, r.y + (r.h - widget_fh()) / 2, label, fg);
         gui_pop_clip(win);
     }
     return clicked;
@@ -352,6 +392,7 @@ static void tb_erase(gui_textbox_state *tb, int at)
 int gui_textbox(gui_window *win, gui_rc r, gui_textbox_state *tb, gui_ui *ui)
 {
     int inner_w, visible, entered = 0, i, tx;
+    int fw = widget_fw(), fh = widget_fh();
     unsigned long now;
 
     if (!win || !tb || !ui || !tb->buf || tb->cap < 2)
@@ -365,13 +406,13 @@ int gui_textbox(gui_window *win, gui_rc r, gui_textbox_state *tb, gui_ui *ui)
         tb->caret = 0;
 
     inner_w = r.w - 8;
-    if (inner_w < GUI_FONT_W)
-        inner_w = GUI_FONT_W;
-    visible = inner_w / GUI_FONT_W;
+    if (inner_w < fw)
+        inner_w = fw;
+    visible = inner_w / fw;
 
     if (ui->down) {
         if (gui_hit(r, ui->down_x, ui->down_y)) {
-            int col = (ui->down_x - r.x - 4 + GUI_FONT_W / 2) / GUI_FONT_W;
+            int col = (ui->down_x - r.x - 4 + fw / 2) / fw;
 
             tb->focus = 1;
             tb->caret = tb->scroll + col;
@@ -471,14 +512,15 @@ int gui_textbox(gui_window *win, gui_rc r, gui_textbox_state *tb, gui_ui *ui)
     gui_push_clip(win, gui_mkrc(r.x + 3, r.y + 1, r.w - 6, r.h - 2));
     tx = r.x + 4;
     for (i = tb->scroll; i < tb->len && i < tb->scroll + visible; i++)
-        tx = gui_char(win, tx, r.y + (r.h - GUI_FONT_H) / 2, tb->buf[i],
-                      GUI_TEXT, GUI_TRANSPARENT);
+        tx = widget_draw_char(win, tx, r.y + (r.h - fh) / 2, tb->buf[i],
+                              GUI_TEXT);
 
     now = uptime_ms();
     if (tb->focus && ((now / CARET_BLINK_MS) & 1) == 0) {
-        int cx = r.x + 4 + (tb->caret - tb->scroll) * GUI_FONT_W;
+        int cx = r.x + 4 + (tb->caret - tb->scroll) * fw;
+        int caret_w = fw >= 12 ? 2 : 1;
 
-        gui_rect(win, cx, r.y + (r.h - GUI_FONT_H) / 2, 1, GUI_FONT_H,
+        gui_rect(win, cx, r.y + (r.h - fh) / 2, caret_w, fh,
                  GUI_ACCENT);
     }
     gui_pop_clip(win);
@@ -563,8 +605,7 @@ int gui_listbox(gui_window *win, gui_rc r, gui_list *ls, gui_ui *ui)
 
     if (!win || !ls || !ui || r.w <= 0 || r.h <= 0)
         return -1;
-    row_h = ls->row_h > 0 ? ls->row_h : GUI_FONT_H + 4;
-    ls->row_h = row_h;
+    row_h = ls->row_h > 0 ? ls->row_h : widget_fh() + 4;
 
     gui_round_rect(win, r, 7, GUI_SUNKEN);
     gui_round_frame(win, r, 7, GUI_BORDER);
@@ -683,8 +724,8 @@ int gui_listbox(gui_window *win, gui_rc r, gui_list *ls, gui_ui *ui)
             gui_rect(win, rows.x, y, rows.w, row_h,
                      gui_shade(GUI_SUNKEN, 4));
         }
-        gui_text(win, rows.x + 4, y + (row_h - GUI_FONT_H) / 2, text, fg,
-                 GUI_TRANSPARENT);
+        widget_draw_text(win, rows.x + 4,
+                         y + (row_h - widget_fh()) / 2, text, fg);
     }
     gui_pop_clip(win);
     return activated;
@@ -695,55 +736,65 @@ int gui_listbox(gui_window *win, gui_rc r, gui_list *ls, gui_ui *ui)
 int gui_checkbox(gui_window *win, int x, int y, const char *label, int *on,
                  gui_ui *ui)
 {
-    gui_rc box = gui_mkrc(x, y, 16, 16);
+    int boxsz = widget_fh();
+    gui_rc box = gui_mkrc(x, y, boxsz, boxsz);
     gui_rc hot;
     int toggled = 0;
 
     if (!win || !on || !ui)
         return 0;
-    hot = gui_mkrc(x, y, 16 + 6 + gui_text_w(label), 16);
+    hot = gui_mkrc(x, y, boxsz + 6 + widget_text_w(label), boxsz);
 
     if (clicked_in(ui, hot)) {
         *on = !*on;
         toggled = 1;
     }
 
-    gui_round_rect(win, box, 4, *on ? GUI_ACCENT : GUI_SUNKEN);
-    gui_round_frame(win, box, 4, *on ? gui_shade(GUI_ACCENT, 15) : GUI_EDGE);
+    gui_round_rect(win, box, boxsz / 4, *on ? GUI_ACCENT : GUI_SUNKEN);
+    gui_round_frame(win, box, boxsz / 4,
+                    *on ? gui_shade(GUI_ACCENT, 15) : GUI_EDGE);
     if (*on) {
-        gui_line_w(win, box.x + 4, box.y + 8, box.x + 7, box.y + 11,
-                   GUI_WHITE, 2);
-        gui_line_w(win, box.x + 7, box.y + 11, box.x + 12, box.y + 4,
-                   GUI_WHITE, 2);
+        int thick = boxsz >= 24 ? 3 : 2;
+
+        gui_line_w(win, box.x + boxsz / 4, box.y + boxsz / 2,
+                   box.x + boxsz * 7 / 16, box.y + boxsz * 11 / 16,
+                   GUI_WHITE, thick);
+        gui_line_w(win, box.x + boxsz * 7 / 16, box.y + boxsz * 11 / 16,
+                   box.x + boxsz * 3 / 4, box.y + boxsz / 4,
+                   GUI_WHITE, thick);
     }
     if (label)
-        gui_text(win, x + 22, y + (16 - GUI_FONT_H) / 2, label, GUI_TEXT,
-                 GUI_TRANSPARENT);
+        widget_draw_text(win, x + boxsz + 6, y, label, GUI_TEXT);
     return toggled;
 }
 
 int gui_toggle(gui_window *win, int x, int y, const char *label, int *on,
                gui_ui *ui)
 {
-    gui_rc track = gui_mkrc(x, y, 38, 20);
+    int fh = widget_fh();
+    gui_rc track = gui_mkrc(x, y, fh * 19 / 8, fh + 4);
+    int knob_r = (track.h - 6) / 2;
+    int off_x = x + knob_r + 3;
+    int on_x = x + track.w - knob_r - 3;
     gui_rc hot;
     int changed = 0;
 
     if (!win || !on || !ui)
         return 0;
-    hot = gui_mkrc(x, y, track.w + (label ? gui_text_w(label) + 10 : 0),
+    hot = gui_mkrc(x, y, track.w + (label ? widget_text_w(label) + 10 : 0),
                    track.h);
     if (clicked_in(ui, hot)) {
         *on = !*on;
         changed = 1;
     }
-    gui_round_rect(win, track, 10, *on ? GUI_ACCENT : GUI_SUNKEN);
-    gui_round_frame(win, track, 10, *on ? gui_shade(GUI_ACCENT, 18)
-                                        : GUI_EDGE);
-    gui_disc(win, *on ? x + 28 : x + 10, y + 10, 7,
+    gui_round_rect(win, track, track.h / 2, *on ? GUI_ACCENT : GUI_SUNKEN);
+    gui_round_frame(win, track, track.h / 2,
+                    *on ? gui_shade(GUI_ACCENT, 18) : GUI_EDGE);
+    gui_disc(win, *on ? on_x : off_x, y + track.h / 2, knob_r,
              *on ? GUI_WHITE : GUI_TEXT_DIM);
     if (label)
-        gui_text(win, x + 48, y + 2, label, GUI_TEXT, GUI_TRANSPARENT);
+        widget_draw_text(win, x + track.w + 10,
+                         y + (track.h - fh) / 2, label, GUI_TEXT);
     return changed;
 }
 
@@ -781,10 +832,10 @@ void gui_badge(gui_window *win, gui_rc r, const char *text, uint32_t color)
     if (!win || !text || r.w <= 0 || r.h <= 0)
         return;
     gui_draw_pill(win, r, gui_mix(color, GUI_SURFACE, 76), (long)color);
-    tx = r.x + (r.w - gui_text_w(text)) / 2;
+    tx = r.x + (r.w - widget_text_w(text)) / 2;
     gui_push_clip(win, r);
-    gui_text(win, tx, r.y + (r.h - GUI_FONT_H) / 2, text, GUI_TEXT,
-             GUI_TRANSPARENT);
+    widget_draw_text(win, tx, r.y + (r.h - widget_fh()) / 2, text,
+                     GUI_TEXT);
     gui_pop_clip(win);
 }
 
@@ -794,7 +845,7 @@ int gui_menu(gui_window *win, gui_rc r, const char *title,
              const char *const *items, int n, gui_menu_state *st,
              gui_ui *ui)
 {
-    int i, width = r.w, chosen = -1, item_h = GUI_FONT_H + 6;
+    int i, width = r.w, chosen = -1, item_h = widget_fh() + 6;
     gui_rc drop;
 
     if (!win || !st || !ui || n < 0)
@@ -807,7 +858,7 @@ int gui_menu(gui_window *win, gui_rc r, const char *title,
         return -1;
 
     for (i = 0; i < n; i++) {
-        int w = gui_text_w(items[i]) + 24;
+        int w = widget_text_w(items[i]) + 24;
 
         if (w > width)
             width = w;
@@ -834,8 +885,8 @@ int gui_menu(gui_window *win, gui_rc r, const char *title,
             fg = GUI_WHITE;
             st->hover = i;
         }
-        gui_text(win, row.x + 8, row.y + (row.h - GUI_FONT_H) / 2, items[i],
-                 fg, GUI_TRANSPARENT);
+        widget_draw_text(win, row.x + 8,
+                         row.y + (row.h - widget_fh()) / 2, items[i], fg);
         if (clicked_in(ui, row)) {
             chosen = i;
             st->open = 0;

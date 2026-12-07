@@ -1,26 +1,32 @@
 #pragma once
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* libgui: text rendering at several sizes, weights and styles.
  *
  * Four faces are derived from one piece of hand-drawn art (see
  * libgui/mkfont_user.py):
  *
  *     FONT_SMALL   6x12    ascent  9   captions, footnotes, <small>
- *     FONT_BODY    8x16    ascent 12   body text and code -- the native
- *                                      bitmap, unchanged and unblurred
+ *     FONT_BODY    8x16    ascent 12   body text and code
  *     FONT_LARGE   12x24   ascent 18   subheadings
  *     FONT_HUGE    16x32   ascent 24   headings
  *
- * The three derived faces store 4-bit coverage per pixel rather than one
- * bit, so their edges are antialiased: the blit blends the foreground
- * towards whatever is behind the glyph.  That is what makes scaled text
- * look like text rather than like a zoomed screenshot, and it is only
- * possible because the framebuffer is 32-bit.
+ * Every face has a 4-bit-coverage variant, so its edges are antialiased:
+ * the blit blends the foreground towards whatever is behind the glyph.
+ * That is what makes scaled text look like text rather than like a zoomed
+ * screenshot, and it is only possible because the framebuffer is 32-bit.
+ * The body's native 1-bit bitmap is still generated alongside its coverage
+ * face: font_get() preserves the legacy crisp bitmap for console-like
+ * callers, while font_get_ui() selects the antialiased UI face.
  *
  * Bold and italic are synthetic and cost nothing in table space: bold
- * smears coverage horizontally by a column (two at 16x32), italic shears
- * the glyph 1:4 about the middle of the x-height.  Every size therefore
- * has all four combinations.
+ * dilates coverage symmetrically into the horizontal side bearings (with
+ * less ink in the second column at 16x32), italic shears the glyph 1:4
+ * about the middle of the x-height.  Every size therefore has all four
+ * combinations.
  *
  * This header depends on nothing but <stdint.h> -- no libc, no gui.h --
  * so the module compiles for the host and can be tested exhaustively
@@ -70,13 +76,17 @@ enum font_style {
 
 struct font {
     const char *name;         /* "8x16 bold italic"                     */
-    const uint8_t *cov;       /* 4-bit coverage, or 0 for the 1-bit face */
-    const uint8_t *bits;      /* 1-bit rows, or 0 for a coverage face    */
+    const uint8_t *cov;       /* 4-bit coverage, or 0 for a bits-only face */
+    const uint8_t *bits;      /* native 1-bit rows when available; may
+                                * accompany cov as exact bitmap data.  A
+                                * set bit is authoritative full-strength
+                                * ink when both tables are present.      */
     int16_t w, h;             /* cell size; w is also the advance        */
     int16_t ascent, descent;  /* h == ascent + descent                   */
     int16_t cap, xheight;     /* cap line and x line, above the baseline */
-    int16_t smear;            /* synthetic-bold coverage smear, columns  */
-    int16_t smear_gain;       /* ... at this strength, 0..256            */
+    int16_t smear;            /* synthetic-bold symmetric radius, columns */
+    int16_t smear_gain;       /* nearest-column strength, 0..256; farther
+                                * columns are attenuated by distance     */
     int16_t shear_pivot;      /* row the italic shear rotates about      */
     int16_t shear_den;        /* dx = (pivot - row) / den, 0 = upright   */
     uint8_t size, weight, style;
@@ -84,12 +94,45 @@ struct font {
 
 /* Pick a face.  Out-of-range selectors are clamped rather than refused,
  * so this never returns NULL and a caller can pass a computed size
- * without checking it first. */
+ * without checking it first.  FONT_BODY is the legacy 1-bit bitmap here;
+ * console-like callers that depend on crisp binary pixels should use this
+ * picker (or the bits member/table directly). */
 const struct font *font_get(int size, int weight, int style);
 
-/* The face whose line height is closest to px_h (ties round down), with
- * the given weight and style.  Handy for a stylesheet that asks for a
- * pixel size rather than one of the four names. */
+/* UI font scale, in percent of the normal 8x16 body face.  The typeface
+ * only has discrete sizes, so a scale selects a tier rather than invoking
+ * a continuous scaler: small shifts body text to 6x12, large to 12x24 and
+ * huge to 16x32.  Named-size requests shift by the same number of tiers
+ * and clamp at the ends. */
+#define FONT_UI_SCALE_SMALL   75
+#define FONT_UI_SCALE_NORMAL  100
+#define FONT_UI_SCALE_LARGE   150
+#define FONT_UI_SCALE_HUGE    200
+
+/* Snap an arbitrary percentage to the nearest supported tier (ties round
+ * down).  The setter does the same, so the getter always returns one of
+ * the constants above.  font.c remains pure computation: libgui's settings
+ * loader is responsible for reading the preference and calling the setter. */
+int font_ui_scale_normalize(int percent);
+void font_ui_scale_set(int percent);
+int font_ui_scale_percent(void);
+int font_ui_scale_delta(void);
+
+/* Exact UI face picker: no user scaling.  Unlike font_get(), FONT_BODY is
+ * the smooth 4-bit anti-aliased 8x16 face.  Its bits member still points at
+ * the native bitmap, but coverage is the rendering source.  Use this only
+ * for interfaces whose contract is an exact pixel geometry. */
+const struct font *font_get_ui_exact(int size, int weight, int style);
+
+/* Scale-aware UI face picker.  This is the default application text face
+ * selector: at FONT_UI_SCALE_LARGE a FONT_BODY request resolves to the
+ * 12x24 face, FONT_SMALL to 8x16, and so on up the discrete size ladder. */
+const struct font *font_get_ui(int size, int weight, int style);
+
+/* The exact UI face whose line height is closest to px_h (ties round
+ * down), with the given weight and style.  Handy for a stylesheet that
+ * asks for a pixel size rather than one of the four names; deliberately
+ * not affected by the UI scale because the caller already named pixels. */
 const struct font *font_for_height(int px_h, int weight, int style);
 
 /* ------------------------------------------------------------- metrics */
@@ -210,5 +253,10 @@ extern const uint8_t gui_font8x16_fallback[16];
 /* 4-bit coverage, two pixels per byte, low nibble = even x, 96 cells of
  * w*h/2 bytes (ASCII 0x20..0x7E then the fallback). */
 extern const uint8_t gui_font_cov6x12[3456];
+extern const uint8_t gui_font_cov8x16[6144];
 extern const uint8_t gui_font_cov12x24[13824];
 extern const uint8_t gui_font_cov16x32[24576];
+
+#ifdef __cplusplus
+}
+#endif

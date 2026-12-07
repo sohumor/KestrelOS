@@ -7,5 +7,5 @@ fs.read: /lib /etc /doc ~ /tmp
 fs.write: none
 net: any
 device: none
-ipc: talon pulse signal
+ipc: talon pulse signal slip
 spawn: no

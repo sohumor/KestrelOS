@@ -287,9 +287,18 @@ static int resolve_cmd(const char *name, char *out, unsigned long outsz)
         snprintf(out, outsz, "%s", name);
         return (stat_(out, &st) == 0 && !st.is_dir) ? 0 : -1;
     }
-    path_join_norm(cwd, name, out, outsz);
-    if (stat_(out, &st) == 0 && !st.is_dir)
-        return 0;
+    if (strchr(name, '/')) {
+        /* Relative path containing a slash: resolve against the cwd
+         * only, mirroring execvp — "./x" or "sub/x" never fall through
+         * to /bin. */
+        path_join_norm(cwd, name, out, outsz);
+        return (stat_(out, &st) == 0 && !st.is_dir) ? 0 : -1;
+    }
+    /* Bare command names resolve in /bin exclusively.  Probing the cwd
+     * first both shadowed system binaries and, worse, every ordinary
+     * command generated a Mission fs deny stat()ing a path outside the
+     * caller's unveils — pure telemetry noise that trained users to
+     * ignore real denials. */
     snprintf(out, outsz, "/bin/%s", name);
     if (stat_(out, &st) == 0 && !st.is_dir)
         return 0;

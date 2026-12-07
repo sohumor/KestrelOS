@@ -331,6 +331,22 @@ static int ref_put(js_ctx *ctx, jsref *r, js_value v)
     return js_obj_put_key(ctx, r->base.u.obj, r->key, r->is_sym, v);
 }
 
+static int delete_key_result(js_ctx *ctx, js_value base, js_string *key,
+                             int is_sym, js_value *out)
+{
+    int deleted = 1;
+
+    if (base.type != JS_OBJECT) {
+        *out = js_bool(1);
+        return JS_OK;
+    }
+    if (js_obj_delete_key_status(ctx, base.u.obj, key, is_sym,
+                                 &deleted) != JS_OK)
+        return JS_THROW;
+    *out = js_bool(deleted);
+    return JS_OK;
+}
+
 /* ------------------------------------------------------------------ */
 /* Iterator protocol and destructuring                                 */
 /* ------------------------------------------------------------------ */
@@ -722,7 +738,17 @@ js_object *js_make_function(js_ctx *ctx, js_func *fn, js_env *env)
     if (!p) return 0;
     p->value = js_string_value(fn->name ? fn->name : ctx->s_empty);
 
-    if (!fn->native && fn->ctor_kind == JS_CTOR_NORMAL && !fn->is_class_ctor) {
+    if (!fn->native && fn->is_generator) {
+        /* Generator functions do have a writable .prototype object, but it
+         * has no constructor back-link in ES2015. Objects produced by calls
+         * inherit from the current value of that property. */
+        js_object *proto = js_new_object_proto(ctx, ctx->proto[P_GENERATOR]);
+        if (!proto) return 0;
+        p = js_add_prop(ctx, f, ctx->s_prototype, JS_P_WRITE);
+        if (!p) return 0;
+        p->value = js_object_value(proto);
+    } else if (!fn->native && fn->ctor_kind == JS_CTOR_NORMAL &&
+               !fn->is_class_ctor) {
         js_object *proto = js_new_object(ctx);
         if (!proto) return 0;
         p = js_add_prop(ctx, proto, ctx->s_constructor, JS_P_HIDDEN);
@@ -887,9 +913,11 @@ static void init_func_from_node(js_func *nf, js_node *fnode)
     nf->lex = fnode->e;
     nf->nparams = (int)fnode->num;
     nf->is_async = (fnode->flags & JS_NODE_ASYNC) != 0;
+    nf->is_generator = (fnode->flags & JS_NODE_GENERATOR) != 0;
     nf->has_complex_params = (fnode->flags & JS_NODE_HAS_COMPLEX) != 0;
     nf->ctor_kind = (fnode->flags & JS_NODE_ARROW) ? JS_CTOR_ARROW
-                  : (fnode->op == 1 || nf->is_async) ? JS_CTOR_NONE
+                  : (fnode->op == 1 || nf->is_async || nf->is_generator)
+                    ? JS_CTOR_NONE
                   : JS_CTOR_NORMAL;
 }
 
@@ -952,7 +980,19 @@ struct js_async_task {
     js_value        cv;
     js_string      *lbl;
     js_value        res;
+    uint8_t         kind;        /* TASK_ASYNC or TASK_GENERATOR */
+    uint8_t         yielded;     /* set when the last suspension was yield */
+    uint8_t         yield_raw;   /* yield_value is already an iterator result object */
+    js_value        yield_value; /* yielded value, then final return value */
 };
+
+#define TASK_ASYNC     0
+#define TASK_GENERATOR 1
+
+#define GEN_STATE_START      0
+#define GEN_STATE_SUSPENDED  1
+#define GEN_STATE_EXECUTING  2
+#define GEN_STATE_COMPLETED  3
 
 static int async_push_frame(js_ctx *ctx, js_async_task *t, js_node *n,
                             js_env *env, js_label *labels, int is_stmt)
@@ -1017,6 +1057,11 @@ static int targets_me(js_label *mine, js_string *lbl)
 static js_string **enum_keys(js_ctx *ctx, js_object *o, int *count);
 static int binop(js_ctx *ctx, int op, js_value a, js_value b, js_value *out);
 
+static uint32_t task_suspend_flag(const js_async_task *t)
+{
+    return t->kind == TASK_GENERATOR ? JS_NODE_HAS_YIELD : JS_NODE_HAS_AWAIT;
+}
+
 static __attribute__((noinline)) int async_step_stmt(
     js_ctx *ctx, js_async_task *t, js_async_frame *f)
 {
@@ -1028,8 +1073,8 @@ static __attribute__((noinline)) int async_step_stmt(
         return 0;
     }
 
-    /* Fast path: synchronous statement with no await anywhere inside. */
-    if (!(n->flags & JS_NODE_HAS_AWAIT)) {
+    /* Fast path: synchronous statement with no suspension anywhere inside. */
+    if (!(n->flags & task_suspend_flag(t))) {
         js_label *saved = ctx->labels;
         js_value cv = js_undefined();
         js_string *lbl = 0;
@@ -1362,9 +1407,19 @@ static __attribute__((noinline)) int async_step_stmt(
                     }
                     if (done) { t->sp--; t->ct = CT_NORMAL; return 0; }
                 } else {
-                    while (f->keyi < f->nkeys &&
-                           !js_obj_has(ctx, f->v0.u.obj, f->keys[f->keyi]))
+                    while (f->keyi < f->nkeys) {
+                        int has_key = 0;
+                        if (js_obj_has_key_status(ctx, f->v0.u.obj,
+                                                  f->keys[f->keyi], 0,
+                                                  &has_key) != JS_OK) {
+                            t->ct = CT_THROW;
+                            t->sp--;
+                            return 0;
+                        }
+                        if (has_key)
+                            break;
                         f->keyi++;
+                    }
                     if (f->keyi >= f->nkeys) {
                         t->sp--; t->ct = CT_NORMAL; return 0;
                     }
@@ -1624,12 +1679,234 @@ static int opt_count(js_node *n)
     return 1;
 }
 
+/* yield* delegation. Unlike plain yield, which pops its frame before
+ * suspending, a delegating yield frame stays on the stack for the whole
+ * delegation: it is the top frame whenever the generator is suspended
+ * mid-delegation, so resumption completions reach it first and it relays
+ * them into the inner iterator. Frame states:
+ *   pc 0  initial; push the operand expression
+ *   pc 1  operand ready; open the iterator and fall into the first next()
+ *   pc 2  (transient) drive inner .next(v0)
+ *   pc 3  (transient) drive inner .return(v0)
+ *   pc 4  (transient) drive inner .throw(v0)
+ *   pc 5  suspended at the outward yield; the next injected completion
+ *         is a directive for the inner iterator, not for this frame
+ * Everything the relay needs (the open js_iter, the value in flight) lives
+ * in the heap-resident frame, so suspension pins no C state. The inner
+ * method calls are ordinary synchronous js_call()s: when the delegate is
+ * itself a generator, its own heap-resident trampoline runs inside that
+ * call and suspends there, so delegation depth costs one bounded js_call
+ * chain per level -- the same shape as a manual it.next() inside a
+ * generator body, and capped by the same max_call_depth. */
+static __attribute__((noinline)) int async_step_yieldstar(
+    js_ctx *ctx, js_async_task *t, js_async_frame *f)
+{
+    js_node *n = f->node;
+    js_value step = js_undefined(), dv, m, val;
+    int mode, done;
+
+    if (f->pc == 0) {
+        f->pc = 1;
+        if (async_push_frame(ctx, t, n->a, f->env, 0, 0) != JS_OK)
+            t->ct = CT_THROW;
+        return 0;
+    }
+    if (f->pc == 1) {
+        if (t->ct == CT_THROW) { t->sp--; return 0; }
+        if (js_iter_open(ctx, t->res, &f->it) != JS_OK) {
+            t->ct = CT_THROW;
+            t->sp--;
+            return 0;
+        }
+        /* Per spec the first inner next() receives undefined; whatever the
+         * consumer passed to the outer next() that started this generator
+         * was consumed (and dropped) before the yield* began executing. */
+        f->v0 = js_undefined();
+        f->pc = 2;
+    }
+    if (f->pc == 5) {
+        /* Resumed while delegating. Convert the injected completion into
+         * the corresponding inner method call; the completion itself is
+         * now being handled, so the frame stack must see a clean slate. */
+        if (t->ct == CT_NORMAL) {
+            f->v0 = t->res;
+            f->pc = 2;
+        } else if (t->ct == CT_RETURN) {
+            f->v0 = t->cv;
+            f->pc = 3;
+        } else if (t->ct == CT_THROW) {
+            f->v0 = js_exception(ctx);
+            js_clear_exception(ctx);
+            f->pc = 4;
+        } else {
+            /* break/continue cannot be in flight at a suspension point */
+            t->sp--;
+            return 0;
+        }
+        t->ct = CT_NORMAL;
+        t->cv = js_undefined();
+        t->lbl = 0;
+    }
+    mode = (int)f->pc - 2;      /* 0 = next, 1 = return, 2 = throw */
+
+    if (f->it.kind == 1) {
+        /* Array-like fallback (shared with for..of): the elements are read
+         * directly off the target, there is no iterator object behind the
+         * sequence, so there is nothing to close and no method to relay. */
+        if (mode == 0) {
+            if (f->it.index < f->it.length) {
+                js_string *k = index_key(ctx, f->it.index++);
+                if (!k ||
+                    js_obj_get(ctx, f->it.target.u.obj, k, f->it.target,
+                               &step) != JS_OK) {
+                    t->ct = CT_THROW;
+                    t->sp--;
+                    return 0;
+                }
+                t->yield_value = step;
+                t->yielded = 1;
+                f->pc = 5;
+                return 1;
+            }
+            t->res = js_undefined();
+            t->ct = CT_NORMAL;
+            t->sp--;
+            return 0;
+        }
+        if (mode == 1) {
+            t->ct = CT_RETURN;
+            t->cv = f->v0;
+            t->sp--;
+            return 0;
+        }
+        js_throw_error(ctx, JS_ERR_TYPE,
+                       "iterator does not provide a 'throw' method");
+        t->ct = CT_THROW;
+        t->sp--;
+        return 0;
+    }
+
+    if (mode == 0) {
+        if (js_call(ctx, f->it.next_fn, f->it.iter, 1, &f->v0, &step) != JS_OK) {
+            t->ct = CT_THROW;
+            t->sp--;
+            return 0;
+        }
+    } else {
+        if (js_get(ctx, f->it.iter, mode == 1 ? "return" : "throw", &m) != JS_OK) {
+            t->ct = CT_THROW;
+            t->sp--;
+            return 0;
+        }
+        if (m.type == JS_UNDEFINED || m.type == JS_NULL) {
+            if (mode == 1) {
+                /* No inner return: the completion travels outward
+                 * untouched, still carrying the caller's original value. */
+                t->ct = CT_RETURN;
+                t->cv = f->v0;
+                t->sp--;
+                return 0;
+            }
+            /* No inner throw: close the iterator first (exceptions raised
+             * by the close itself propagate instead), then raise a
+             * TypeError for the protocol violation in place of the
+             * original exception. */
+            if (js_get(ctx, f->it.iter, "return", &m) != JS_OK) {
+                t->ct = CT_THROW;
+                t->sp--;
+                return 0;
+            }
+            if (m.type != JS_UNDEFINED && m.type != JS_NULL) {
+                js_value cr;
+                if (!js_is_function(m)) {
+                    js_throw_error(ctx, JS_ERR_TYPE,
+                                   "iterator.return is not a function");
+                    t->ct = CT_THROW;
+                    t->sp--;
+                    return 0;
+                }
+                if (js_call(ctx, m, f->it.iter, 0, 0, &cr) != JS_OK) {
+                    t->ct = CT_THROW;
+                    t->sp--;
+                    return 0;
+                }
+                if (cr.type != JS_OBJECT) {
+                    js_throw_error(ctx, JS_ERR_TYPE,
+                                   "iterator result is not an object");
+                    t->ct = CT_THROW;
+                    t->sp--;
+                    return 0;
+                }
+            }
+            js_throw_error(ctx, JS_ERR_TYPE,
+                           "iterator does not provide a 'throw' method");
+            t->ct = CT_THROW;
+            t->sp--;
+            return 0;
+        }
+        if (!js_is_function(m)) {
+            js_throw_error(ctx, JS_ERR_TYPE,
+                           mode == 1 ? "iterator.return is not a function"
+                                     : "iterator.throw is not a function");
+            t->ct = CT_THROW;
+            t->sp--;
+            return 0;
+        }
+        if (js_call(ctx, m, f->it.iter, 1, &f->v0, &step) != JS_OK) {
+            t->ct = CT_THROW;
+            t->sp--;
+            return 0;
+        }
+    }
+
+    /* `step` is the inner iterator result object. */
+    if (step.type != JS_OBJECT) {
+        js_throw_error(ctx, JS_ERR_TYPE, "iterator result is not an object");
+        t->ct = CT_THROW;
+        t->sp--;
+        return 0;
+    }
+    if (js_obj_get(ctx, step.u.obj, ctx->s_done, step, &dv) != JS_OK) {
+        t->ct = CT_THROW;
+        t->sp--;
+        return 0;
+    }
+    done = js_to_boolean(dv);
+    if (done) {
+        if (js_obj_get(ctx, step.u.obj, ctx->s_value, step, &val) != JS_OK) {
+            t->ct = CT_THROW;
+            t->sp--;
+            return 0;
+        }
+        if (mode == 1) {
+            /* The inner return finished: the outer generator completes
+             * its pending return with the value the inner one produced. */
+            t->ct = CT_RETURN;
+            t->cv = val;
+        } else {
+            /* Delegation ends: yield* evaluates to the inner final value. */
+            t->ct = CT_NORMAL;
+            t->res = val;
+        }
+        t->sp--;
+        return 0;
+    }
+    /* Not done: the inner result object becomes the outer yield result
+     * verbatim (spec: GeneratorYield(innerResult)), and the frame stays
+     * on the stack to relay the next completion. */
+    t->yield_value = step;
+    t->yield_raw = 1;
+    t->yielded = 1;
+    f->pc = 5;
+    return 1;
+}
+
 static __attribute__((noinline)) int async_step_expr(
     js_ctx *ctx, js_async_task *t, js_async_frame *f)
 {
     js_node *n = f->node;
 
-    if (!(n->flags & JS_NODE_HAS_AWAIT)) {
+    if (!(n->flags & task_suspend_flag(t))) {
         js_value out = js_undefined();
         int r = eval(ctx, n, f->env, &out);
         t->sp--;
@@ -1671,6 +1948,21 @@ static __attribute__((noinline)) int async_step_expr(
         }
         return 1; /* suspend */
 
+    case N_YIELD:
+        if (n->op)
+            return async_step_yieldstar(ctx, t, f);
+        if (f->pc == 0 && n->a) {
+            f->pc = 1;
+            if (async_push_frame(ctx, t, n->a, f->env, 0, 0) != JS_OK)
+                t->ct = CT_THROW;
+            return 0;
+        }
+        t->sp--;
+        if (t->ct == CT_THROW) return 0;
+        t->yield_value = n->a ? t->res : js_undefined();
+        t->yielded = 1;
+        return 1; /* suspend; the parent resumes after this expression */
+
     case N_UNARY:
         if (n->op == TK_DELETE &&
             (n->a->type == N_MEMBER || n->a->type == N_INDEX)) {
@@ -1707,8 +1999,11 @@ static __attribute__((noinline)) int async_step_expr(
                                    f->v0.type == JS_NULL ? "null" : "undefined");
                     t->ct = CT_THROW; t->sp--; return 0;
                 }
-                t->res = js_bool(f->v0.type != JS_OBJECT ? 1
-                                 : js_obj_delete_key(ctx, f->v0.u.obj, k, is_sym));
+                if (delete_key_result(ctx, f->v0, k, is_sym, &t->res) != JS_OK) {
+                    t->ct = CT_THROW;
+                    t->sp--;
+                    return 0;
+                }
                 t->sp--;
                 return 0;
             }
@@ -2571,6 +2866,11 @@ static __attribute__((noinline)) int async_run(js_ctx *ctx, js_async_task *t)
         while (t->sp > 0 && t->ct != CT_NORMAL) {
             f = &t->frames[t->sp - 1];
             if (!f->is_stmt) {
+                /* A suspended yield* delegation is the innermost active
+                 * frame and must relay return/throw into the delegated
+                 * iterator before the completion unwinds any further. */
+                if (f->node->type == N_YIELD && f->node->op && f->pc == 5)
+                    break;
                 t->sp--;
                 continue;
             }
@@ -2586,6 +2886,12 @@ static __attribute__((noinline)) int async_run(js_ctx *ctx, js_async_task *t)
         }
 
         if (t->sp == 0) {
+            if (t->kind == TASK_GENERATOR) {
+                if (t->ct == CT_THROW)
+                    return JS_THROW;
+                t->yield_value = (t->ct == CT_RETURN) ? t->cv : js_undefined();
+                return JS_OK;
+            }
             if (t->ct == CT_THROW) {
                 js_value reason = js_exception(ctx);
                 js_clear_exception(ctx);
@@ -2620,6 +2926,84 @@ int js_async_resume(js_ctx *ctx, js_async_task *task, int state, js_value val)
         task->lbl = 0;
     }
     return async_run(ctx, task);
+}
+
+static int generator_result(js_ctx *ctx, js_value value, int done,
+                            js_value *ret)
+{
+    js_object *o = js_new_object(ctx);
+
+    if (!o)
+        return JS_THROW;
+    if (js_define_enum(ctx, o, "value", value) != JS_OK ||
+        js_define_enum(ctx, o, "done", js_bool(done)) != JS_OK)
+        return JS_THROW;
+    *ret = js_object_value(o);
+    return JS_OK;
+}
+
+/* Drive a generator object. The same heap-resident completion state machine
+ * used for async functions is reused here; the differences are only at the
+ * boundaries: yield suspends without a promise, and completion is reported
+ * as an iterator result object instead of resolving a promise. */
+int js_generator_resume(js_ctx *ctx, js_object *generator, int mode,
+                        js_value val, js_value *ret)
+{
+    js_async_task *task;
+    int first, r;
+
+    if (!generator || generator->cls != JS_CLASS_GENERATOR || !generator->gen_task)
+        return js_throw_error(ctx, JS_ERR_TYPE,
+                              "generator method called on an incompatible receiver");
+    task = generator->gen_task;
+    if (generator->gen_state == GEN_STATE_EXECUTING)
+        return js_throw_error(ctx, JS_ERR_TYPE, "generator is already running");
+
+    if (generator->gen_state == GEN_STATE_COMPLETED) {
+        if (mode == JS_GEN_THROW)
+            return js_throw(ctx, val);
+        return generator_result(ctx, mode == JS_GEN_RETURN ? val : js_undefined(),
+                                1, ret);
+    }
+
+    first = generator->gen_state == GEN_STATE_START;
+    if (first && mode == JS_GEN_RETURN) {
+        generator->gen_state = GEN_STATE_COMPLETED;
+        return generator_result(ctx, val, 1, ret);
+    }
+    if (first && mode == JS_GEN_THROW) {
+        generator->gen_state = GEN_STATE_COMPLETED;
+        return js_throw(ctx, val);
+    }
+
+    generator->gen_state = GEN_STATE_EXECUTING;
+    task->yielded = 0;
+    task->yield_raw = 0;
+    if (mode == JS_GEN_RETURN) {
+        task->ct = CT_RETURN;
+        task->cv = val;
+        task->lbl = 0;
+    } else if (mode == JS_GEN_THROW) {
+        js_throw(ctx, val);
+        task->ct = CT_THROW;
+        task->lbl = 0;
+    } else {
+        task->ct = CT_NORMAL;
+        task->res = first ? js_undefined() : val;
+        task->lbl = 0;
+    }
+
+    r = async_run(ctx, task);
+    generator->gen_state = task->yielded ? GEN_STATE_SUSPENDED
+                                         : GEN_STATE_COMPLETED;
+    if (r != JS_OK)
+        return JS_THROW;
+    if (task->yielded && task->yield_raw) {
+        /* yield* relays the delegated iterator's result object verbatim */
+        *ret = task->yield_value;
+        return JS_OK;
+    }
+    return generator_result(ctx, task->yield_value, !task->yielded, ret);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2728,6 +3112,71 @@ fail_reject:
     }
 }
 
+/* Create a generator object and bind its activation environment, but do not
+ * run even the first statement. The environment is heap-resident for the
+ * context lifetime, so locals and closures naturally retain mutations across
+ * later next()/return()/throw() calls. */
+static __attribute__((noinline)) int invoke_generator(
+    js_ctx *ctx, js_object *f, js_value this_val, int argc, js_value *argv,
+    js_value *ret)
+{
+    js_func *fn = f->fn;
+    js_object *act, *gen, *proto = ctx->proto[P_GENERATOR];
+    js_env *env, *body_env;
+    js_node *q, *root;
+    js_async_task *task;
+    js_value pv;
+
+    if (js_obj_get(ctx, f, ctx->s_prototype, js_object_value(f), &pv) != JS_OK)
+        return JS_THROW;
+    if (pv.type == JS_OBJECT)
+        proto = pv.u.obj;
+
+    act = js_obj_alloc(ctx, JS_CLASS_OBJECT, 0);
+    if (!act)
+        return JS_THROW;
+    env = js_env_new(ctx, fn->closure, act);
+    if (!env)
+        return JS_THROW;
+    env->this_val = this_val;
+    env->home_obj = fn->home_obj;
+
+    for (q = fn->vars; q; q = q->next) {
+        js_prop *p = js_add_prop(ctx, act, q->str, JS_P_ENUM | JS_P_WRITE);
+        if (!p) return JS_THROW;
+    }
+    if (bind_params(ctx, fn, act, env, argc, argv) != JS_OK)
+        return JS_THROW;
+    if (!js_own_prop(act, ctx->s_arguments) &&
+        make_arguments(ctx, f, act, argc, argv) != JS_OK)
+        return JS_THROW;
+
+    body_env = env;
+    if (fn->lex) {
+        body_env = create_lex_env(ctx, env, fn->lex, 0);
+        if (!body_env)
+            return JS_THROW;
+    }
+    if (instantiate_funcs(ctx, fn->funcs, act, body_env) != JS_OK)
+        return JS_THROW;
+
+    gen = js_obj_alloc(ctx, JS_CLASS_GENERATOR, proto);
+    task = (js_async_task *)js_alloc(ctx, sizeof(js_async_task));
+    root = (js_node *)js_alloc(ctx, sizeof(js_node));
+    if (!gen || !task || !root)
+        return JS_THROW;
+    task->kind = TASK_GENERATOR;
+    root->type = N_BLOCK;
+    root->a = fn->body;
+    root->flags = JS_NODE_HAS_YIELD;
+    if (async_push_frame(ctx, task, root, body_env, 0, 1) != JS_OK)
+        return JS_THROW;
+    gen->gen_task = task;
+    gen->gen_state = GEN_STATE_START;
+    *ret = js_object_value(gen);
+    return JS_OK;
+}
+
 /* Create the activation record for a synchronous call and run the body. */
 static int invoke(js_ctx *ctx, js_object *f, js_value this_val,
                   js_object *derived_new_target, int argc, js_value *argv,
@@ -2743,6 +3192,8 @@ static int invoke(js_ctx *ctx, js_object *f, js_value this_val,
 
     if (fn->is_async)
         return invoke_async(ctx, f, this_val, argc, argv, ret);
+    if (fn->is_generator)
+        return invoke_generator(ctx, f, this_val, argc, argv, ret);
 
     act = js_obj_alloc(ctx, JS_CLASS_OBJECT, 0);
     if (!act)
@@ -2883,6 +3334,8 @@ static int call_func_internal(js_ctx *ctx, js_object *f, js_value this_val,
 int js_call_func(js_ctx *ctx, js_object *f, js_value this_val,
                  int argc, js_value *argv, js_value *ret)
 {
+    if (f->cls == JS_CLASS_PROXY)
+        return js_proxy_apply(ctx, f, this_val, argc, argv, ret);
     return call_func_internal(ctx, f, this_val, 0, 0, argc, argv, ret);
 }
 
@@ -2894,6 +3347,8 @@ int js_call(js_ctx *ctx, js_value fnv, js_value this_val,
     if (!ret)
         ret = &dummy;
     *ret = js_undefined();
+    if (fnv.type == JS_OBJECT && fnv.u.obj->cls == JS_CLASS_PROXY)
+        return js_proxy_apply(ctx, fnv.u.obj, this_val, argc, argv, ret);
     if (!js_is_function(fnv))
         return js_throw_error(ctx, JS_ERR_TYPE, "value is not a function");
     return js_call_func(ctx, fnv.u.obj, this_val, argc, argv, ret);
@@ -2907,6 +3362,8 @@ int js_construct_with_target(js_ctx *ctx, js_value fnv, int argc, js_value *argv
     int r;
 
     *ret = js_undefined();
+    if (fnv.type == JS_OBJECT && fnv.u.obj->cls == JS_CLASS_PROXY)
+        return js_proxy_construct(ctx, fnv.u.obj, argc, argv, new_target, ret);
     if (!js_is_function(fnv))
         return js_throw_error(ctx, JS_ERR_TYPE, "value is not a constructor");
     f = fnv.u.obj;
@@ -2986,6 +3443,7 @@ int js_construct(js_ctx *ctx, js_value fnv, int argc, js_value *argv,
 {
     return js_construct_with_target(ctx, fnv, argc, argv, 0, ret);
 }
+
 
 /* ------------------------------------------------------------------ */
 /* Operators                                                           */
@@ -3143,7 +3601,12 @@ static int binop(js_ctx *ctx, int op, js_value a, js_value b, js_value *out)
             return js_throw_error(ctx, JS_ERR_TYPE,
                                   "right operand of `in` is not an object");
         if (js_to_propkey(ctx, a, &k, &is_sym) != JS_OK) return JS_THROW;
-        *out = js_bool(js_obj_has_key(ctx, b.u.obj, k, is_sym));
+        {
+            int has = 0;
+            if (js_obj_has_key_status(ctx, b.u.obj, k, is_sym, &has) != JS_OK)
+                return JS_THROW;
+            *out = js_bool(has);
+        }
         return JS_OK;
     }
     default:
@@ -3457,11 +3920,8 @@ static __attribute__((noinline)) int eval_opt_delete(
         return js_throw_error(ctx, JS_ERR_TYPE,
                               "cannot delete a property of %s",
                               base.type == JS_NULL ? "null" : "undefined");
-    if (leaf->type == N_MEMBER) {
-        *out = js_bool(base.type != JS_OBJECT ? 1
-                       : js_obj_delete(ctx, base.u.obj, leaf->str));
-        return JS_OK;
-    }
+    if (leaf->type == N_MEMBER)
+        return delete_key_result(ctx, base, leaf->str, 0, out);
     {
         js_value k;
         js_string *ks;
@@ -3469,9 +3929,7 @@ static __attribute__((noinline)) int eval_opt_delete(
         if (eval(ctx, leaf->b, env, &k) != JS_OK ||
             js_to_propkey(ctx, k, &ks, &is_sym) != JS_OK)
             return JS_THROW;
-        *out = js_bool(base.type != JS_OBJECT ? 1
-                       : js_obj_delete_key(ctx, base.u.obj, ks, is_sym));
-        return JS_OK;
+        return delete_key_result(ctx, base, ks, is_sym, out);
     }
 }
 
@@ -3820,9 +4278,7 @@ static int eval_unary(js_ctx *ctx, js_node *n, js_env *env, js_value *out)
                 return js_throw_error(ctx, JS_ERR_TYPE,
                                       "cannot delete a property of %s",
                                       r.base.type == JS_NULL ? "null" : "undefined");
-            *out = js_bool(r.base.type != JS_OBJECT ? 1
-                           : js_obj_delete_key(ctx, r.base.u.obj, r.key, r.is_sym));
-            return JS_OK;
+            return delete_key_result(ctx, r.base, r.key, r.is_sym, out);
         }
         if (eval(ctx, n->a, env, &v) != JS_OK) return JS_THROW;
         *out = js_bool(1);
@@ -4040,6 +4496,32 @@ static js_string **enum_keys(js_ctx *ctx, js_object *o, int *count)
 
     if (!keys)
         return 0;
+    if (o->cls == JS_CLASS_PROXY) {
+        js_value trapped;
+        int pr = js_proxy_try_ownkeys(ctx, o, &trapped);
+        if (pr == JS_THROW)
+            return 0;
+        if (pr == 2) {
+            js_object *ta = trapped.u.obj;
+            uint32_t i;
+            for (i = 0; i < ta->elen && n < JS_MAX_ENUM; i++) {
+                if (ta->elems[i].type != JS_STRING)
+                    continue;
+                if (n == cap) {
+                    js_string **nk = (js_string **)js_alloc(ctx,
+                        (unsigned long)cap * 2 * sizeof(js_string *));
+                    if (!nk) return 0;
+                    memcpy(nk, keys, (unsigned long)n * sizeof(js_string *));
+                    keys = nk;
+                    cap *= 2;
+                }
+                keys[n++] = ta->elems[i].u.str;
+            }
+            *count = n;
+            return keys;
+        }
+        o = o->proxy_target;
+    }
     for (level = o; level && depth < 64; level = level->proto, depth++) {
         uint32_t i;
         js_string *k;
@@ -4324,8 +4806,14 @@ static int exec_inner(js_ctx *ctx, js_node *n, js_env *env,
             js_env *benv = env;
             int r;
             if (js_step(ctx) != JS_OK) return CT_THROW;
-            if (!js_obj_has(ctx, ov.u.obj, keys[i]))
-                continue;
+            {
+                int has_key = 0;
+                if (js_obj_has_key_status(ctx, ov.u.obj, keys[i], 0,
+                                          &has_key) != JS_OK)
+                    return CT_THROW;
+                if (!has_key)
+                    continue;
+            }
             if (n->e && (n->op == 1 || n->op == 2)) {
                 benv = create_lex_env(ctx, env, n->e, 0);
                 if (!benv) return CT_THROW;

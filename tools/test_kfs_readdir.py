@@ -10,6 +10,7 @@ import argparse
 import subprocess
 import tempfile
 import os
+import sys
 
 
 def main():
@@ -35,7 +36,9 @@ def main():
         subprocess.run([args.cc, "-O2", "-g", "-ffunction-sections", "-fdata-sections",
                         "-I" + str(root / "kernel/include"),
                         "-I" + str(root / "abi"),
-                        str(path / "test.c"), "-Wl,--gc-sections", "-o", str(path / "test")], check=True)
+                        str(path / "test.c"),
+                        "-Wl,/opt:ref" if sys.platform == "win32" else "-Wl,--gc-sections",
+                        "-o", str(path / "test")], check=True)
         subprocess.run([str(path / "test")] + (["--baseline"] if args.baseline else []),
                        check=True)
 

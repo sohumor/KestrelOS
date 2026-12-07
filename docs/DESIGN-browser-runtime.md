@@ -225,6 +225,29 @@ optional chaining (`?.`), nullish coalescing (`??`), logical assignments, and
 exponentiation (`**`). `Map`, `Set`, `WeakMap`, and `WeakSet` store dense
 bounded key/value arrays with SameValueZero lookup over the realm lifetime.
 
+## Current capability snapshot
+
+The composed runtime now includes:
+
+- HTTP/2 (`h2`) when TLS 1.3 ALPN selects it, alongside HTTP/1.1. The
+  `kestrel_h2` core implements HPACK+Huffman plus connection and stream flow
+  control; `libweb` deliberately serializes active streams on each pooled
+  connection.
+- An RFC 6455 WebSocket client for `ws:` and `wss:` URLs, surfaced through the
+  jsdom `WebSocket` constructor and `open`/`message`/`error`/`close` events.
+- CSS `:is()`/`:where()` and the `:nth-of-type()` family, `color-mix()`,
+  space-separated `rgb()`/`hsl()`, multi-stop linear and radial gradients,
+  filter functions, `@keyframes` animations, transitions on `opacity`, `color`,
+  `background-color`, and `font-size`, plus inline SVG true elliptical arcs and
+  `transform` lists.
+- JavaScript generators, `Proxy`/`Reflect`, `Promise.allSettled()`/`any()`,
+  `AggregateError`, `Object.groupBy()`, `String.prototype.matchAll()`, and
+  WebAssembly 1.0 through the `kestrel_wasm` core.
+- Antialiased web text in the layout and paint pipeline.
+
+Intentional limits remain narrow: one CSS animation per element, no async
+generators, and no fragmentation of outgoing WebSocket messages.
+
 ## Clean-room architectural references
 
 - Chromium's Life of a Navigation describes the separation between navigation,

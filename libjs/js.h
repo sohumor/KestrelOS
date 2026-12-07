@@ -3,8 +3,8 @@
 /* libjs -- a tree-walking interpreter for a subset of ECMAScript 5.
  *
  * SCOPE. This is not a production JavaScript engine and does not pretend to
- * be one. There is no JIT, no garbage collector, no event loop, no promises,
- * no generators, no modules, and no strict mode. What it
+ * be one. There is no JIT, no garbage collector, no event loop,
+ * no modules, and no strict mode. What it
  * does implement is the ES5 core language -- the full expression grammar,
  * the full statement set, closures, prototypes, exceptions, automatic
  * semicolon insertion, the ES5 abstract coercion operations, and the common
@@ -209,6 +209,9 @@ int           js_array_get(js_ctx *ctx, js_object *a, unsigned long i, js_value 
  * js_free(). The constructor copies `data`; NULL creates zero-filled bytes. */
 js_value      js_arraybuffer_new(js_ctx *ctx, const void *data,
                                 unsigned long len);
+/* Creates a non-owning ArrayBuffer view over embedder-owned memory. */
+js_value      js_arraybuffer_wrap_external(js_ctx *ctx, uint8_t *data,
+                                           unsigned long len);
 const void   *js_arraybuffer_data(js_value v, unsigned long *len);
 /* A Uint8Array view keeps its backing ArrayBuffer alive for the context
  * lifetime. The returned pointer addresses only the visible view. */
@@ -346,8 +349,7 @@ int js_run_jobs(js_ctx *ctx, unsigned long max_jobs);
  *     bindings. Arrow functions support identifier parameter lists,
  *     expression/block bodies, and lexical `this`/`arguments`, but not
  *     default/rest/destructured parameters or async arrows. There are no
- *     classes, template literals, destructuring, spread, generators,
- *     Symbol, Proxy, or
+ *     classes, template literals, destructuring, spread, Symbol, Proxy, or
  *     typed arrays other than Uint8Array. Promise (including
  *     all/race/finally), its microtask queue, ArrayBuffer, and bounded
  *     Uint8Array views are implemented; the other language features remain
@@ -390,6 +392,17 @@ int js_run_jobs(js_ctx *ctx, unsigned long max_jobs);
  *     functions, locals, calls, comparisons, integer arithmetic and
  *     exports. Imports, memory/tables/globals, structured control flow,
  *     floating point, SIMD, threads and reference types are rejected.
+ * 15. Generator functions and the yield expression are implemented with
+ *     heap-resident resumable frames, including next/return/throw and the
+ *     Symbol.iterator protocol. yield* delegation is supported: it relays
+ *     next/return/throw into the delegated iterator, forwards sent values,
+ *     closes delegates without a throw method, and yields the delegate's
+ *     result objects outward verbatim. Like for..of, the operand uses the
+ *     engine's iterator rules, so array-likes without a Symbol.iterator
+ *     are also accepted (an extension of the spec, which only accepts true
+ *     iterables). Async generators are outside the subset and rejected
+ *     with a SyntaxError. Automatic iterator closing after an abrupt
+ *     for..of exit is not implemented.
  */
 
 /* ================================================================== */
@@ -439,6 +452,8 @@ typedef struct js_lexer {
     double       num;
 
     int          prev_tok;      /* for the regex-vs-division heuristic   */
+    int          prev2_tok;     /* token before prev_tok                 */
+    js_string   *prev_text;     /* identifier text of prev_tok, if any   */
     int          paren_kind[64];/* 0 = grouping, 1 = if/while/for header */
     int          paren_sp;
     int          last_paren;    /* kind of the most recently closed paren  */
@@ -456,7 +471,7 @@ enum js_nodetype {
     N_ARRAY, N_OBJECT, N_PROP, N_FUNC, N_CLASS,
     N_SPREAD, N_REST, N_DEFAULT, N_ARR_PAT, N_OBJ_PAT,
     N_CALL, N_NEW, N_MEMBER, N_INDEX, N_OPTCHAIN,
-    N_PREFIX, N_POSTFIX, N_UNARY, N_AWAIT, N_BINARY, N_LOGICAL, N_ASSIGN,
+    N_PREFIX, N_POSTFIX, N_UNARY, N_AWAIT, N_YIELD, N_BINARY, N_LOGICAL, N_ASSIGN,
     N_COND, N_SEQ,
     N_PROGRAM, N_BLOCK, N_VAR, N_VARDECL, N_EMPTY, N_EXPRSTMT,
     N_IF, N_DO, N_WHILE, N_FOR, N_FORIN, N_FOROF,
@@ -490,6 +505,7 @@ struct js_func {
     js_native  native;
     int        ctor_kind;   /* JS_CTOR_* -- how `new f()` behaves            */
     uint8_t    is_async;
+    uint8_t    is_generator;
     uint8_t    is_class_ctor;
     uint8_t    is_derived;
     uint8_t    has_complex_params;
@@ -572,6 +588,8 @@ enum js_class {
     JS_CLASS_MAP, JS_CLASS_SET,
     JS_CLASS_WEAKMAP, JS_CLASS_WEAKSET,
     JS_CLASS_SYMBOL,
+    JS_CLASS_PROXY,
+    JS_CLASS_GENERATOR,
     JS_CLASS_HOST
 };
 
@@ -586,6 +604,8 @@ enum js_class {
 #define JS_NODE_HAS_AWAIT     0x0100u
 #define JS_NODE_HAS_COMPLEX   0x0200u
 #define JS_NODE_COMPUTED      0x0400u
+#define JS_NODE_GENERATOR     0x0800u
+#define JS_NODE_HAS_YIELD     0x1000u
 
 #define JS_OBJ_SEALED 0x01u
 #define JS_OBJ_FROZEN 0x02u
@@ -620,6 +640,11 @@ struct js_object {
     js_object *collection_keys;   /* Map/Set insertion-ordered keys */
     js_object *collection_values; /* Map values; NULL for Set */
     uint8_t    codec_flags; /* TextDecoder fatal/ignore-BOM options */
+    js_object *proxy_target;
+    js_object *proxy_handler;
+    uint8_t    proxy_revoked;
+    js_async_task *gen_task; /* JS_CLASS_GENERATOR suspended execution */
+    uint8_t    gen_state;   /* start / suspended / executing / completed */
     void      *host;        /* embedder pointer */
     uint32_t   host_tag;
 
@@ -652,6 +677,8 @@ int        js_obj_get_key(js_ctx *ctx, js_object *o, js_string *key, int is_sym,
 int        js_obj_put(js_ctx *ctx, js_object *o, js_string *key, js_value v);
 int        js_obj_put_key(js_ctx *ctx, js_object *o, js_string *key, int is_sym,
                           js_value v);
+int        js_obj_put_key_receiver(js_ctx *ctx, js_object *o, js_string *key,
+                                   int is_sym, js_value v, js_value receiver);
 int        js_obj_delete(js_ctx *ctx, js_object *o, js_string *key);
 int        js_obj_delete_key(js_ctx *ctx, js_object *o, js_string *key, int is_sym);
 int        js_obj_has(js_ctx *ctx, js_object *o, js_string *key);
@@ -668,6 +695,17 @@ js_value   js_new_symbol(js_ctx *ctx, js_value desc);
 int        js_symbol_to_string(js_ctx *ctx, js_value sym, js_value *out);
 int        js_define_symbol_prop(js_ctx *ctx, js_object *o, js_value sym,
                                  js_value v, uint32_t flags);
+
+int        js_obj_has_key_status(js_ctx *ctx, js_object *o, js_string *key,
+                                 int is_sym, int *out);
+int        js_obj_delete_key_status(js_ctx *ctx, js_object *o, js_string *key,
+                                    int is_sym, int *out);
+int        js_proxy_try_ownkeys(js_ctx *ctx, js_object *proxy, js_value *out);
+int        js_proxy_apply(js_ctx *ctx, js_object *proxy, js_value this_val,
+                           int argc, js_value *argv, js_value *ret);
+int        js_proxy_construct(js_ctx *ctx, js_object *proxy, int argc,
+                               js_value *argv, js_object *new_target,
+                               js_value *ret);
 
 /* Array index for a key, or -1. Only canonical decimal forms qualify. */
 long js_array_index(js_string *key);
@@ -728,7 +766,7 @@ int js_iter_open(js_ctx *ctx, js_value iterable, js_iter *it);
 int js_iter_next(js_ctx *ctx, js_iter *it, js_value *out, int *done);
 
 /* ---- the context ---- */
-#define JS_NPROTO 44
+#define JS_NPROTO 46
 #define JS_ARGSTACK 4096        /* js_value slots shared by all call frames */
 #define JS_MAXARGS  255
 
@@ -771,6 +809,7 @@ struct js_ctx {
     unsigned long steps;
     int           depth;
     int           call_depth;
+    int           proxy_depth;
 
     js_object    *new_target;   /* set while a native runs under `new` */
     js_label     *labels;       /* label set for the statement being entered */
@@ -811,7 +850,8 @@ struct js_ctx {
 enum {
     P_OBJECT = 0, P_FUNCTION, P_ARRAY, P_STRING, P_NUMBER, P_BOOLEAN,
     P_ERROR, P_TYPEERROR, P_RANGEERROR, P_SYNTAXERROR, P_REFERENCEERROR,
-    P_EVALERROR, P_URIERROR, P_DATE, P_REGEXP, P_PROMISE, P_ARRAYBUFFER,
+    P_EVALERROR, P_URIERROR, P_AGGREGATEERROR, P_DATE, P_REGEXP, P_PROMISE,
+    P_ARRAYBUFFER,
     P_TYPEDARRAY,
     P_INT8ARRAY, P_UINT8ARRAY, P_UINT8CLAMPEDARRAY,
     P_INT16ARRAY, P_UINT16ARRAY,
@@ -820,8 +860,9 @@ enum {
     P_DATAVIEW,
     P_TEXTENCODER, P_TEXTDECODER, P_URLSEARCHPARAMS, P_URL,
     P_WASM_MODULE, P_WASM_INSTANCE, P_MAP, P_SET, P_WEAKMAP, P_WEAKSET,
-    P_SYMBOL,
-    P_ABORTCONTROLLER, P_ABORTSIGNAL, P_BLOB, P_FORMDATA
+    P_PROXY, P_SYMBOL,
+    P_ABORTCONTROLLER, P_ABORTSIGNAL, P_BLOB, P_FORMDATA,
+    P_GENERATOR
 };
 
 /* ---- growable byte buffer (malloc-backed, charged to the heap cap) ---- */
@@ -900,6 +941,11 @@ int js_construct_with_target(js_ctx *ctx, js_value fnv, int argc, js_value *argv
                              js_object *new_target, js_value *ret);
 js_object *js_make_function(js_ctx *ctx, js_func *fn, js_env *env);
 int js_async_resume(js_ctx *ctx, js_async_task *task, int state, js_value val);
+#define JS_GEN_NEXT   0
+#define JS_GEN_RETURN 1
+#define JS_GEN_THROW  2
+int js_generator_resume(js_ctx *ctx, js_object *generator, int mode,
+                        js_value val, js_value *ret);
 
 /* ---- builtins ---- */
 int  js_init_builtins(js_ctx *ctx);

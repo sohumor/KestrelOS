@@ -40,6 +40,10 @@ def detect_toolchain():
         [os.environ.get("CC", "")] if os.environ.get("CC") else ["clang", "gcc"],
         [r"C:\Program Files\LLVM\bin\clang.exe"],
     )
+    cxx = find_tool(
+        [os.environ.get("CXX", "")] if os.environ.get("CXX") else ["clang++", "g++"],
+        [r"C:\Program Files\LLVM\bin\clang++.exe"],
+    )
     ld = find_tool(
         [os.environ.get("LD", "")] if os.environ.get("LD") else ["ld.lld", "ld"],
         [r"C:\Program Files\LLVM\bin\ld.lld.exe"],
@@ -56,6 +60,9 @@ def detect_toolchain():
         [os.environ.get("NASM", "")] if os.environ.get("NASM") else ["nasm"],
         [r"C:\Program Files\NASM\nasm.exe"],
     )
+    rustc = find_tool(
+        [os.environ.get("RUSTC", "")] if os.environ.get("RUSTC") else ["rustc"],
+    )
     ver = subprocess.run([cc, "--version"], stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, text=True).stdout
     is_clang = "clang" in ver.lower()
@@ -64,10 +71,12 @@ def detect_toolchain():
     has_nowarn_rwx = "--no-warn-rwx-segments" in ld_help
     return {
         "cc": cc,
+        "cxx": cxx,
         "ld": ld,
         "ar": ar,
         "objcopy": objcopy,
         "nasm": nasm,
+        "rustc": rustc,
         "is_clang": is_clang,
         "has_nowarn_rwx": has_nowarn_rwx,
     }
@@ -220,7 +229,7 @@ def build_all(tc):
         "-march=x86-64", "-mtune=generic",
     ]
     kreg_flags = ["-mgeneral-regs-only"] if tc["is_clang"] else ["-mno-mmx", "-mno-sse", "-mno-sse2"]
-    ldflags = ["-nostdlib", "-z", "max-page-size=0x1000"]
+    ldflags = ["-nostdlib", "-z", "max-page-size=0x1000", "--gc-sections"]
     if tc["has_nowarn_rwx"]:
         ldflags.append("--no-warn-rwx-segments")
 
@@ -243,7 +252,17 @@ def build_all(tc):
         "-fno-pic", "-fno-pie", "-fno-builtin", "-mno-red-zone",
         "-Wall", "-Wextra", "-O2", "-g",
         "-Ilibc/include", "-Iabi", "-Ilibgui",
-        "-Ilibz", "-Ilibtls", "-Ilibimg", "-Ilibweb", "-Ilibjs", "-MMD", "-MP",
+        "-Ilibz", "-Ilibtls", "-Ilibimg", "-Ilibweb", "-Ilibjs",
+        "-Irust/kestrel_wasm/include", "-Irust/kestrel_h2/include", "-MMD", "-MP",
+    ]
+    ucxxflags = target_flags + [
+        "-m64", "-std=c++20", "-ffreestanding", "-nostdlib",
+        "-fno-exceptions", "-fno-rtti", "-fno-threadsafe-statics",
+        "-fno-stack-protector", "-fno-pic", "-fno-pie", "-fno-builtin",
+        "-mno-red-zone", "-Wall", "-Wextra", "-O2", "-g",
+        "-Ilibc/include", "-Iabi", "-Ilibgui",
+        "-Ilibz", "-Ilibtls", "-Ilibimg", "-Ilibweb", "-Ilibjs",
+        "-Irust/kestrel_wasm/include", "-Irust/kestrel_h2/include", "-MMD", "-MP",
     ]
     dyn_cflags = target_flags + [
         "-m64", "-ffreestanding", "-nostdlib", "-fno-stack-protector",
@@ -252,13 +271,13 @@ def build_all(tc):
 
     jobs = []
 
-    def queue_c(src_rel, obj_rel, flags):
+    def queue_c(src_rel, obj_rel, flags, compiler=None):
         src = r(src_rel)
         obj = b(obj_rel)
         dep = os.path.splitext(obj)[0] + ".d"
         os.makedirs(os.path.dirname(obj), exist_ok=True)
         if needs_rebuild(obj, [src], dep):
-            jobs.append([tc["cc"]] + flags + ["-c", src_rel, "-o", obj])
+            jobs.append([compiler or tc["cc"]] + flags + ["-c", src_rel, "-o", obj])
         return obj
 
     def queue_asm(src_rel, obj_rel):
@@ -286,6 +305,54 @@ def build_all(tc):
         base = os.path.splitext(os.path.basename(s))[0]
         k_objs.append(queue_c(s, "kernel/%s.o" % base, cflags))
 
+    # Rust kernel staticlib. x86_64-unknown-none already has the required
+    # soft-float/no-MMX target features; only repeat the portable SSE mask.
+    rust_slipstream = b("rust/libkestrel_slipstream.a")
+    rust_src = "rust/kestrel_slipstream/src/lib.rs"
+    os.makedirs(os.path.dirname(rust_slipstream), exist_ok=True)
+    if needs_rebuild(rust_slipstream, [r(rust_src), r("rust/kestrel_slipstream/Cargo.toml")]):
+        jobs.append([
+            tc["rustc"], "--edition=2021", "--target=x86_64-unknown-none",
+            "--crate-type=staticlib", "-C", "opt-level=s", "-C", "panic=abort",
+            "-C", "relocation-model=static", "-C", "code-model=kernel",
+            "-C", "target-feature=-sse,-sse2", "-D", "warnings",
+            rust_src, "-o", rust_slipstream,
+        ])
+
+    rust_wasm = b("rust/libkestrel_wasm.a")
+    rust_wasm_srcs = [os.path.relpath(p, ROOT).replace("\\", "/")
+                      for p in rel_glob("rust/kestrel_wasm/src/*.rs")]
+    os.makedirs(os.path.dirname(rust_wasm), exist_ok=True)
+    if needs_rebuild(rust_wasm, [r(x) for x in rust_wasm_srcs] +
+                     [r("rust/kestrel_wasm/Cargo.toml")]):
+        jobs.append([
+            tc["rustc"], "--edition=2021", "--target=x86_64-unknown-none",
+            "--crate-type=staticlib", "--cfg", "kestrel_nostd", "-C",
+            "opt-level=s", "-C", "panic=abort", "-C",
+            "relocation-model=static", "-C", "code-model=small", "-D",
+            "warnings", "rust/kestrel_wasm/src/lib.rs", "-o", rust_wasm,
+        ])
+
+
+    # See the Makefile: as an rlib kestrel_h2 can share kestrel_wasm's Rust
+    # allocation/panic shim; two standalone staticlibs would duplicate it.
+    rust_h2 = b("rust/libkestrel_h2.rlib")
+    rust_h2_srcs = [os.path.relpath(p, ROOT).replace("\\", "/")
+                    for p in (rel_glob("rust/kestrel_h2/src/*.rs") +
+                              rel_glob("rust/kestrel_h2/src/conn/*.rs"))]
+    os.makedirs(os.path.dirname(rust_h2), exist_ok=True)
+    if needs_rebuild(rust_h2, [r(x) for x in rust_h2_srcs] +
+                     [r("rust/kestrel_h2/Cargo.toml")]):
+        jobs.append([
+            tc["rustc"], "--edition=2021", "--target=x86_64-unknown-none",
+            "--crate-type=rlib", "--crate-name", "kestrel_h2",
+            "--cfg", "kestrel_nostd", "--cfg",
+            "kestrel_h2_shared_rust_runtime", "-C", "opt-level=s", "-C",
+            "panic=abort", "-C", "relocation-model=static", "-C",
+            "code-model=small", "-D", "warnings",
+            "rust/kestrel_h2/src/lib.rs", "-o", rust_h2,
+        ])
+
     # Modules
     mod_bins = []
     for s in rel_glob("modules/*.c"):
@@ -311,6 +378,10 @@ def build_all(tc):
         rel = os.path.relpath(s, ROOT).replace("\\", "/")
         base = os.path.splitext(os.path.basename(rel))[0]
         libc_objs.append(queue_c(rel, "libc/%s.o" % base, ucflags))
+    for s in rel_glob("libc/*.cc"):
+        rel = os.path.relpath(s, ROOT).replace("\\", "/")
+        base = os.path.splitext(os.path.basename(rel))[0]
+        libc_objs.append(queue_c(rel, "libc/%s.o" % base, ucxxflags, tc["cxx"]))
 
     # libgui + browser libs
     libgui_objs = []
@@ -338,6 +409,12 @@ def build_all(tc):
         if name in app_excl:
             continue
         app_objs[name] = queue_c(rel, "apps/%s.o" % name, ucflags)
+    for s in rel_glob("apps/*.cc"):
+        rel = os.path.relpath(s, ROOT).replace("\\", "/")
+        name = os.path.splitext(os.path.basename(rel))[0]
+        if name in app_excl:
+            continue
+        app_objs[name] = queue_c(rel, "apps/%s.o" % name, ucxxflags, tc["cxx"])
 
     # Dynamic fixture
     libgreet_o = queue_c("dynamic/libgreet.c", "dynamic/libgreet.o", dyn_cflags + ["-fPIC"])
@@ -378,8 +455,8 @@ def build_all(tc):
     kernel_elf = b("kernel.elf")
     kernel_bin = b("kernel.bin")
     k_ld = r("kernel/linker.ld")
-    if needs_rebuild(kernel_elf, k_objs + [k_ld]):
-        run_cmd([tc["ld"]] + ldflags + ["-T", k_ld, "-o", kernel_elf] + k_objs)
+    if needs_rebuild(kernel_elf, k_objs + [rust_slipstream, k_ld]):
+        run_cmd([tc["ld"]] + ldflags + ["-T", k_ld, "-o", kernel_elf] + k_objs + [rust_slipstream])
     if needs_rebuild(kernel_bin, [kernel_elf]):
         run_cmd([tc["objcopy"], "-O", "binary", kernel_elf, kernel_bin])
     ksize = os.path.getsize(kernel_bin)
@@ -407,26 +484,36 @@ def build_all(tc):
         out = b("apps/%s" % name)
         app_bins.append(out)
         if name == "browser":
-            deps = [obj, crt0, libc_a, libgui_a, user_ld] + [lib_archives[l] for l in BROWSER_LIBS]
-            cmd = [tc["ld"], "-nostdlib", "-z", "max-page-size=0x1000", "-T", user_ld, "-o", out,
-                   crt0, obj, lib_archives["libweb"], lib_archives["libjs"],
+            deps = [obj, crt0, libc_a, libgui_a, rust_h2, rust_wasm, user_ld] + [lib_archives[l] for l in BROWSER_LIBS]
+            cmd = [tc["ld"], "-nostdlib", "-z", "max-page-size=0x1000", "--gc-sections", "-T", user_ld, "-o", out,
+                   crt0, obj, lib_archives["libweb"], rust_h2, lib_archives["libjs"],
                    lib_archives["libimg"], lib_archives["libtls"], lib_archives["libz"],
+                   libgui_a, rust_wasm, libc_a]
+        elif name == "gview":
+            deps = [obj, crt0, libc_a, libgui_a, lib_archives["libimg"],
+                    lib_archives["libz"], user_ld]
+            cmd = [tc["ld"], "-nostdlib", "-z", "max-page-size=0x1000", "--gc-sections", "-T", user_ld, "-o", out,
+                   crt0, obj, lib_archives["libimg"], lib_archives["libz"],
                    libgui_a, libc_a]
         elif name == "tlstest":
             deps = [obj, crt0, libc_a, libgui_a, lib_archives["libtls"], user_ld]
-            cmd = [tc["ld"], "-nostdlib", "-z", "max-page-size=0x1000", "-T", user_ld, "-o", out,
+            cmd = [tc["ld"], "-nostdlib", "-z", "max-page-size=0x1000", "--gc-sections", "-T", user_ld, "-o", out,
                    crt0, obj, libgui_a, lib_archives["libtls"], libc_a]
         elif name == "kjs":
-            deps = [obj, crt0, libc_a, libgui_a, lib_archives["libjs"], user_ld]
-            cmd = [tc["ld"], "-nostdlib", "-z", "max-page-size=0x1000", "-T", user_ld, "-o", out,
-                   crt0, obj, lib_archives["libjs"], libgui_a, libc_a]
+            deps = [obj, crt0, libc_a, libgui_a, lib_archives["libjs"], rust_wasm, user_ld]
+            cmd = [tc["ld"], "-nostdlib", "-z", "max-page-size=0x1000", "--gc-sections", "-T", user_ld, "-o", out,
+                   crt0, obj, lib_archives["libjs"], libgui_a, rust_wasm, libc_a]
+        elif name == "kwasm":
+            deps = [obj, crt0, libc_a, libgui_a, rust_wasm, user_ld]
+            cmd = [tc["ld"], "-nostdlib", "-z", "max-page-size=0x1000", "--gc-sections", "-T", user_ld, "-o", out,
+                   crt0, obj, libgui_a, rust_wasm, libc_a]
         elif name in HTTP_TLS_APPS:
             deps = [obj, crt0, libc_a, libgui_a, lib_archives["libtls"], user_ld]
-            cmd = [tc["ld"], "-nostdlib", "-z", "max-page-size=0x1000", "-T", user_ld, "-o", out,
+            cmd = [tc["ld"], "-nostdlib", "-z", "max-page-size=0x1000", "--gc-sections", "-T", user_ld, "-o", out,
                    crt0, obj, libgui_a, "--start-group", libc_a, lib_archives["libtls"], "--end-group"]
         else:
             deps = [obj, crt0, libc_a, libgui_a, user_ld]
-            cmd = [tc["ld"], "-nostdlib", "-z", "max-page-size=0x1000", "-T", user_ld, "-o", out,
+            cmd = [tc["ld"], "-nostdlib", "-z", "max-page-size=0x1000", "--gc-sections", "-T", user_ld, "-o", out,
                    crt0, obj, libgui_a, libc_a]
         if needs_rebuild(out, deps):
             link_jobs.append(cmd)
@@ -439,7 +526,8 @@ def build_all(tc):
         pkg_progs.append(out)
         if needs_rebuild(out, [obj, crt0, libc_a, libgui_a, user_ld]):
             run_cmd([tc["ld"], "-nostdlib", "-z", "max-page-size=0x1000",
-                     "-T", user_ld, "-o", out, crt0, obj, libgui_a, libc_a])
+                     "--gc-sections", "-T", user_ld, "-o", out, crt0, obj,
+                     libgui_a, libc_a])
             run_cmd([tc["objcopy"], "--strip-debug", out])
 
     compile_jobs(link_jobs)
@@ -533,9 +621,23 @@ def run_host_tests(tc):
     else:
         common += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
 
+    rust_wasm_host = os.path.join(out_dir, "libkestrel_wasm_host.a")
+    run_cmd([
+        tc["rustc"], "--edition=2021", "--crate-type=staticlib", "--cfg",
+        "kestrel_nostd", "-C", "opt-level=s", "-C", "panic=abort", "-D",
+        "warnings", r("rust/kestrel_wasm/src/lib.rs"), "-o", rust_wasm_host,
+    ])
+    rust_h2_host = os.path.join(out_dir, "libkestrel_h2_host.a")
+    run_cmd([
+        tc["rustc"], "--edition=2021", "--crate-type=staticlib", "--cfg",
+        "kestrel_nostd", "-C", "opt-level=s", "-C", "panic=abort", "-D",
+        "warnings", r("rust/kestrel_h2/src/lib.rs"), "-o", rust_h2_host,
+    ])
+
     suites = [
         ("test_console_scroll", [r("tools/test_console_scroll.c")],
-         ["-Ikernel/include", "-Iabi", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"]),
+         ["-Ikernel/include", "-Iabi", "-ffunction-sections", "-fdata-sections",
+          "-Wl,/opt:ref" if sys.platform == "win32" else "-Wl,--gc-sections"]),
         ("test_mission", [r("kernel/mission_core.c"), r("tools/test_mission.c")],
          ["-Ikernel/include", "-Iabi"]),
         ("test_mission_manifest", [r("libc/mission.c"), r("tools/test_mission_manifest.c")],
@@ -558,7 +660,8 @@ def run_host_tests(tc):
          ["-Ikernel/include", "-Iabi"]),
         ("test_dns", [r("tools/test_dns.c")],
          ["-Ikernel/include", "-Iabi"]),
-        ("test_gui_primitives", [r("tools/test_gui_primitives.c"), r("libgui/draw.c"), r("libgui/font_data.c")],
+        ("test_gui_primitives", [r("tools/test_gui_primitives.c"), r("libgui/draw.c"),
+                                 r("libgui/font.c"), r("libgui/font_data.c")],
          ["-Iabi", "-Ilibgui", "-idirafter", "libc/include"]),
         ("test_cryptosym", [r("tools/test_cryptosym.c"), r("libtls/hash.c"), r("libtls/aead.c")],
          ["-Ilibtls"]),
@@ -593,8 +696,17 @@ def run_host_tests(tc):
         ("test_jsdom", [
             r("tools/test_jsdom.c"), r("libweb/dom.c"), r("libweb/entities.c"),
             r("libweb/html.c"), r("libweb/css.c"), r("libweb/url.c"),
-            r("libweb/storage.c"), r("libweb/jsdom.c"), r("libtls/hash.c"),
+            r("libweb/storage.c"), r("libweb/jsdom.c"), r("libweb/ws.c"),
+            r("libtls/hash.c"),
         ] + rel_glob("libjs/*.c"), ["-DJS_HOST", "-DCSS_WITH_DOM", "-Ilibweb", "-Ilibjs", "-Ilibtls"]),
+        ("test_ws", [r("tools/test_ws.c"), r("libweb/ws.c"), r("libweb/url.c")],
+         ["-DWS_HOST", "-Ilibweb"]),
+        ("test_http_h2", [
+            r("tools/test_http_h2.c"), r("libweb/http.c"), r("libweb/url.c"),
+            r("libweb/cookie.c"), r("libweb/cache.c"),
+        ], ["-DHTTP_HOST", "-DHTTP_HOST_H2", "-Ilibweb",
+            "-Irust/kestrel_h2/include"] +
+           (["-Itools/hostcompat"] if sys.platform == "win32" else [])),
         ("test_libc_string", [r("tools/test_libc_string.c")],
          ["-fno-builtin", "-Ilibc/include", "-Iabi"]),
         ("test_kstring", [r("tools/test_kstring.c")],
@@ -605,13 +717,50 @@ def run_host_tests(tc):
         ("test_kcrypto", [r("tools/test_kcrypto.c"), r("libtls/bignum.c"),
                           r("libtls/ecc.c")],
          ["-Ilibtls"]),
+        ("test_wm_formation", [r("kernel/wm_formation.c"), r("tools/test_wm_formation.c")],
+         ["-Ikernel/include", "-Iabi"]),
+        ("test_wm_scratchpad", [r("tools/test_wm_scratchpad.c")],
+         ["-Ikernel/include", "-Iabi"]),
+        ("test_wm_bindings", [r("kernel/wm_bindings.c"), r("tools/test_wm_bindings.c")],
+         ["-DWM_BINDINGS_HOST_TEST", "-Ikernel/include", "-Iabi"]),
+        ("test_wm_rules", [r("libc/wmkeys.c"), r("tools/test_wm_rules.c")],
+         ["-Iabi", "-idirafter", "libc/include"]),
+        ("test_wm_anim", [r("kernel/wm_anim.c"), r("tools/test_wm_anim.c")],
+         ["-Ikernel/include", "-Iabi"]),
     ]
 
     for name, srcs, flags in suites:
         exe = os.path.join(out_dir, name + exe_ext)
         print("=== Building & running %s ===" % name)
-        run_cmd([tc["cc"]] + common + flags + srcs + ["-o", exe])
+        needs_wasm = any("/libjs/" in x.replace("\\", "/") or
+                         x.replace("\\", "/").endswith("tools/test_js.c")
+                         for x in srcs)
+        wasm_flags = ["-Irust/kestrel_wasm/include"] if needs_wasm else []
+        wasm_libs = [rust_wasm_host] if needs_wasm else []
+        h2_libs = [rust_h2_host] if name == "test_http_h2" else []
+        run_cmd([tc["cc"]] + common + flags + wasm_flags + srcs + wasm_libs +
+                h2_libs + ["-o", exe])
         run_cmd([exe])
+
+    if os.path.isfile(r("tools/test_kxx.cc")):
+        exe = os.path.join(out_dir, "test_kxx" + exe_ext)
+        print("=== Building & running test_kxx ===")
+        cxxflags = ["-std=c++20", "-Wall", "-Wextra", "-Werror", "-O2", "-g"]
+        if sys.platform == "win32":
+            cxxflags += ["-D_CRT_SECURE_NO_WARNINGS", "-Wno-deprecated-declarations"]
+        else:
+            cxxflags += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
+        run_cmd([tc["cxx"]] + cxxflags + ["-DKXX_HOST", "-Ilibc/include", "-Iabi", r("tools/test_kxx.cc"), "-o", exe])
+        run_cmd([exe])
+
+    cargo = shutil.which("cargo")
+    if cargo:
+        print("=== Building & running test-slipstream ===")
+        run_cmd([cargo, "test", "--manifest-path", r("rust/kestrel_slipstream/Cargo.toml")])
+        print("=== Building & running test-wasm ===")
+        run_cmd([cargo, "test", "--manifest-path", r("rust/kestrel_wasm/Cargo.toml")])
+        print("=== Building & running test-h2 ===")
+        run_cmd([cargo, "test", "--manifest-path", r("rust/kestrel_h2/Cargo.toml")])
 
     if os.path.isfile(b("fs.img")):
         print("=== Running kfsck.py ===")
@@ -657,19 +806,31 @@ def generate_compile_commands(tc):
         "-Wall", "-Wextra", "-O2", "-g",
         "-Ilibc/include", "-Iabi", "-Ilibgui",
         "-Ilibz", "-Ilibtls", "-Ilibimg", "-Ilibweb", "-Ilibjs",
+        "-Irust/kestrel_wasm/include", "-Irust/kestrel_h2/include",
+    ]
+    ucxxflags = target_flags + [
+        "-m64", "-std=c++20", "-ffreestanding", "-nostdlib",
+        "-fno-exceptions", "-fno-rtti", "-fno-threadsafe-statics",
+        "-fno-stack-protector", "-fno-pic", "-fno-pie", "-fno-builtin",
+        "-mno-red-zone", "-Wall", "-Wextra", "-O2", "-g",
+        "-Ilibc/include", "-Iabi", "-Ilibgui",
+        "-Ilibz", "-Ilibtls", "-Ilibimg", "-Ilibweb", "-Ilibjs",
+        "-Irust/kestrel_wasm/include", "-Irust/kestrel_h2/include",
     ]
     dyn_cflags = target_flags + [
         "-m64", "-ffreestanding", "-nostdlib", "-fno-stack-protector",
         "-fno-builtin", "-mno-red-zone", "-Wall", "-Wextra", "-O2", "-g",
     ]
     host_common = ["-std=c11", "-Wall", "-Wextra", "-O2", "-g"]
+    host_cxx_common = ["-Wall", "-Wextra", "-O2", "-g"]
     if sys.platform == "win32":
         host_common += ["-D_CRT_SECURE_NO_WARNINGS", "-Wno-deprecated-declarations"]
+        host_cxx_common += ["-D_CRT_SECURE_NO_WARNINGS", "-Wno-deprecated-declarations"]
 
     entries = []
     seen = set()
 
-    def add_entry(src_rel, obj_rel, flags):
+    def add_entry(src_rel, obj_rel, flags, compiler=None):
         norm_rel = src_rel.replace("\\", "/")
         if norm_rel in seen:
             return
@@ -677,7 +838,7 @@ def generate_compile_commands(tc):
         abs_file = os.path.abspath(r(norm_rel))
         entries.append({
             "directory": ROOT,
-            "arguments": [tc["cc"]] + flags + ["-c", norm_rel, "-o", b(obj_rel)],
+            "arguments": [compiler or tc["cc"]] + flags + ["-c", norm_rel, "-o", b(obj_rel)],
             "file": abs_file,
         })
 
@@ -692,6 +853,9 @@ def generate_compile_commands(tc):
     for s in rel_glob("libc/*.c"):
         rel = os.path.relpath(s, ROOT).replace("\\", "/")
         add_entry(rel, "libc/%s.o" % os.path.splitext(os.path.basename(rel))[0], ucflags)
+    for s in rel_glob("libc/*.cc"):
+        rel = os.path.relpath(s, ROOT).replace("\\", "/")
+        add_entry(rel, "libc/%s.o" % os.path.splitext(os.path.basename(rel))[0], ucxxflags, tc["cxx"])
     for s in rel_glob("libgui/*.c"):
         rel = os.path.relpath(s, ROOT).replace("\\", "/")
         add_entry(rel, "libgui/%s.o" % os.path.splitext(os.path.basename(rel))[0], ucflags)
@@ -706,6 +870,11 @@ def generate_compile_commands(tc):
         name = os.path.splitext(os.path.basename(rel))[0]
         if name not in app_excl:
             add_entry(rel, "apps/%s.o" % name, ucflags)
+    for s in rel_glob("apps/*.cc"):
+        rel = os.path.relpath(s, ROOT).replace("\\", "/")
+        name = os.path.splitext(os.path.basename(rel))[0]
+        if name not in app_excl:
+            add_entry(rel, "apps/%s.o" % name, ucxxflags, tc["cxx"])
     add_entry("dynamic/libgreet.c", "dynamic/libgreet.o", dyn_cflags + ["-fPIC"])
     add_entry("dynamic/dynhello.c", "dynamic/dynhello.o", dyn_cflags + ["-fPIE"])
     for pkg in sorted(os.path.basename(p) for p in glob.glob(r("packages/*")) if os.path.isdir(p)):
@@ -720,6 +889,7 @@ def generate_compile_commands(tc):
         ("tools/test_mission_manifest.c", ["-Iabi", "-idirafter", "libc/include"]),
         ("tools/test_usb_hid.c", ["-Ikernel/include"]),
         ("tools/test_virtio_ring.c", ["-Ikernel/include"]),
+        ("tools/test_play.c", []),
         ("tools/test_random_core.c", ["-Ikernel/include"]),
         ("tools/test_tcp_reassembly.c", ["-Ikernel/include"]),
         ("tools/test_hangar.c", ["-Ikernel/include"]),
@@ -736,15 +906,26 @@ def generate_compile_commands(tc):
         ("tools/test_font.c", ["-Ilibgui", "-Iabi"]),
         ("tools/test_layout.c", ["-DPAINT_WITH_STDIO", "-Ilibweb", "-Ilibimg", "-Ilibz", "-Ilibgui", "-Iabi"]),
         ("tools/test_jsdom.c", ["-DJS_HOST", "-DCSS_WITH_DOM", "-Ilibweb", "-Ilibjs", "-Ilibtls"]),
+        ("tools/test_ws.c", ["-DWS_HOST", "-Ilibweb"]),
         ("tools/test_browser_stack.c", ["-DJS_HOST", "-DCSS_WITH_DOM", "-Itools/browser-host", "-Ilibgui", "-Ilibz", "-Ilibtls", "-Ilibimg", "-Ilibweb", "-Ilibjs"]),
         ("tools/test_libc_string.c", ["-fno-builtin", "-Ilibc/include", "-Iabi"]),
         ("tools/test_kstring.c", ["-fno-builtin", "-Ilibc/include"]),
         ("tools/test_libz.c", ["-Ilibz"]),
         ("tools/test_kcrypto.c", ["-Ilibtls"]),
+        ("tools/test_wm_formation.c", ["-Ikernel/include", "-Iabi"]),
+        ("tools/test_wm_scratchpad.c", ["-Ikernel/include", "-Iabi"]),
+        ("tools/test_wm_bindings.c", ["-DWM_BINDINGS_HOST_TEST", "-Ikernel/include", "-Iabi"]),
+        ("tools/test_wm_rules.c", ["-Iabi", "-idirafter", "libc/include"]),
+        ("tools/test_wm_anim.c", ["-Ikernel/include", "-Iabi"]),
+        ("tools/test_http_h2.c", ["-DHTTP_HOST", "-DHTTP_HOST_H2", "-Ilibweb", "-Irust/kestrel_h2/include"] +
+         (["-Itools/hostcompat"] if sys.platform == "win32" else [])),
+        ("tools/test_kxx.cc", ["-std=c++20", "-DKXX_HOST", "-Ilibc/include", "-Iabi"]),
     ]
     for rel, extra in host_suites:
         if os.path.isfile(r(rel)):
-            add_entry(rel, "host-tests/%s.o" % os.path.splitext(os.path.basename(rel))[0], host_common + extra)
+            add_entry(rel, "host-tests/%s.o" % os.path.splitext(os.path.basename(rel))[0],
+                      (host_cxx_common if rel.endswith(".cc") else host_common) + extra,
+                      tc["cxx"] if rel.endswith(".cc") else None)
 
     out_path = r("compile_commands.json")
     with open(out_path, "w", encoding="utf-8") as f:

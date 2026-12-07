@@ -376,7 +376,9 @@ static int describe(const struct computed_style *cs, const char *prop, char *out
     case CSS_PROP_BACKGROUND_COLOR: fmt_color(cs->background_color, out); return 1;
     case CSS_PROP_BACKGROUND_IMAGE:
         if (cs->has_gradient) {
-            int i, pos = sprintf(out, "linear-gradient(%ddeg", (int)cs->grad_angle_deg);
+            int i, pos = sprintf(out, "%s(%ddeg",
+                                 cs->grad_is_radial ? "radial-gradient" : "linear-gradient",
+                                 (int)cs->grad_angle_deg);
             for (i = 0; i < cs->grad_nstops; i++) {
                 char cb[32];
                 fmt_color(cs->grad_colors[i], cb);
@@ -385,6 +387,30 @@ static int describe(const struct computed_style *cs, const char *prop, char *out
             strcpy(out + pos, ")");
         } else {
             strcpy(out, cs->background_image ? cs->background_image : "none");
+        }
+        return 1;
+    case CSS_PROP_FILTER:
+        if (!cs->has_filter) {
+            strcpy(out, "none");
+        } else {
+            int pos = 0;
+            out[0] = 0;
+            if (cs->filter_grayscale)
+                pos += sprintf(out + pos, "grayscale(%u%%) ", (unsigned)cs->filter_grayscale);
+            if (cs->filter_invert)
+                pos += sprintf(out + pos, "invert(%u%%) ", (unsigned)cs->filter_invert);
+            if (cs->filter_sepia)
+                pos += sprintf(out + pos, "sepia(%u%%) ", (unsigned)cs->filter_sepia);
+            if (cs->filter_brightness != 100)
+                pos += sprintf(out + pos, "brightness(%u%%) ", (unsigned)cs->filter_brightness);
+            if (cs->filter_contrast != 100)
+                pos += sprintf(out + pos, "contrast(%u%%) ", (unsigned)cs->filter_contrast);
+            if (cs->filter_opacity != 100)
+                pos += sprintf(out + pos, "opacity(%u%%) ", (unsigned)cs->filter_opacity);
+            if (pos > 0)
+                out[pos - 1] = 0;
+            else
+                strcpy(out, "none");
         }
         return 1;
     case CSS_PROP_BOX_SHADOW:
@@ -399,6 +425,69 @@ static int describe(const struct computed_style *cs, const char *prop, char *out
                     (int)cs->shadow_blur, (int)cs->shadow_spread, cb);
         }
         return 1;
+    case CSS_PROP_ANIMATION_NAME:
+        strcpy(out, cs->animation_name ? cs->animation_name : "none");
+        return 1;
+    case CSS_PROP_ANIMATION_DURATION:
+        sprintf(out, "%dms", (int)cs->animation_duration_ms); return 1;
+    case CSS_PROP_ANIMATION_DELAY:
+        sprintf(out, "%dms", (int)cs->animation_delay_ms); return 1;
+    case CSS_PROP_ANIMATION_TIMING: {
+        static const char *const tn[] = { "linear", "ease", "ease-in", "ease-out",
+                                          "ease-in-out", "step-start", "step-end" };
+        if (cs->animation_timing < CSS_TIMING_COUNT) strcpy(out, tn[cs->animation_timing]);
+        else strcpy(out, "?");
+        return 1;
+    }
+    case CSS_PROP_ANIMATION_ITERATION:
+        if (cs->animation_iteration_count < 0) strcpy(out, "infinite");
+        else fmt_milli(cs->animation_iteration_count, out);
+        return 1;
+    case CSS_PROP_ANIMATION_DIRECTION: {
+        static const char *const dn[] = { "normal", "reverse", "alternate", "alternate-reverse" };
+        if (cs->animation_direction < CSS_ANIM_DIR_COUNT) strcpy(out, dn[cs->animation_direction]);
+        else strcpy(out, "?");
+        return 1;
+    }
+    case CSS_PROP_TRANSITION_PROPERTY: {
+        int i, pos = 0, n = cs->transition_prop_count;
+        if (!n) { strcpy(out, "all"); return 1; }
+        out[0] = 0;
+        for (i = 0; i < n; i++) {
+            const char *nm = cs->transition_prop[i] == CSS_TRANS_PROP_ALL ? "all" :
+                             cs->transition_prop[i] == CSS_TRANS_PROP_NONE ? "none" :
+                             css_property_name(cs->transition_prop[i]);
+            if (i) pos += sprintf(out + pos, ",");
+            pos += sprintf(out + pos, "%s", nm);
+        }
+        return 1;
+    }
+    case CSS_PROP_TRANSITION_DURATION:
+    case CSS_PROP_TRANSITION_DELAY:
+    case CSS_PROP_TRANSITION_TIMING: {
+        int i, pos = 0;
+        int n = id == CSS_PROP_TRANSITION_DURATION ? cs->transition_duration_count :
+                id == CSS_PROP_TRANSITION_DELAY ? cs->transition_delay_count :
+                cs->transition_timing_count;
+        static const char *const tn[] = { "linear", "ease", "ease-in", "ease-out",
+                                          "ease-in-out", "step-start", "step-end" };
+        if (!n) {
+            if (id == CSS_PROP_TRANSITION_TIMING) strcpy(out, "ease");
+            else strcpy(out, "0ms");
+            return 1;
+        }
+        out[0] = 0;
+        for (i = 0; i < n; i++) {
+            if (i) pos += sprintf(out + pos, ",");
+            if (id == CSS_PROP_TRANSITION_DURATION)
+                pos += sprintf(out + pos, "%dms", (int)cs->transition_duration[i]);
+            else if (id == CSS_PROP_TRANSITION_DELAY)
+                pos += sprintf(out + pos, "%dms", (int)cs->transition_delay[i]);
+            else if (cs->transition_timing[i] < CSS_TIMING_COUNT)
+                pos += sprintf(out + pos, "%s", tn[cs->transition_timing[i]]);
+        }
+        return 1;
+    }
     case CSS_PROP_GRID_TEMPLATE_COLS:
     case CSS_PROP_GRID_TEMPLATE_ROWS: {
         const struct css_grid_track *tr_arr =
@@ -646,6 +735,21 @@ static const struct tcase cases[] = {
 {"hover-off", "a:hover { color: red }", "<a id=t href=x/>", "t", "color=#000000", 0},
 {"visited", "a:visited { color: red }", "<a id=t href=x _visited/>", "t", "color=#ff0000", 0},
 {"disabled", "input:disabled { color: red }", "<input id=t disabled/>", "t", "color=#ff0000", 0},
+{"checked", "input:checked { color: red }", "<input id=t _checked/>", "t", "color=#ff0000", 0},
+{"checked-attr", "input:checked { color: red }", "<input id=t checked/>", "t", "color=#ff0000", 0},
+{"checked-selected-attr", "option:checked { color: red }", "<select><option id=t selected/></select>", "t", "color=#ff0000", 0},
+{"is-type", "p:is(.x, #t) { color: red }", "<div><p id=t/></div>", "t", "color=#ff0000", 0},
+{"is-miss", "p:is(.x, .y) { color: red }", "<div><p id=t/></div>", "t", "color=#000000", 0},
+{"where-zero-specificity", ".x { color: blue } p:where(.x) { color: red }",
+ "<div><p id=t class=x/></div>", "t", "color=#0000ff", 0},
+{"is-highest-specificity", "p:is(.x, #t) { color: red } p.z { color: blue }",
+ "<div><p id=t class=z/></div>", "t", "color=#ff0000", 0},
+{"is-argument-specificity-not-cumulative", ".x.y { color: blue } :is(.a, .b) { color: red }",
+ "<div><p id=t class='x y a'/></div>", "t", "color=#0000ff", 0},
+{"nth-of-type", "p:nth-of-type(2) { color: red }",
+ "<div><span/><p/><span/><p id=t/><p/></div>", "t", "color=#ff0000", 0},
+{"nth-last-of-type", "p:nth-last-of-type(1) { color: red }",
+ "<div><p/><span/><p id=t/><span/></div>", "t", "color=#ff0000", 0},
 
 /* ---------------- specificity and source order ---------------- */
 {"spec-id-over-class", "#t { color: red } .c { color: blue }",
@@ -798,6 +902,14 @@ static const struct tcase cases[] = {
 {"rgb-modern", "#t { color: rgb(4 5 6) }", "<p id=t/>", "t", "color=#040506", 0},
 {"rgb-modern-alpha", "#t { background-color: rgb(4 5 6 / 100%) }", "<p id=t/>", "t",
  "background-color=#040506", 0},
+{"rgb-modern-alpha50", "#t { background-color: rgb(10 20 30 / 50%) }", "<p id=t/>", "t",
+ "background-color=#7f0a141e", 0},
+{"hsl-modern-alpha", "#t { background-color: hsl(120 100% 50% / 0.5) }", "<p id=t/>", "t",
+ "background-color=#7f00ff00", 0},
+{"color-mix", "#t { color: color-mix(in srgb, #ff0000 25%, #0000ff) }", "<p id=t/>", "t",
+ "color=#3f00bf", 0},
+{"color-mix-zero-percent", "#t { color: color-mix(in srgb, #ff0000 0%, #0000ff) }", "<p id=t/>", "t",
+ "color=#0000ff", 0},
 {"hsl-red", "#t { color: hsl(0, 100%, 50%) }", "<p id=t/>", "t", "color=#ff0000", 0},
 {"hsl-lime", "#t { color: hsl(120, 100%, 50%) }", "<p id=t/>", "t", "color=#00ff00", 0},
 {"hsl-blue", "#t { color: hsl(240, 100%, 50%) }", "<p id=t/>", "t", "color=#0000ff", 0},
@@ -1222,6 +1334,14 @@ static const struct tcase cases[] = {
  "#t { background-image: linear-gradient(#ff0000 10%, #00ff00, #0000ff 90%) }",
  "<div id=t/>", "t",
  "background-image=linear-gradient(180deg,#ff0000@100,#00ff00@500,#0000ff@900)", 0},
+{"radial-gradient-basic",
+ "#t { background-image: radial-gradient(#ff0000, #0000ff) }",
+ "<div id=t/>", "t",
+ "background-image=radial-gradient(180deg,#ff0000@0,#0000ff@1000)", 0},
+{"filter-basic",
+ "#t { filter: grayscale(100%) invert(1) brightness(120%) }",
+ "<div id=t/>", "t",
+ "filter=grayscale(100%) invert(100%) brightness(120%)", 0},
 {"grid-repeat-3",
  "#t { display: grid; grid-template-columns: repeat(3, 1fr) }",
  "<div id=t/>", "t",
@@ -1390,7 +1510,59 @@ static const struct tcase cases[] = {
 {"transform-invalid-does-not-clobber",
  "#c { transform: translateX(10px); transform: bogus(1px) }",
  "<div id=c/>", "c",
- "transform=t(10px,0px) s(1,1)", 0}
+ "transform=t(10px,0px) s(1,1)", 0},
+
+{"animation-longhands",
+ "#t { animation-name: fade; animation-duration: 1200ms; animation-delay: -200ms; "
+ "animation-timing-function: ease-in-out; animation-iteration-count: infinite; animation-direction: alternate }",
+ "<div id=t/>", "t",
+ "animation-name=fade;animation-duration=1200ms;animation-delay=-200ms;"
+ "animation-timing-function=ease-in-out;animation-iteration-count=infinite;animation-direction=alternate", 0},
+{"animation-shorthand-basic",
+ "#t { animation: fade 2s ease-in 100ms 2 reverse }",
+ "<div id=t/>", "t",
+ "animation-name=fade;animation-duration=2000ms;animation-delay=100ms;"
+ "animation-timing-function=ease-in;animation-iteration-count=2;animation-direction=reverse", 0},
+{"animation-shorthand-defaults",
+ "#t { animation: pulse 500ms }",
+ "<div id=t/>", "t",
+ "animation-name=pulse;animation-duration=500ms;animation-delay=0ms;"
+ "animation-timing-function=ease;animation-iteration-count=1;animation-direction=normal", 0},
+{"animation-invalid-duration-dropped",
+ "#t { animation-duration: 800ms; animation-duration: -1s; animation-name: fade }",
+ "<div id=t/>", "t",
+ "animation-duration=800ms;animation-name=fade", 0},
+{"animation-none",
+ "#t { animation: none }",
+ "<div id=t/>", "t",
+ "animation-name=none", 0},
+{"transition-longhand-lists",
+ "#t { transition-property: opacity, background-color, font-size; "
+ "transition-duration: 100ms, 200ms, 300ms; transition-delay: 0ms, 10ms, -5ms; "
+ "transition-timing-function: linear, ease-in, step-end }",
+ "<div id=t/>", "t",
+ "transition-property=opacity,background-color,font-size;transition-duration=100ms,200ms,300ms;"
+ "transition-delay=0ms,10ms,-5ms;transition-timing-function=linear,ease-in,step-end", 0},
+{"transition-shorthand",
+ "#t { transition: opacity 250ms ease-out 50ms }",
+ "<div id=t/>", "t",
+ "transition-property=opacity;transition-duration=250ms;transition-delay=50ms;transition-timing-function=ease-out", 0},
+{"transition-shorthand-all-default-prop",
+ "#t { transition: 300ms linear }",
+ "<div id=t/>", "t",
+ "transition-property=all;transition-duration=300ms;transition-delay=0ms;transition-timing-function=linear", 0},
+{"transition-shorthand-comma-list",
+ "#t { transition: opacity 100ms linear, color 200ms ease-in 20ms }",
+ "<div id=t/>", "t",
+ "transition-property=opacity,color;transition-duration=100ms,200ms;transition-delay=0ms,20ms;transition-timing-function=linear,ease-in", 0},
+{"transition-invalid-property-dropped",
+ "#t { transition-property: opacity; transition-property: made-up-prop }",
+ "<div id=t/>", "t",
+ "transition-property=opacity", 0},
+{"transition-negative-duration-dropped",
+ "#t { transition-duration: 200ms; transition-duration: -10ms }",
+ "<div id=t/>", "t",
+ "transition-duration=200ms", 0}
 };
 
 #define NCASES ((int)(sizeof(cases) / sizeof(cases[0])))
@@ -1505,8 +1677,192 @@ static void expect_str(const char *what, const char *got, const char *want)
     }
 }
 
+struct pseudo_fixture {
+    struct css_stylesheet *ss;
+    struct style_engine *se;
+    struct tnode *root;
+    struct tnode *target;
+};
+
+static void pseudo_open(struct pseudo_fixture *f, const char *css,
+                        const char *doc)
+{
+    memset(f, 0, sizeof(*f));
+    f->ss = css_parse(css, strlen(css), CSS_ORIGIN_AUTHOR, 0);
+    f->root = tn_parse(doc);
+    f->se = style_engine_new(&f->ss, 1, &test_ops);
+    style_compute_tree(f->se, f->root, 0, sink, 0);
+    f->target = tn_find(f->root, "t");
+}
+
+static void pseudo_close(struct pseudo_fixture *f)
+{
+    style_engine_free(f->se);
+    tn_free(f->root);
+    css_free(f->ss);
+}
+
+static void pseudo_tests(void)
+{
+    /* parsing, aliases, specificity and selector-list recovery */
+    {
+        const char *src = "p::before{color:red} p:after{color:red}"
+                          ".x::before{color:red}";
+        struct css_stylesheet *ss = css_parse(src, strlen(src),
+                                              CSS_ORIGIN_AUTHOR, 0);
+        expect_int("pseudo parse count", css_rule_count(ss), 3);
+        expect_int("pseudo ::before kind",
+                   css_rule_pseudo_element(css_rule_at(ss, 0)), CSS_PE_BEFORE);
+        expect_int("pseudo legacy :after kind",
+                   css_rule_pseudo_element(css_rule_at(ss, 1)), CSS_PE_AFTER);
+        expect_int("pseudo type specificity",
+                   (long)css_rule_at(ss, 0)->sel.specificity, 0x002);
+        expect_int("pseudo legacy specificity",
+                   (long)css_rule_at(ss, 1)->sel.specificity, 0x002);
+        expect_int("pseudo class specificity",
+                   (long)css_rule_at(ss, 2)->sel.specificity, 0x401);
+        css_free(ss);
+    }
+    {
+        const char *src = "p::before, q {color:red}"
+                          "p::first-line, r {color:red}";
+        struct css_stylesheet *ss = css_parse(src, strlen(src),
+                                              CSS_ORIGIN_AUTHOR, 0);
+        expect_int("pseudo selector list count", css_rule_count(ss), 3);
+        expect_int("pseudo list first kind",
+                   css_rule_pseudo_element(css_rule_at(ss, 0)), CSS_PE_BEFORE);
+        expect_int("pseudo list sibling kind",
+                   css_rule_pseudo_element(css_rule_at(ss, 1)), CSS_PE_NONE);
+        expect_int("unsupported pseudo dropped alone",
+                   css_rule_pseudo_element(css_rule_at(ss, 2)), CSS_PE_NONE);
+        css_free(ss);
+    }
+    {
+        static const char *bad[] = {
+            "p::before:hover{color:red}",
+            "p::before::after{color:red}",
+            "p::before span{color:red}",
+            "p:not(::before){color:red}",
+            "p:is(::before){color:red}"
+        };
+        int i;
+        for (i = 0; i < 5; i++) {
+            struct css_stylesheet *ss = css_parse(bad[i], strlen(bad[i]),
+                                                  CSS_ORIGIN_AUTHOR, 0);
+            char nm[64];
+            sprintf(nm, "misplaced pseudo dropped[%d]", i);
+            expect_int(nm, css_rule_count(ss), 0);
+            css_free(ss);
+        }
+    }
+
+    /* pseudo styles are separate from the originating element */
+    {
+        struct pseudo_fixture f;
+        const struct computed_style *before, *after;
+        char got[64];
+        pseudo_open(&f,
+            "p{color:#111111}"
+            "p::before{content:\"A\" \"B\";color:#ff0000}"
+            "p::after{content:none;color:#0000ff}",
+            "<p id=t/>");
+        before = css_pseudo_style(f.target->cs, CSS_PE_BEFORE);
+        after = css_pseudo_style(f.target->cs, CSS_PE_AFTER);
+        describe(f.target->cs, "color", got);
+        expect_str("pseudo does not style origin", got, "#111111");
+        expect_int("pseudo mask both", f.target->cs->pseudo_mask,
+                   CSS_PM_BEFORE | CSS_PM_AFTER);
+        expect_int("before exists", before != 0, 1);
+        expect_int("after exists", after != 0, 1);
+        expect_int("before content string", before->content_kind,
+                   CSS_CONTENT_STRING);
+        expect_str("before concatenated content", before->content, "AB");
+        expect_int("after content none", after->content_kind,
+                   CSS_CONTENT_NONE);
+        describe(before, "color", got);
+        expect_str("before own color", got, "#ff0000");
+        describe(after, "color", got);
+        expect_str("after own color", got, "#0000ff");
+        pseudo_close(&f);
+    }
+
+    /* dynamic pseudo-classes participate in the pseudo-element cascade */
+    {
+        const char *src = "p::before{content:\"n\"}"
+                          "p:hover::before{content:\"h\"}";
+        struct pseudo_fixture off, on;
+        pseudo_open(&off, src, "<p id=t/>");
+        pseudo_open(&on, src, "<p id=t _hover/>");
+        expect_str("pseudo dynamic off",
+                   css_pseudo_style(off.target->cs, CSS_PE_BEFORE)->content,
+                   "n");
+        expect_str("pseudo dynamic on",
+                   css_pseudo_style(on.target->cs, CSS_PE_BEFORE)->content,
+                   "h");
+        pseudo_close(&off);
+        pseudo_close(&on);
+    }
+
+    /* inheritance, aliased cascade and generated-content edge cases */
+    {
+        struct pseudo_fixture f;
+        const struct computed_style *before;
+        char got[64];
+        pseudo_open(&f,
+            "p{color:#123456;font-size:20px}"
+            "p::before{content:\"x\"}"
+            "p::before{color:#111111} p:before{color:#222222}",
+            "<p id=t/>");
+        before = css_pseudo_style(f.target->cs, CSS_PE_BEFORE);
+        describe(before, "color", got);
+        expect_str("pseudo aliases cascade together", got, "#222222");
+        expect_int("pseudo inherits font size", before->font_size, 20);
+        pseudo_close(&f);
+    }
+    {
+        struct pseudo_fixture f;
+        const struct computed_style *before;
+        pseudo_open(&f, "p::before{content:\"\"}", "<p id=t/>");
+        before = css_pseudo_style(f.target->cs, CSS_PE_BEFORE);
+        expect_int("empty content is string", before->content_kind,
+                   CSS_CONTENT_STRING);
+        expect_int("empty content present", before->content != 0, 1);
+        expect_int("empty content length", strlen(before->content), 0);
+        pseudo_close(&f);
+    }
+    {
+        struct pseudo_fixture f;
+        const struct computed_style *before;
+        pseudo_open(&f, "p::before{content:counter(x);color:red}",
+                    "<p id=t/>");
+        before = css_pseudo_style(f.target->cs, CSS_PE_BEFORE);
+        expect_int("unsupported content dropped", before->content_kind,
+                   CSS_CONTENT_NORMAL);
+        expect_int("unsupported content null", before->content == 0, 1);
+        pseudo_close(&f);
+    }
+    {
+        char src[320];
+        char big[180];
+        struct pseudo_fixture f;
+        const struct computed_style *before;
+        memset(big, 'x', sizeof(big) - 1);
+        big[sizeof(big) - 1] = 0;
+        sprintf(src, "p::before{content:\"%s\"}", big);
+        pseudo_open(&f, src, "<p id=t/>");
+        before = css_pseudo_style(f.target->cs, CSS_PE_BEFORE);
+        expect_int("content cap kind", before->content_kind,
+                   CSS_CONTENT_STRING);
+        expect_int("content cap length", (long)strlen(before->content),
+                   CSS_MAX_CONTENT - 1);
+        pseudo_close(&f);
+    }
+}
+
 static void api_tests(void)
 {
+    pseudo_tests();
+
     /* @import reporting */
     {
         const char *src = "@import url(reset.css);\n"
@@ -1834,6 +2190,395 @@ static void api_tests(void)
         css_free(a); css_free(b); css_free(c);
         css_free(0);
     }
+    /* @keyframes parsing: names, sorted stops, shared blocks and lookup. */
+    {
+        const char *src =
+            "@keyframes fade {"
+            "  from { opacity: 0; background-color: #000000 }"
+            "  25%, 50% { opacity: 0.5; color: #ff0000 }"
+            "  to { opacity: 1; background-color: #ffffff }"
+            "}"
+            "#x { animation: fade 1s }";
+        struct css_stylesheet *ss = css_parse(src, strlen(src), CSS_ORIGIN_AUTHOR, 0);
+        const struct css_keyframes *kf;
+        expect_int("@keyframes count", css_keyframes_count(ss), 1);
+        kf = css_keyframes_find(ss, "fade");
+        checks++;
+        if (!kf) {
+            printf("  FAIL keyframes lookup returned null\n");
+            failures++;
+        } else {
+            expect_str("@keyframes name", kf->name, "fade");
+            expect_int("@keyframes stop count", kf->nstops, 4);
+            expect_int("stop 0 offset", kf->stops[0].offset, 0);
+            expect_int("stop 1 offset", kf->stops[1].offset, 250);
+            expect_int("stop 2 offset", kf->stops[2].offset, 500);
+            expect_int("stop 3 offset", kf->stops[3].offset, 1000);
+            expect_int("shared 25/50 decl blocks",
+                       (long)(kf->stops[1].decls == kf->stops[2].decls), 1);
+            expect_int("from decl count", kf->stops[0].ndecl, 2);
+            expect_int("from first prop", kf->stops[0].decls[0].prop,
+                       CSS_PROP_OPACITY);
+            expect_int("midpoint colour prop", kf->stops[1].decls[1].prop,
+                       CSS_PROP_COLOR);
+            expect_int("regular rule survives keyframes", css_rule_count(ss), 1);
+        }
+        css_free(ss);
+    }
+    /* Out-of-order percentages sort; malformed stops/blocks do not kill the sheet. */
+    {
+        const char *src =
+            "@keyframes messy { 100% { opacity: 1 } bogus!! { color: red } "
+            "0% { opacity: 0 } 50% { opacity: 0.5; broken???; color: #010203 } }"
+            "p { color: red }";
+        struct css_stylesheet *ss = css_parse(src, strlen(src), CSS_ORIGIN_AUTHOR, 0);
+        const struct css_keyframes *kf = css_keyframes_find(ss, "messy");
+        checks++;
+        if (!kf) {
+            printf("  FAIL messy keyframes missing\n");
+            failures++;
+        } else {
+            expect_int("messy stop count", kf->nstops, 3);
+            expect_int("messy first offset", kf->stops[0].offset, 0);
+            expect_int("messy last offset", kf->stops[2].offset, 1000);
+            expect_int("bad decl dropped in keyframe", kf->stops[1].ndecl, 2);
+        }
+        expect_int("rule survives malformed keyframe block", css_rule_count(ss), 1);
+        css_free(ss);
+    }
+    /* @keyframes caps are enforced. */
+    {
+        char *big = (char *)malloc(12000);
+        char *w = big;
+        int i;
+        struct css_stylesheet *ss;
+        for (i = 0; i < 40; i++)
+            w += sprintf(w, "@keyframes k%d { from { opacity: 0 } to { opacity: 1 } }", i);
+        ss = css_parse(big, (unsigned long)(w - big), CSS_ORIGIN_AUTHOR, 0);
+        expect_int("keyframes rule cap", css_keyframes_count(ss), CSS_MAX_KEYFRAMES);
+        expect_int("keyframes cap truncation", css_truncated(ss), 1);
+        css_free(ss);
+        free(big);
+    }
+    {
+        const char *src = "@keyframes dense {"
+            "0% {opacity:0} 5% {opacity:0} 10% {opacity:0} 15% {opacity:0}"
+            "20% {opacity:0} 25% {opacity:0} 30% {opacity:0} 35% {opacity:0}"
+            "40% {opacity:0} 45% {opacity:0} 50% {opacity:0} 55% {opacity:0}"
+            "60% {opacity:0} 65% {opacity:0} 70% {opacity:0} 75% {opacity:0}"
+            "80% {opacity:0} 85% {opacity:0} 90% {opacity:0} 95% {opacity:0}"
+            "100% {opacity:1}}";
+        struct css_stylesheet *ss = css_parse(src, strlen(src), CSS_ORIGIN_AUTHOR, 0);
+        const struct css_keyframes *kf = css_keyframes_find(ss, "dense");
+        checks++;
+        if (!kf) {
+            printf("  FAIL dense keyframes missing\n");
+            failures++;
+        } else {
+            expect_int("keyframe stop cap", kf->nstops, CSS_MAX_KEYFRAME_STOPS);
+        }
+        expect_int("keyframe stop cap truncation", css_truncated(ss), 1);
+        css_free(ss);
+    }
+    /* Fixed-point interpolation and timing helpers. */
+    {
+        uint32_t black = CSS_RGB(0, 0, 0);
+        uint32_t white = CSS_RGB(255, 255, 255);
+        uint32_t mid;
+        expect_int("lerp opacity t0", css_anim_lerp_i32(0, 1000, 0), 0);
+        expect_int("lerp opacity t50", css_anim_lerp_i32(0, 1000, 500), 500);
+        expect_int("lerp opacity t100", css_anim_lerp_i32(0, 1000, 1000), 1000);
+        expect_int("lerp reverse t50", css_anim_lerp_i32(1000, 0, 500), 500);
+        expect_int("lerp color t0", (long)css_anim_lerp_color(black, white, 0),
+                   (long)black);
+        expect_int("lerp color t100", (long)css_anim_lerp_color(black, white, 1000),
+                   (long)white);
+        mid = css_anim_lerp_color(black, white, 500);
+        expect_int("lerp color midpoint", (long)mid, (long)CSS_RGB(128, 128, 128));
+        expect_int("lerp color red-blue midpoint",
+                   (long)css_anim_lerp_color(CSS_RGB(255, 0, 0), CSS_RGB(0, 0, 255), 500),
+                   (long)CSS_RGB(127, 0, 128));
+        expect_int("lerp color alpha midpoint",
+                   (long)CSS_COLOR_A(css_anim_lerp_color(0x00000000u, 0xFF000000u, 500)), 128);
+        expect_int("linear endpoints 0", css_anim_timing_eval(CSS_TIMING_LINEAR, 0), 0);
+        expect_int("linear midpoint", css_anim_timing_eval(CSS_TIMING_LINEAR, 500), 500);
+        expect_int("linear endpoints 100", css_anim_timing_eval(CSS_TIMING_LINEAR, 1000), 1000);
+        expect_int("ease endpoints 0", css_anim_timing_eval(CSS_TIMING_EASE, 0), 0);
+        expect_int("ease endpoints 100", css_anim_timing_eval(CSS_TIMING_EASE, 1000), 1000);
+        checks++;
+        if (!(css_anim_timing_eval(CSS_TIMING_EASE, 250) <
+              css_anim_timing_eval(CSS_TIMING_EASE, 500) &&
+              css_anim_timing_eval(CSS_TIMING_EASE, 500) <
+              css_anim_timing_eval(CSS_TIMING_EASE, 750))) {
+            printf("  FAIL ease timing is not monotonic\n");
+            failures++;
+        }
+        expect_int("ease-in midpoint below linear",
+                   css_anim_timing_eval(CSS_TIMING_EASE_IN, 500) < 500, 1);
+        expect_int("ease-out midpoint above linear",
+                   css_anim_timing_eval(CSS_TIMING_EASE_OUT, 500) > 500, 1);
+        expect_int("ease-in-out endpoints", css_anim_timing_eval(CSS_TIMING_EASE_IN_OUT, 1000), 1000);
+        expect_int("step-start immediate", css_anim_timing_eval(CSS_TIMING_STEP_START, 1), 1000);
+        expect_int("step-end holds", css_anim_timing_eval(CSS_TIMING_STEP_END, 999), 0);
+        expect_int("step-end end", css_anim_timing_eval(CSS_TIMING_STEP_END, 1000), 1000);
+    }
+
+    /* Runtime keyframe interpolation through the document-independent store. */
+    {
+        const char *src =
+            "@keyframes fade {"
+            " from { opacity: 0; color: #000000; background-color: #000000; font-size: 10px }"
+            " 50% { opacity: 0.5 }"
+            " to { opacity: 1; color: #ffffff; background-color: #ffffff; font-size: 20px }"
+            "}"
+            "@keyframes onlyop { from { opacity: 0 } to { opacity: 1 } }"
+            "@keyframes partial { 50% { opacity: 0 } }";
+        struct css_stylesheet *ss = css_parse(src, strlen(src), CSS_ORIGIN_AUTHOR, 0);
+        struct css_stylesheet *sheets[1];
+        struct css_anim_style_ctx ctx;
+        struct css_anim_store *st = css_anim_store_new();
+        struct computed_style cs, cs2, cs3;
+        int node = 0;
+
+        sheets[0] = ss;
+        css_style_initial(&cs);
+        cs.animation_name = "fade";
+        cs.animation_duration_ms = 1000;
+        cs.animation_iteration_count = 1000;
+        cs.animation_timing = CSS_TIMING_LINEAR;
+        cs.animation_direction = CSS_ANIM_DIR_NORMAL;
+        ctx.store = st;
+        ctx.sheets = sheets;
+        ctx.nsheets = 1;
+        ctx.now_ms = 0;
+        ctx.finalize = 0;
+        expect_int("anim store allocated", st != 0, 1);
+        css_anim_restyle_node(&ctx, &node, 0, &cs);
+        expect_int("keyframe animation active", css_anim_store_active(st), 1);
+        (void)css_anim_store_tick(st, 0);
+        expect_int("keyframe opacity t0", cs.opacity, 0);
+        expect_int("keyframe font t0", cs.font_size, 10);
+        expect_int("keyframe color t0", (long)cs.color, (long)CSS_RGB(0, 0, 0));
+        (void)css_anim_store_tick(st, 500);
+        expect_int("keyframe opacity t50", cs.opacity, 500);
+        expect_int("keyframe font t50", cs.font_size, 15);
+        expect_int("keyframe color t50", (long)cs.color, (long)CSS_RGB(128, 128, 128));
+        expect_int("keyframe background t50", (long)cs.background_color,
+                   (long)CSS_RGB(128, 128, 128));
+        (void)css_anim_store_tick(st, 1000);
+        expect_int("keyframe opacity t100", cs.opacity, 1000);
+        expect_int("keyframe font t100", cs.font_size, 20);
+        expect_int("keyframe color t100", (long)cs.color, (long)CSS_RGB(255, 255, 255));
+        expect_int("keyframe finished inactive", css_anim_store_active(st), 0);
+
+        /* A property absent from the keyframes falls back to the base value. */
+        css_style_initial(&cs);
+        cs.color = CSS_RGB(9, 8, 7);
+        cs.animation_name = "onlyop";
+        cs.animation_duration_ms = 1000;
+        cs.animation_iteration_count = 1000;
+        cs.animation_timing = CSS_TIMING_LINEAR;
+        node++;
+        ctx.now_ms = 0;
+        css_anim_restyle_node(&ctx, &node, 0, &cs);
+        (void)css_anim_store_tick(st, 500);
+        expect_int("keyframe missing color fallback", (long)cs.color,
+                   (long)CSS_RGB(9, 8, 7));
+        expect_int("second animation uses bounded slot", css_anim_store_active(st), 1);
+
+        /* Positive delay holds the base value until the start time; a
+         * negative delay starts part-way through the first iteration. */
+        node++;
+        ctx.now_ms = 0;
+        cs.opacity = 1000;
+        cs.animation_delay_ms = 200;
+        css_anim_restyle_node(&ctx, &node, 0, &cs);
+        (void)css_anim_store_tick(st, 0);
+        expect_int("keyframe positive delay holds base", cs.opacity, 1000);
+        (void)css_anim_store_tick(st, 199);
+        expect_int("keyframe still delayed", cs.opacity, 1000);
+        (void)css_anim_store_tick(st, 700);
+        expect_int("keyframe positive delay t50", cs.opacity, 500);
+        node++;
+        ctx.now_ms = 0;
+        cs.animation_delay_ms = -200;
+        css_anim_restyle_node(&ctx, &node, 0, &cs);
+        (void)css_anim_store_tick(st, 0);
+        expect_int("keyframe negative delay offset", cs.opacity, 200);
+        cs.animation_delay_ms = 0;
+
+        /* Missing endpoints are implicit base-value keyframes rather than
+         * freezing the single declared value across the whole animation. */
+        node++;
+        ctx.now_ms = 0;
+        css_style_initial(&cs);
+        cs.animation_name = "partial";
+        cs.animation_duration_ms = 1000;
+        cs.animation_iteration_count = 1000;
+        cs.animation_timing = CSS_TIMING_LINEAR;
+        css_anim_restyle_node(&ctx, &node, 0, &cs);
+        (void)css_anim_store_tick(st, 0);
+        expect_int("partial keyframes t0 base", cs.opacity, 1000);
+        (void)css_anim_store_tick(st, 125);
+        expect_int("partial keyframes entering", cs.opacity, 750);
+        (void)css_anim_store_tick(st, 875);
+        expect_int("partial keyframes leaving", cs.opacity, 750);
+        (void)css_anim_store_tick(st, 1000);
+        expect_int("partial keyframes final base", cs.opacity, 1000);
+
+        /* An unchanged animation must survive the animation-driven restyle
+         * that font-size animations cause.  A changed duration is a real
+         * restart, however. */
+        node++;
+        ctx.now_ms = 0;
+        css_style_initial(&cs);
+        cs.animation_name = "onlyop";
+        cs.animation_duration_ms = 1000;
+        cs.animation_iteration_count = 1000;
+        cs.animation_timing = CSS_TIMING_LINEAR;
+        css_anim_restyle_node(&ctx, &node, 0, &cs);
+        (void)css_anim_store_tick(st, 250);
+        expect_int("restyle seed opacity", cs.opacity, 250);
+        css_style_initial(&cs2);
+        cs2.animation_name = "onlyop";
+        cs2.animation_duration_ms = 1000;
+        cs2.animation_iteration_count = 1000;
+        cs2.animation_timing = CSS_TIMING_LINEAR;
+        ctx.now_ms = 500;
+        css_anim_restyle_node(&ctx, &node, &cs, &cs2);
+        (void)css_anim_store_tick(st, 500);
+        expect_int("unchanged keyframes keep start", cs2.opacity, 500);
+        css_style_initial(&cs3);
+        cs3.animation_name = "onlyop";
+        cs3.animation_duration_ms = 2000;
+        cs3.animation_iteration_count = 1000;
+        cs3.animation_timing = CSS_TIMING_LINEAR;
+        css_anim_restyle_node(&ctx, &node, &cs2, &cs3);
+        (void)css_anim_store_tick(st, 750);
+        expect_int("changed keyframes restart", cs3.opacity, 125);
+
+        /* Direction applies per iteration, including the exact finite end. */
+        node++;
+        ctx.now_ms = 0;
+        cs3.animation_name = "onlyop";
+        cs3.animation_duration_ms = 1000;
+        cs3.animation_iteration_count = 1000;
+        cs3.animation_direction = CSS_ANIM_DIR_REVERSE;
+        css_anim_restyle_node(&ctx, &node, 0, &cs3);
+        (void)css_anim_store_tick(st, 0);
+        expect_int("reverse starts at end", cs3.opacity, 1000);
+        (void)css_anim_store_tick(st, 1000);
+        expect_int("reverse ends at start", cs3.opacity, 0);
+        node++;
+        cs3.animation_direction = CSS_ANIM_DIR_ALTERNATE;
+        cs3.animation_iteration_count = 2000;
+        ctx.now_ms = 0;
+        css_anim_restyle_node(&ctx, &node, 0, &cs3);
+        (void)css_anim_store_tick(st, 1500);
+        expect_int("alternate second iteration reversed", cs3.opacity, 500);
+        (void)css_anim_store_tick(st, 2000);
+        expect_int("alternate two-iteration end", cs3.opacity, 0);
+        node++;
+        cs3.animation_direction = CSS_ANIM_DIR_NORMAL;
+        cs3.animation_iteration_count = -1;
+        ctx.now_ms = 0;
+        css_anim_restyle_node(&ctx, &node, 0, &cs3);
+        (void)css_anim_store_tick(st, 3200);
+        expect_int("infinite iteration wraps", cs3.opacity, 200);
+        expect_int("infinite animation stays active", css_anim_store_active(st), 1);
+        css_anim_store_free(st);
+        css_free(ss);
+    }
+    /* Runtime transitions interpolate the old value into the new one. */
+    {
+        struct css_anim_store *st = css_anim_store_new();
+        struct css_anim_style_ctx ctx;
+        struct computed_style oldcs, newcs;
+        int node = 0;
+
+        css_style_initial(&oldcs);
+        css_style_initial(&newcs);
+        oldcs.opacity = 250;
+        newcs.opacity = 750;
+        newcs.transition_prop_count = 1;
+        newcs.transition_prop[0] = CSS_PROP_OPACITY;
+        newcs.transition_duration_count = 1;
+        newcs.transition_duration[0] = 1000;
+        newcs.transition_timing_count = 1;
+        newcs.transition_timing[0] = CSS_TIMING_LINEAR;
+        ctx.store = st;
+        ctx.sheets = 0;
+        ctx.nsheets = 0;
+        ctx.now_ms = 0;
+        ctx.finalize = 0;
+        css_anim_restyle_node(&ctx, &node, &oldcs, &newcs);
+        expect_int("transition active", css_anim_store_active(st), 1);
+        expect_int("transition starts at old opacity", newcs.opacity, 250);
+        (void)css_anim_store_tick(st, 500);
+        expect_int("transition opacity t50", newcs.opacity, 500);
+        (void)css_anim_store_tick(st, 1000);
+        expect_int("transition opacity t100", newcs.opacity, 750);
+        expect_int("transition completes", css_anim_store_active(st), 0);
+
+        /* Transition delays use the same sign convention. */
+        css_style_initial(&oldcs);
+        css_style_initial(&newcs);
+        oldcs.opacity = 0;
+        newcs.opacity = 1000;
+        newcs.transition_prop_count = 1;
+        newcs.transition_prop[0] = CSS_PROP_OPACITY;
+        newcs.transition_duration_count = 1;
+        newcs.transition_duration[0] = 1000;
+        newcs.transition_delay_count = 1;
+        newcs.transition_delay[0] = 200;
+        newcs.transition_timing_count = 1;
+        newcs.transition_timing[0] = CSS_TIMING_LINEAR;
+        node++;
+        ctx.now_ms = 0;
+        css_anim_restyle_node(&ctx, &node, &oldcs, &newcs);
+        (void)css_anim_store_tick(st, 100);
+        expect_int("transition positive delay holds", newcs.opacity, 0);
+        (void)css_anim_store_tick(st, 700);
+        expect_int("transition positive delay t50", newcs.opacity, 500);
+        css_style_initial(&oldcs);
+        css_style_initial(&newcs);
+        oldcs.opacity = 0;
+        newcs.opacity = 1000;
+        newcs.transition_prop_count = 1;
+        newcs.transition_prop[0] = CSS_PROP_OPACITY;
+        newcs.transition_duration_count = 1;
+        newcs.transition_duration[0] = 1000;
+        newcs.transition_delay_count = 1;
+        newcs.transition_delay[0] = -200;
+        newcs.transition_timing_count = 1;
+        newcs.transition_timing[0] = CSS_TIMING_LINEAR;
+        node++;
+        ctx.now_ms = 0;
+        css_anim_restyle_node(&ctx, &node, &oldcs, &newcs);
+        expect_int("transition negative delay offset", newcs.opacity, 200);
+
+        css_style_initial(&oldcs);
+        css_style_initial(&newcs);
+        oldcs.background_color = CSS_RGB(0, 0, 0);
+        newcs.background_color = CSS_RGB(255, 255, 255);
+        newcs.transition_prop_count = 1;
+        newcs.transition_prop[0] = CSS_PROP_BACKGROUND_COLOR;
+        newcs.transition_duration_count = 1;
+        newcs.transition_duration[0] = 1000;
+        newcs.transition_timing_count = 1;
+        newcs.transition_timing[0] = CSS_TIMING_LINEAR;
+        node++;
+        ctx.now_ms = 0;
+        css_anim_restyle_node(&ctx, &node, &oldcs, &newcs);
+        (void)css_anim_store_tick(st, 500);
+        expect_int("transition color t50", (long)newcs.background_color,
+                   (long)CSS_RGB(128, 128, 128));
+        (void)css_anim_store_tick(st, 1000);
+        expect_int("transition color t100", (long)newcs.background_color,
+                   (long)CSS_RGB(255, 255, 255));
+        css_anim_store_free(st);
+    }
+
     /* deeper than the tree-walk cap: no crash, no runaway */
     {
         char *doc = (char *)malloc(200 * 16 + 16);
@@ -2007,7 +2752,9 @@ static const char *const corpus[] = {
     "\\65 scaped { color: \\72 ed } .a\\.b { width: 3ex }",
     "@media print, (orientation: landscape), not screen { td { border-collapse: collapse } }",
     ":root { --a: 10px; --b: var(--a, 4px) } p { width: calc(100% - var(--b)); color: light-dark(#111, #eee) }",
-    "@media (600px <= width <= 1200px) and (prefers-color-scheme: dark) { div { box-shadow: 0 2px 4px #000; grid-template-columns: repeat(3, 1fr) } }"
+    "@media (600px <= width <= 1200px) and (prefers-color-scheme: dark) { div { box-shadow: 0 2px 4px #000; grid-template-columns: repeat(3, 1fr) } }",
+    "@keyframes fade { from { opacity: 0; color: #000 } 50% { opacity: .5 } to { opacity: 1; color: #fff } } #a { animation: fade 2s ease-in 10ms infinite alternate }",
+    "#t { transition: opacity 100ms linear, color 200ms ease-in -20ms; animation-name: none }"
 };
 #define NCORPUS ((int)(sizeof(corpus) / sizeof(corpus[0])))
 

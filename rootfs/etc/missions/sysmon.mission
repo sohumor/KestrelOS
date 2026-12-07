@@ -7,5 +7,5 @@ fs.read: /bin /lib /etc /doc ~
 fs.write: none
 net: any
 device: none
-ipc: pulse signal
+ipc: pulse signal slip
 spawn: yes

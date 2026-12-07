@@ -10,6 +10,7 @@
 static spinlock_t serial_lock = SPINLOCK_INIT;
 static spinlock_t serial_rx_lock = SPINLOCK_INIT;
 static volatile bool serial_input_online;
+static bool serial_present;
 
 static void serial_drain_rx(void);
 
@@ -27,11 +28,23 @@ void serial_init(void)
      * first byte so serial input is drained promptly.
      */
     outb(COM1 + 2, 0x07);    /* FIFO on, clear RX/TX, 1-byte threshold */
+    /* Probe COM1 via 16550 loopback so VMs without a serial port (e.g.
+     * default VMware configs where LSR reads 0x00) never spin forever. */
+    outb(COM1 + 4, 0x1E);    /* loopback mode */
+    outb(COM1 + 0, 0xAE);
+    if (inb(COM1 + 0) != 0xAE) {
+        serial_present = false;
+        return;
+    }
+    outb(COM1 + 2, 0x07);    /* clear loopback byte from FIFO */
     outb(COM1 + 4, 0x0B);    /* DTR | RTS | OUT2 */
+    serial_present = true;
 }
 
 static void serial_emit(char c)
 {
+    if (!serial_present)
+        return;
     /*
      * Kernel output is record-locked with local IRQs disabled so an IRQ log
      * cannot deadlock by re-entering the same output stream.  A long record
@@ -41,9 +54,11 @@ static void serial_emit(char c)
      */
     if (serial_input_online)
         serial_drain_rx();
-    while (!(inb(COM1 + 5) & 0x20))
+    for (int wait = 0; wait < 100000 && !(inb(COM1 + 5) & 0x20); wait++)
         if (serial_input_online)
             serial_drain_rx();
+    if (!(inb(COM1 + 5) & 0x20))
+        return;
     outb(COM1, c);
     if (serial_input_online)
         serial_drain_rx();
@@ -66,11 +81,15 @@ void serial_write(const char *s)
 
 bool serial_rx_ready(void)
 {
+    if (!serial_present)
+        return false;
     return inb(COM1 + 5) & 1;
 }
 
 char serial_getc(void)
 {
+    if (!serial_present)
+        return 0;
     while (!serial_rx_ready())
         ;
     return inb(COM1);
@@ -155,6 +174,8 @@ static void serial_irq(struct regs *r, void *context)
 
 static void serial_drain_rx(void)
 {
+    if (!serial_present)
+        return;
     uint64_t flags = spin_lock_irqsave(&serial_rx_lock);
 
     while (inb(COM1 + 5) & 1) {
@@ -167,12 +188,14 @@ static void serial_drain_rx(void)
 
 void serial_poll_rx(void)
 {
-    if (serial_input_online)
+    if (serial_present && serial_input_online)
         serial_drain_rx();
 }
 
 void serial_init_irq(void)
 {
+    if (!serial_present)
+        return;
     if (irq_subscribe(4, serial_irq, NULL) < 0)
         panic("serial: cannot subscribe to IRQ 4");
     serial_input_online = true;

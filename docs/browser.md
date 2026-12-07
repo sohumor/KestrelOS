@@ -9,7 +9,8 @@ operating system's network stack.
 The navigation pipeline is:
 
 ```text
-URL -> HTTP/1.1 (plain or over verified TLS 1.3) -> HTML DOM
+URL -> HTTP/1.1 (plain or over verified TLS 1.3) or HTTP/2 (`h2` via ALPN)
+    -> HTML DOM
     -> classic ES6+ scripts and bounded static/dynamic ES modules
     -> DOM events, Promise jobs, async/await, observers, and asynchronous fetch
     -> UA, inline, linked, and imported CSS (custom props, @media, Grid/Flex)
@@ -24,8 +25,8 @@ The major components are:
 | `libweb/html.c`, `dom.c` | HTML5 tokenizer, tree construction, mutable DOM, `<canvas>` backing buffers |
 | `libweb/css.c`, `style.c` | selectors, cascade, `@media` queries, `--*` custom properties, `calc()`/`light-dark()`, computed values |
 | `libweb/layout.c`, `paint.c` | Grid, Flexbox, tables, floats, sticky/fixed positioning, controls, gradients/shadows/AA corners, SVG & Canvas painting |
-| `libweb/http.c`, `cache.c`, `cookie.c` | HTTP/1.1 Keep-Alive connection pool, redirects, compression, cache, cookies |
-| `libweb/jsdom.c`, `libweb/storage.c`, `libjs/` | ES6+ JavaScript (`libjs/crypto.c` SHA-1/256/384/512, TypedArrays + `DataView`, `URL`, `structuredClone`, `AbortController`, `Blob`/`FormData`), Canvas 2D (`CanvasGradient`, `ImageData`), `DOMParser`, observers, geometry, clipboard, origin storage, bounded WebAssembly, and live DOM bindings |
+| `libweb/http.c`, `cache.c`, `cookie.c` | HTTP/1.1 Keep-Alive and HTTP/2 over TLS 1.3 ALPN connection pooling, redirects, compression, cache, cookies |
+| `libweb/jsdom.c`, `libweb/storage.c`, `libjs/` | ES6+/modern JavaScript (`libjs/crypto.c` SHA-1/256/384/512, TypedArrays + `DataView`, `URL`, `structuredClone`, `AbortController`, `Blob`/`FormData`, generators, `Proxy`/`Reflect`), Canvas 2D (`CanvasGradient`, `ImageData`), `DOMParser`, observers, geometry, clipboard, origin storage, WebSocket bindings, WebAssembly 1.0, and live DOM bindings |
 | `libimg/` | PNG, GIF, baseline and progressive (`SOF2`) JPEG, BMP, ICO/CUR (PNG + 1/4/8/24/32-bpp DIB), standalone fixed-point SVG rasterizer, QOI, and Netpbm (`P1`–`P6`) decoding |
 | `libtls/` | verified TLS 1.3 and X.509 (up to 128 SANs) |
 
@@ -49,6 +50,8 @@ HTTP and an existing path is treated as a local file.
 Network navigation supports:
 
 - HTTP/1.1 Keep-Alive connection reuse (`HTTP_POOL_MAX = 6`, `30 s` idle window);
+- HTTP/2 (`h2`) over TLS 1.3 ALPN, using HPACK+Huffman and connection/stream
+  flow control;
 - chunked and content-length response bodies;
 - gzip and deflate content coding;
 - redirects with method rewriting;
@@ -71,9 +74,16 @@ metadata, `Headers`, and `text()`, `json()`, `bytes()`, `blob()`, `formData()`,
 and `arrayBuffer()` body readers. There are no streaming bodies, service workers,
 or full cache-mode/referrer-generation semantics.
 
-The wire protocol is **HTTP/1.1 only**, including for HTTPS. TLS 1.3 provides
-encryption and authentication; it does not add HTTP/2. HTTP/2 framing and HPACK
-and the QUIC, QPACK, and UDP transport required by HTTP/3 are not implemented.
+The jsdom binding also exposes an RFC 6455 `WebSocket` client for `ws:` and
+`wss:` URLs, with `open`/`message`/`error`/`close` events and bounded message
+reassembly. Outgoing application messages are intentionally sent as single
+frames rather than fragmented messages.
+
+The HTTP/2 wire core is the clean-room Rust `kestrel_h2` crate. `libweb`
+deliberately serializes active streams on each pooled connection rather than
+exploiting multiplexing parallelism, while still interoperating with multiplexed
+servers. The QUIC, QPACK, and UDP transport required by HTTP/3 are not
+implemented.
 
 Pages are limited to 8 MiB of HTML. One page may load up to 192 subresources
 and 48 MiB of decoded response bytes. Individual CSS and script resources have
@@ -90,10 +100,13 @@ node, attribute, text, and arena caps.
 The CSS engine implements:
 
 - selectors, specificity, cascade, `!important`, inline styles, attribute and
-  structural selectors, and state selectors (`:hover`, `:focus`, `:active`, etc.);
+  structural selectors (including the `:nth-of-type()` family), selector-list
+  pseudos `:is()`/`:where()`, and state selectors (`:hover`, `:focus`,
+  `:active`, etc.);
 - `--*` custom property inheritance and `var()` expansion with cycle detection;
 - recursive-descent `calc()`, `min()`, `max()`, and `clamp()` expressions;
-- `color-scheme` and `light-dark()` color selection;
+- `color-scheme` and `light-dark()` color selection, `color-mix()`, and
+  space-separated `rgb()`/`hsl()` color forms;
 - `@media` width/height range queries (`min-width`, `max-width`, comparisons),
   `prefers-color-scheme`, and `scripting` queries;
 - **CSS Grid** (`display: grid` / `inline-grid`, `grid-template-columns` and
@@ -108,10 +121,14 @@ The CSS engine implements:
   `overflow-wrap` / `word-wrap`, `text-overflow: ellipsis`), 2D `transform`
   (`translate`, `translateX`, `translateY`, `translate3d`, `scale`, `scaleX`,
   `scaleY`), `opacity`, anti-aliased `border-radius` with rounded clipping,
-  outer and inset `box-shadow`, `linear-gradient()`, backgrounds, borders, lists,
-  automatic and fixed tables with spans, floats, overflow, `<details>`/`<summary>`
-  and `<dialog[open]>` UA rules, and `relative`/`absolute`/`fixed`/`sticky`
-  positioning with z-order.
+  outer and inset `box-shadow`, multi-stop `linear-gradient()` and
+  `radial-gradient()`, backgrounds, borders, lists, automatic and fixed tables
+  with spans, floats, overflow, `<details>`/`<summary>` and `<dialog[open]>`
+  UA rules, and `relative`/`absolute`/`fixed`/`sticky` positioning with z-order;
+- `filter` functions (`grayscale()`, `invert()`, `sepia()`, `brightness()`,
+  `contrast()`, `opacity()`), `@keyframes` animations (one animation per
+  element), and transitions on `opacity`, `color`, `background-color`, and
+  `font-size`.
 
 Painting supports alpha compositing against the framebuffer, image scaling,
 form controls, selection/caret hooks, hover/active updates, dirty rectangles,
@@ -122,14 +139,15 @@ Inline `<svg>` has a bounded vector painter for nested groups, `rect`, `line`,
 `preserveAspectRatio` modes (`none`, alignments, `meet`/`slice`), `currentColor`,
 opacity, and presentation `fill`, `stroke`, and `stroke-width` attributes.
 Multi-subpath paths accept `M/m`, `L/l`, `H/h`, `V/v`, `Q/q`, `T/t`, `C/c`,
-`S/s`, `A/a`, and `Z/z`; quadratic/cubic/smooth curves are flattened cleanly,
-while inline `<svg>` `A/a` elliptical-arc commands currently use an endpoint
-straight-segment fallback. Standalone SVG images (`<img>` or `data:image/svg+xml`)
-are rasterized by `libimg/svg_img.c`, which supports `transform` (`translate`,
-`scale`, `rotate`, `matrix`) and elliptical arcs. Coordinates, point counts,
-shapes, recursion, path flattening, raster pixels, and total raster work are
-capped. Inline `<svg>` vector gradients, CSS-style inline SVG transforms,
-filter effects, masks, and animation remain unimplemented.
+`S/s`, `A/a`, and `Z/z`; quadratic/cubic/smooth curves and endpoint-parameterized
+elliptical arcs are flattened cleanly. Inline SVG elements and nested groups also
+honor `transform` lists (`translate`, `scale`, `rotate`). Standalone SVG images
+(`<img>` or `data:image/svg+xml`) are rasterized by `libimg/svg_img.c`, which
+supports `transform` (`translate`, `scale`, `rotate`, `matrix`) and elliptical
+arcs. Coordinates, point counts, shapes, recursion, path flattening, raster
+pixels, and total raster work are capped. Inline `<svg>` vector gradients,
+CSS `transform` properties on SVG nodes, SVG `<filter>` effects, masks, and
+SMIL animation remain unimplemented.
 
 `<canvas>` provides a software 2D rendering context (`getContext('2d')`) capped
 at `2048` px per dimension (`4 MiB` total pixels per canvas): `save`/`restore`,
@@ -148,19 +166,23 @@ serialization via `toDataURL('image/png')`.
 usable poster and `<audio>` receive readable fallback boxes. There are no
 audio/video codecs, demuxers, streaming buffers, controls, or playback.
 
-The framebuffer uses built-in bitmap fonts. Complex text shaping,
-downloadable webfonts (including WOFF/WOFF2), rotation/skew/3D CSS transforms,
-CSS transitions/animations, and CSS filters are not provided.
+The framebuffer uses built-in bitmap fonts rendered with antialiased coverage
+for web text. Complex text shaping, downloadable webfonts (including
+WOFF/WOFF2), and rotation/skew/3D CSS transforms are not provided.
 
 ## JavaScript and DOM
 
 Classic inline and external scripts run in document order through `libjs`. The
-interpreter provides ES6+ execution within explicit memory and step budgets:
+interpreter provides modern JavaScript execution within explicit memory and step
+budgets:
 
 - real block-scoped `let` and `const` declarations with temporal dead zone
   (TDZ) errors and per-iteration loop closure bindings;
 - `class`, `extends`, `super()`, `super.method()`, and `static` members;
 - `async` functions / async arrows and `await` backed by Promise microtask jobs;
+- generator functions, `yield`, and `yield*` delegation with heap-resident
+  resumable frames (async generators remain outside the subset);
+- `Proxy` objects and the `Reflect` API;
 - template literals, tagged templates, and `String.raw`;
 - array and object destructuring (including function parameters), default
   parameters, rest parameters, and spread syntax in arrays, objects, and calls;
@@ -190,7 +212,8 @@ and top-level `await` are not supported.
 
 Promise jobs run through a bounded microtask queue at browser checkpoints.
 The available subset includes the constructor, `resolve`, `reject`, `then`,
-`catch`, `finally`, `all`, and `race`.
+`catch`, `finally`, `all`, `race`, `allSettled`, and `any`, with
+`AggregateError` for `Promise.any()` rejection.
 
 `Map` and `Set` provide bounded SameValueZero-keyed storage, insertion-order
 size/mutation/lookup operations, `forEach`, `[Symbol.iterator]`, and
@@ -202,18 +225,20 @@ lifetime rather than participating in tracing-GC ephemeron collection.
 Common static compatibility helpers include `Object.assign()`, `Object.is()`,
 `Object.hasOwn()`, `Object.values()`, `Object.entries()`, `Object.fromEntries()`,
 `Object.freeze()`, `Object.seal()`, `Object.isFrozen()`, `Object.isSealed()`,
-`Array.from()`, `Array.of()`, `structuredClone()` (preserving cyclic object
-references and `ArrayBuffer`s), strict `Number.isFinite()`/`isNaN()`/`isInteger()`/
-`isSafeInteger()`, Number parsing aliases, and safe-integer/`EPSILON` constants.
+`Object.groupBy()`, `Array.from()`, `Array.of()`, `structuredClone()`
+(preserving cyclic object references and `ArrayBuffer`s), strict
+`Number.isFinite()`/`isNaN()`/`isInteger()`/`isSafeInteger()`,
+Number parsing aliases, and safe-integer/`EPSILON` constants.
 
 Common prototype helpers include SameValueZero `Array.includes()`, `.at()`
 (on `Array` and `String`), callback-based `find()`/`findIndex()`/`findLast()`/
 `findLastIndex()`, non-mutating `toReversed()`/`toSorted()`/`toSpliced()`/`with()`,
 `flat()`/`flatMap()`, `RegExp.prototype.flags`, and String `includes()`,
 `startsWith()`, `endsWith()`, `repeat()`, `padStart()`, `padEnd()`,
-`replaceAll()`, and start/end trim aliases. Repetition and padding are capped at
-1 MiB results, and flattening is capped at depth 32 and one million result
-elements. String indexing follows the interpreter's byte-string model.
+`replaceAll()`, `matchAll()`, and start/end trim aliases. Repetition and
+padding are capped at 1 MiB results, and flattening is capped at depth 32 and
+one million result elements. String indexing follows the interpreter's
+byte-string model.
 
 `queueMicrotask()` feeds the bounded Promise job queue. `ArrayBuffer`
 (`isView`, `prototype.slice`), all 9 TypedArray types (`Int8Array`, `Uint8Array`,
@@ -280,6 +305,8 @@ The browser binding provides:
 - `setTimeout`/`setInterval`, `queueMicrotask`, `requestAnimationFrame`, and
   `requestIdleCallback`;
 - asynchronous `fetch()` and `navigator.sendBeacon()`;
+- an RFC 6455 `WebSocket` client for `ws:` and `wss:` URLs with event-target
+  `open`/`message`/`error`/`close` delivery;
 - kernel-CSPRNG-backed `crypto.getRandomValues()`, `crypto.randomUUID()`, and
   Promise-based SHA-1/256/384/512 `crypto.subtle.digest()`;
 - origin-partitioned `localStorage` and `sessionStorage` (`1 MiB` per-origin
@@ -294,15 +321,16 @@ deletion and CharacterData-point insertion raise `NotSupportedError`. Mutation
 observation is capped at 16 observers and 64 pending records per observer.
 
 `WebAssembly` provides bounded `validate`, `Module`, `Instance`, `compile`, and
-`instantiate` entry points for an i32-only MVP execution core (i32 locals,
-calls, constants, comparisons, integer arithmetic, and bit operations; no
-imports, memory, tables, globals, floats, SIMD, threads, WASI, or streaming).
+`instantiate` entry points backed by the `kestrel_wasm` WebAssembly 1.0 core:
+i32/i64/f32/f64 numeric code, structured control flow, direct and indirect
+calls, function imports/exports, linear memory, tables, and globals run under
+explicit fuel and memory caps. Only function imports are exposed to JavaScript;
+SIMD, threads, WASI, and streaming compilation remain outside the subset.
 
 The interpreter is intentionally not a JIT engine: it omits tracing garbage
-collection, generators, `Proxy`, `eval()`, `Function()`, `XMLHttpRequest`,
-Web Workers, and full-scale framework compatibility. React-heavy SPAs,
-streaming media sites, and browser games remain outside the compatibility
-boundary.
+collection, `eval()`, `Function()`, `XMLHttpRequest`, Web Workers, and
+full-scale framework compatibility. React-heavy SPAs, streaming media sites,
+and browser games remain outside the compatibility boundary.
 
 ## Forms and interaction
 

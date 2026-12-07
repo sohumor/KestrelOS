@@ -29,8 +29,8 @@ typedef struct {
  * contents, so these fields are enough. */
 typedef struct {
     unsigned long pos;
-    int line, tok, nl_before, tok_line, prev_tok, paren_sp, last_paren;
-    js_string *text, *flags, *raw;
+    int line, tok, nl_before, tok_line, prev_tok, prev2_tok, paren_sp, last_paren;
+    js_string *text, *flags, *raw, *prev_text;
     int tpl_err;
     double num;
 } lexmark;
@@ -39,8 +39,10 @@ static void lx_mark(const js_lexer *lx, lexmark *m)
 {
     m->pos = lx->pos; m->line = lx->line; m->tok = lx->tok;
     m->nl_before = lx->nl_before; m->tok_line = lx->tok_line;
-    m->prev_tok = lx->prev_tok; m->paren_sp = lx->paren_sp;
+    m->prev_tok = lx->prev_tok; m->prev2_tok = lx->prev2_tok;
+    m->paren_sp = lx->paren_sp;
     m->last_paren = lx->last_paren; m->text = lx->text;
+    m->prev_text = lx->prev_text;
     m->flags = lx->flags; m->raw = lx->raw; m->tpl_err = lx->tpl_err;
     m->num = lx->num;
 }
@@ -49,8 +51,10 @@ static void lx_reset(js_lexer *lx, const lexmark *m)
 {
     lx->pos = m->pos; lx->line = m->line; lx->tok = m->tok;
     lx->nl_before = m->nl_before; lx->tok_line = m->tok_line;
-    lx->prev_tok = m->prev_tok; lx->paren_sp = m->paren_sp;
+    lx->prev_tok = m->prev_tok; lx->prev2_tok = m->prev2_tok;
+    lx->paren_sp = m->paren_sp;
     lx->last_paren = m->last_paren; lx->text = m->text;
+    lx->prev_text = m->prev_text;
     lx->flags = m->flags; lx->raw = m->raw; lx->tpl_err = m->tpl_err;
     lx->num = m->num;
 }
@@ -68,6 +72,8 @@ typedef struct {
     int      switch_depth;
     int      in_async;
     int      has_await;
+    int      in_generator;
+    int      has_yield;
     int      in_method;
     int      in_derived_ctor;
 } parser;
@@ -77,7 +83,8 @@ static js_node *parse_expr(parser *p, int no_in);
 static js_node *parse_stmt(parser *p);
 static js_node *parse_function(parser *p, int is_decl, int is_async);
 static int      parse_func_rest(parser *p, js_node *f, int is_async,
-                                int is_method, int is_derived_ctor);
+                                int is_generator, int is_method,
+                                int is_derived_ctor);
 static js_node *parse_class(parser *p, int is_decl);
 static js_node *parse_template(parser *p, int tagged);
 static js_node *parse_pattern(parser *p);
@@ -237,6 +244,37 @@ static int mark_await(js_node *n, int depth)
     return has;
 }
 
+static int mark_yield(js_node *n, int depth)
+{
+    int has = 0;
+
+    if (!n || depth > 128)
+        return 0;
+    if (n->type == N_FUNC)
+        return 0;
+    if (n->type == N_YIELD)
+        has = 1;
+    if (mark_yield(n->a, depth + 1)) has = 1;
+    if (mark_yield(n->b, depth + 1)) has = 1;
+    if (n->type != N_CLASS) {
+        if (mark_yield(n->c, depth + 1)) has = 1;
+        if (mark_yield(n->d, depth + 1)) has = 1;
+        if (mark_yield(n->e, depth + 1)) has = 1;
+    } else {
+        /* As for await, computed keys belong to the outer generator but
+         * method bodies do not. */
+        js_node *m;
+        for (m = n->c; m; m = m->next)
+            if (mark_yield(m->b, depth + 1))
+                has = 1;
+    }
+    if (has)
+        n->flags |= JS_NODE_HAS_YIELD;
+    if (mark_yield(n->next, depth + 1))
+        return 1;
+    return has;
+}
+
 static void hoist_var(parser *p, js_string *name)
 {
     js_node *q;
@@ -350,7 +388,7 @@ static js_node *parse_object(parser *p)
     while (p->lx.tok != TK_RBRACE) {
         js_node *pr, *comp_key = 0;
         js_string *key = 0;
-        int kind = 0, is_async = 0, was_ident = 0;
+        int kind = 0, is_async = 0, is_generator = 0, was_ident = 0;
 
         if (p->err) return 0;
 
@@ -375,7 +413,8 @@ static js_node *parse_object(parser *p)
             lx_mark(&p->lx, &save);
             if (!advance(p)) return 0;
             if (!p->lx.nl_before &&
-                (p->lx.tok == TK_LBRACKET || is_name_token(p->lx.tok) ||
+                (p->lx.tok == TK_MUL || p->lx.tok == TK_LBRACKET ||
+                 is_name_token(p->lx.tok) ||
                  p->lx.tok == TK_STR || p->lx.tok == TK_NUM)) {
                 is_async = 1;
             } else {
@@ -396,6 +435,13 @@ static js_node *parse_object(parser *p)
                 kind = want;
             else
                 lx_reset(&p->lx, &save);     /* it was just a key named get */
+        }
+
+        if (!kind && p->lx.tok == TK_MUL) {
+            if (is_async)
+                return perr(p, "async generator methods are not supported");
+            is_generator = 1;
+            if (!advance(p)) return 0;
         }
 
         if (p->lx.tok == TK_LBRACKET) {
@@ -428,13 +474,13 @@ static js_node *parse_object(parser *p)
 
         if (kind) {
             js_node *f = nd(p, N_FUNC);
-            if (!f || !parse_func_rest(p, f, 0, 1, 0)) return 0;
+            if (!f || !parse_func_rest(p, f, 0, 0, 1, 0)) return 0;
             f->str = key;
             f->op = 1;
             pr->a = f;
-        } else if (is_async || p->lx.tok == TK_LPAREN) {
+        } else if (is_async || is_generator || p->lx.tok == TK_LPAREN) {
             js_node *f = nd(p, N_FUNC);
-            if (!f || !parse_func_rest(p, f, is_async, 1, 0)) return 0;
+            if (!f || !parse_func_rest(p, f, is_async, is_generator, 1, 0)) return 0;
             f->str = key;
             f->op = 1;
             pr->a = f;
@@ -585,6 +631,7 @@ static js_node *parse_arrow_params_and_body(parser *p, js_node *items,
     nodelist saved_vars = p->vars, saved_funcs = p->funcs, saved_lex = p->lex;
     int saved_iter = p->iter_depth, saved_switch = p->switch_depth;
     int saved_async = p->in_async, saved_saw_await = p->has_await;
+    int saved_generator = p->in_generator, saved_saw_yield = p->has_yield;
     int nparams = 0, seen_default = 0, has_complex = 0;
 
     memset(&params, 0, sizeof(params));
@@ -635,6 +682,8 @@ static js_node *parse_arrow_params_and_body(parser *p, js_node *items,
     p->switch_depth = 0;
     p->in_async = is_async;
     p->has_await = 0;
+    p->in_generator = 0;
+    p->has_yield = 0;
     if (p->lx.tok == TK_LBRACE) {
         if (!advance(p))
             goto fail;
@@ -670,6 +719,8 @@ static js_node *parse_arrow_params_and_body(parser *p, js_node *items,
     p->switch_depth = saved_switch;
     p->in_async = saved_async;
     p->has_await = saved_saw_await;
+    p->in_generator = saved_generator;
+    p->has_yield = saved_saw_yield;
     return f;
 
 fail:
@@ -680,6 +731,8 @@ fail:
     p->switch_depth = saved_switch;
     p->in_async = saved_async;
     p->has_await = saved_saw_await;
+    p->in_generator = saved_generator;
+    p->has_yield = saved_saw_yield;
     return 0;
 }
 
@@ -802,6 +855,8 @@ static js_node *parse_primary(parser *p)
         n->str2 = p->lx.flags;
         return advance(p) ? n : 0;
     case TK_IDENT:
+        if (is_kw_ident(p, "yield", 5))
+            return perr(p, "yield is only valid inside a generator function");
         if (is_kw_ident(p, "async", 5)) {
             lexmark save;
             lx_mark(&p->lx, &save);
@@ -1356,11 +1411,55 @@ static js_node *expr_to_pattern(parser *p, js_node *e, int is_decl, int allow_pa
     }
 }
 
+/* yield is contextual in this implementation: it is parsed as an operator
+ * only while a generator body is active, and rejected as an identifier
+ * elsewhere. Its operand is an AssignmentExpression, so it binds looser
+ * than every binary operator. yield* delegates to another iterator and is
+ * marked with op = 1; the operand is mandatory there. */
+static js_node *parse_yield(parser *p, int no_in)
+{
+    js_node *n;
+
+    if (!enter(p)) return 0;
+    n = nd(p, N_YIELD);
+    if (!n || !advance(p)) { leave(p); return 0; }   /* past 'yield' */
+    if (p->lx.tok == TK_MUL && !p->lx.nl_before) {
+        n->op = 1;
+        if (!advance(p)) { leave(p); return 0; }     /* past '*' */
+        n->a = parse_assign(p, no_in);
+        if (!n->a || !reject_bad_expr(p, n->a)) {
+            leave(p);
+            return 0;
+        }
+        p->has_yield = 1;
+        leave(p);
+        return n;
+    }
+    if (!p->lx.nl_before && p->lx.tok != TK_SEMI &&
+        p->lx.tok != TK_RPAREN && p->lx.tok != TK_RBRACKET &&
+        p->lx.tok != TK_RBRACE && p->lx.tok != TK_COMMA &&
+        p->lx.tok != TK_COLON && p->lx.tok != TK_EOF) {
+        n->a = parse_assign(p, no_in);
+        if (!n->a || !reject_bad_expr(p, n->a)) {
+            leave(p);
+            return 0;
+        }
+    }
+    p->has_yield = 1;
+    leave(p);
+    return n;
+}
+
 static js_node *parse_assign(parser *p, int no_in)
 {
     js_node *lhs;
 
     if (!enter(p)) return 0;
+    if (p->in_generator && is_kw_ident(p, "yield", 5)) {
+        lhs = parse_yield(p, no_in);
+        leave(p);
+        return lhs;
+    }
     lhs = parse_cond(p, no_in);
     if (!lhs) { leave(p); return 0; }
     if (p->lx.tok == TK_ARROW) {
@@ -1443,12 +1542,14 @@ static js_node *parse_pattern(parser *p)
 
 /* Parses `( params ) { body }` into an already-allocated N_FUNC node. */
 static int parse_func_rest(parser *p, js_node *f, int is_async,
-                           int is_method, int is_derived_ctor)
+                           int is_generator, int is_method,
+                           int is_derived_ctor)
 {
     nodelist params, body;
     nodelist saved_vars = p->vars, saved_funcs = p->funcs, saved_lex = p->lex;
     int saved_iter = p->iter_depth, saved_switch = p->switch_depth;
     int saved_async = p->in_async, saved_saw_await = p->has_await;
+    int saved_generator = p->in_generator, saved_saw_yield = p->has_yield;
     int saved_method = p->in_method, saved_dctor = p->in_derived_ctor;
     int nparams = 0, seen_default = 0, seen_rest = 0, has_complex = 0;
 
@@ -1462,6 +1563,8 @@ static int parse_func_rest(parser *p, js_node *f, int is_async,
     p->switch_depth = 0;
     p->in_async = 0;
     p->has_await = 0;
+    p->in_generator = 0;
+    p->has_yield = 0;
     p->in_method = is_method;
     p->in_derived_ctor = is_derived_ctor;
 
@@ -1519,6 +1622,7 @@ static int parse_func_rest(parser *p, js_node *f, int is_async,
     if (!expect(p, TK_RPAREN, ") to close the parameter list")) goto fail;
 
     p->in_async = is_async;
+    p->in_generator = is_generator;
     if (!expect(p, TK_LBRACE, "{ to open the function body")) goto fail;
     while (p->lx.tok != TK_RBRACE && p->lx.tok != TK_EOF) {
         js_node *st = parse_stmt(p);
@@ -1528,6 +1632,7 @@ static int parse_func_rest(parser *p, js_node *f, int is_async,
     if (!expect(p, TK_RBRACE, "} to close the function body")) goto fail;
 
     if (is_async) f->flags |= JS_NODE_ASYNC;
+    if (is_generator) f->flags |= JS_NODE_GENERATOR;
     if (has_complex) f->flags |= JS_NODE_HAS_COMPLEX;
     f->a = params.head;
     f->b = body.head;
@@ -1539,6 +1644,10 @@ static int parse_func_rest(parser *p, js_node *f, int is_async,
         mark_await(f->b, 0);
         f->flags |= JS_NODE_HAS_AWAIT;
     }
+    if (is_generator && p->has_yield) {
+        mark_yield(f->b, 0);
+        f->flags |= JS_NODE_HAS_YIELD;
+    }
 
     p->vars = saved_vars;
     p->funcs = saved_funcs;
@@ -1547,6 +1656,8 @@ static int parse_func_rest(parser *p, js_node *f, int is_async,
     p->switch_depth = saved_switch;
     p->in_async = saved_async;
     p->has_await = saved_saw_await;
+    p->in_generator = saved_generator;
+    p->has_yield = saved_saw_yield;
     p->in_method = saved_method;
     p->in_derived_ctor = saved_dctor;
     leave(p);
@@ -1560,6 +1671,8 @@ fail:
     p->switch_depth = saved_switch;
     p->in_async = saved_async;
     p->has_await = saved_saw_await;
+    p->in_generator = saved_generator;
+    p->has_yield = saved_saw_yield;
     p->in_method = saved_method;
     p->in_derived_ctor = saved_dctor;
     leave(p);
@@ -1569,18 +1682,25 @@ fail:
 static js_node *parse_function(parser *p, int is_decl, int is_async)
 {
     js_node *f;
+    int is_generator = 0;
 
     if (p->err) return 0;
     f = nd(p, N_FUNC);
     if (!f) return 0;
     if (!advance(p)) return 0;                      /* past 'function' */
+    if (p->lx.tok == TK_MUL) {
+        if (is_async)
+            return perr(p, "async generator functions are not supported");
+        is_generator = 1;
+        if (!advance(p)) return 0;
+    }
     if (p->lx.tok == TK_IDENT) {
         f->str = p->lx.text;
         if (!advance(p)) return 0;
     } else if (is_decl) {
         return perr(p, "a function declaration needs a name");
     }
-    return parse_func_rest(p, f, is_async, 0, 0) ? f : 0;
+    return parse_func_rest(p, f, is_async, is_generator, 0, 0) ? f : 0;
 }
 
 static js_node *parse_class(parser *p, int is_decl)
@@ -1617,7 +1737,7 @@ static js_node *parse_class(parser *p, int is_decl)
         leave(p); return 0;
     }
     while (p->lx.tok != TK_RBRACE && p->lx.tok != TK_EOF) {
-        int is_static = 0, is_async = 0, kind = 0;
+        int is_static = 0, is_async = 0, is_generator = 0, kind = 0;
         js_node *comp_key = 0, *mfn, *pr;
         js_string *key = 0;
 
@@ -1655,6 +1775,14 @@ static js_node *parse_class(parser *p, int is_decl)
             else
                 lx_reset(&p->lx, &save);
         }
+        if (!kind && p->lx.tok == TK_MUL) {
+            if (is_async) {
+                leave(p);
+                return perr(p, "async generator methods are not supported");
+            }
+            is_generator = 1;
+            if (!advance(p)) { leave(p); return 0; }
+        }
         if (p->lx.tok == TK_LBRACKET) {
             if (!advance(p)) { leave(p); return 0; }
             comp_key = parse_assign(p, 0);
@@ -1680,9 +1808,9 @@ static js_node *parse_class(parser *p, int is_decl)
 
         if (!is_static && !comp_key && key &&
             key->len == 11 && memcmp(key->data, "constructor", 11) == 0) {
-            if (kind || is_async) {
+            if (kind || is_async || is_generator) {
                 leave(p);
-                return perr(p, "class constructor may not be async or an accessor");
+                return perr(p, "class constructor may not be async, a generator, or an accessor");
             }
             if (has_ctor) {
                 leave(p);
@@ -1690,7 +1818,7 @@ static js_node *parse_class(parser *p, int is_decl)
             }
             has_ctor = 1;
             mfn = nd(p, N_FUNC);
-            if (!mfn || !parse_func_rest(p, mfn, 0, 1, cls->a != 0)) {
+            if (!mfn || !parse_func_rest(p, mfn, 0, 0, 1, cls->a != 0)) {
                 leave(p); return 0;
             }
             mfn->str = cls->str ? cls->str : key;
@@ -1700,7 +1828,7 @@ static js_node *parse_class(parser *p, int is_decl)
         }
 
         mfn = nd(p, N_FUNC);
-        if (!mfn || !parse_func_rest(p, mfn, is_async, 1, 0)) {
+        if (!mfn || !parse_func_rest(p, mfn, is_async, is_generator, 1, 0)) {
             leave(p); return 0;
         }
         mfn->str = key;

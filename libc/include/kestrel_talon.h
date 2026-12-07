@@ -1,5 +1,9 @@
 #pragma once
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #include <kestrel.h>
 #include <string.h>
 
@@ -9,13 +13,14 @@ struct talon_type_info {
 };
 
 static const struct talon_type_info talon_types[] = {
-    [K_PARCEL_TEXT]   = { "text",   "text/plain" },
-    [K_PARCEL_PATH]   = { "path",   "text/x-path" },
-    [K_PARCEL_URL]    = { "url",    "text/uri-list" },
-    [K_PARCEL_COLOR]  = { "color",  "text/x-color" },
-    [K_PARCEL_NUMBER] = { "number", "text/x-number" },
-    [K_PARCEL_KREC]   = { "krec",   "text/x-krec" },
-    [K_PARCEL_IMAGE]  = { "image",  "application/octet-stream" },
+    { 0, 0 },
+    { "text",   "text/plain" },
+    { "path",   "text/x-path" },
+    { "url",    "text/uri-list" },
+    { "color",  "text/x-color" },
+    { "number", "text/x-number" },
+    { "krec",   "text/x-krec" },
+    { "image",  "application/octet-stream" },
 };
 
 static inline const char *talon_type_name(uint32_t type)
@@ -47,3 +52,7 @@ static inline const char *talon_type_default_mime(uint32_t type)
         return talon_types[type].default_mime;
     return "application/octet-stream";
 }
+
+#ifdef __cplusplus
+}
+#endif

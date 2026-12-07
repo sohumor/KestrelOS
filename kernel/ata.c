@@ -7,20 +7,23 @@
 #include "random.h"
 #include "spinlock.h"
 
-/* ATA PIO driver: primary bus, master drive, 28-bit LBA, polling. */
+/* ATA PIO driver: probes primary/secondary master/slave, 28-bit LBA, polling. */
 
 #define ATA_SECTOR_SIZE 512
-#define ATA_IO_BASE   0x1F0
-#define ATA_REG_DATA     (ATA_IO_BASE + 0)
-#define ATA_REG_ERROR    (ATA_IO_BASE + 1)
-#define ATA_REG_COUNT    (ATA_IO_BASE + 2)
-#define ATA_REG_LBA_LO   (ATA_IO_BASE + 3)
-#define ATA_REG_LBA_MID  (ATA_IO_BASE + 4)
-#define ATA_REG_LBA_HI   (ATA_IO_BASE + 5)
-#define ATA_REG_DRIVE    (ATA_IO_BASE + 6)
-#define ATA_REG_STATUS   (ATA_IO_BASE + 7)
-#define ATA_REG_CMD      (ATA_IO_BASE + 7)
-#define ATA_REG_ALTSTAT  0x3F6
+static uint16_t ata_io_base = 0x1F0;
+static uint16_t ata_ctrl_base = 0x3F6;
+static uint8_t ata_drive_sel = 0xE0;
+
+#define ATA_REG_DATA     ((uint16_t)(ata_io_base + 0))
+#define ATA_REG_ERROR    ((uint16_t)(ata_io_base + 1))
+#define ATA_REG_COUNT    ((uint16_t)(ata_io_base + 2))
+#define ATA_REG_LBA_LO   ((uint16_t)(ata_io_base + 3))
+#define ATA_REG_LBA_MID  ((uint16_t)(ata_io_base + 4))
+#define ATA_REG_LBA_HI   ((uint16_t)(ata_io_base + 5))
+#define ATA_REG_DRIVE    ((uint16_t)(ata_io_base + 6))
+#define ATA_REG_STATUS   ((uint16_t)(ata_io_base + 7))
+#define ATA_REG_CMD      ((uint16_t)(ata_io_base + 7))
+#define ATA_REG_ALTSTAT  ata_ctrl_base
 
 #define ATA_SR_BSY  0x80
 #define ATA_SR_DRDY 0x40
@@ -77,7 +80,7 @@ static int ata_setup_cmd(uint32_t lba, uint32_t count, uint8_t cmd)
 {
     if (ata_wait_not_busy() < 0)
         return -1;
-    outb(ATA_REG_DRIVE, 0xE0 | ((lba >> 24) & 0x0F));
+    outb(ATA_REG_DRIVE, (uint8_t)(ata_drive_sel | ((lba >> 24) & 0x0F)));
     ata_delay_400ns();
     outb(ATA_REG_COUNT, (uint8_t)(count & 0xFF));
     outb(ATA_REG_LBA_LO, (uint8_t)(lba & 0xFF));
@@ -185,19 +188,18 @@ static void ata_extract_model(const uint16_t *id, char *model)
         model[i] = '\0';
 }
 
-static int ata_probe(struct device *dev)
+static int ata_try_slot(uint16_t io, uint16_t ctrl, uint8_t drv, uint16_t id[256])
 {
-    uint16_t id[256];
-    char model[41];
+    ata_io_base = io;
+    ata_ctrl_base = ctrl;
+    ata_drive_sel = drv;
 
-    outb(ATA_REG_DRIVE, 0xE0);
+    outb(ATA_REG_DRIVE, drv);
     ata_delay_400ns();
 
     /* Floating bus: no controller/drive at all. */
-    if (inb(ATA_REG_STATUS) == 0xFF) {
-        kprintf("ata: no controller on primary bus\n");
+    if (inb(ATA_REG_STATUS) == 0xFF)
         return -1;
-    }
 
     outb(ATA_REG_COUNT, 0);
     outb(ATA_REG_LBA_LO, 0);
@@ -206,30 +208,53 @@ static int ata_probe(struct device *dev)
     outb(ATA_REG_CMD, ATA_CMD_IDENTIFY);
     ata_delay_400ns();
 
-    if (inb(ATA_REG_STATUS) == 0) {
-        kprintf("ata: primary master not present\n");
+    if (inb(ATA_REG_STATUS) == 0)
         return -1;
-    }
-    if (ata_wait_not_busy() < 0) {
-        kprintf("ata: primary master timed out\n");
+    if (ata_wait_not_busy() < 0)
         return -1;
-    }
-    /* Non-zero signature here means ATAPI/SATA, not plain ATA. */
-    if (inb(ATA_REG_LBA_MID) != 0 || inb(ATA_REG_LBA_HI) != 0) {
-        kprintf("ata: primary master is not an ATA disk\n");
+    /* Non-zero signature here means ATAPI/SATA (e.g. CD-ROM), not plain ATA. */
+    if (inb(ATA_REG_LBA_MID) != 0 || inb(ATA_REG_LBA_HI) != 0)
         return -1;
+    if (ata_wait_drq() < 0)
+        return -1;
+
+    ata_insw(id, 256);
+    return 0;
+}
+
+static int ata_probe(struct device *dev)
+{
+    static const struct {
+        uint16_t io;
+        uint16_t ctrl;
+        uint8_t drv;
+        const char *label;
+    } slots[] = {
+        { 0x1F0, 0x3F6, 0xE0, "primary master" },
+        { 0x1F0, 0x3F6, 0xF0, "primary slave" },
+        { 0x170, 0x376, 0xE0, "secondary master" },
+        { 0x170, 0x376, 0xF0, "secondary slave" },
+    };
+    uint16_t id[256];
+    char model[41];
+    const char *found_label = NULL;
+
+    for (size_t i = 0; i < sizeof(slots) / sizeof(slots[0]); i++) {
+        if (ata_try_slot(slots[i].io, slots[i].ctrl, slots[i].drv, id) == 0) {
+            found_label = slots[i].label;
+            break;
+        }
     }
-    if (ata_wait_drq() < 0) {
-        kprintf("ata: IDENTIFY failed\n");
+    if (!found_label) {
+        kprintf("ata: no ATA disk found on primary or secondary bus\n");
         return -1;
     }
 
-    ata_insw(id, 256);
     ata_extract_model(id, model);
 
     uint32_t sectors = (uint32_t)id[60] | ((uint32_t)id[61] << 16);
-    kprintf("ata: primary master: %s, %u sectors (%u MiB)\n",
-            model, sectors, sectors / 2048);
+    kprintf("ata: %s: %s, %u sectors (%u MiB)\n",
+            found_label, model, sectors, sectors / 2048);
 
     /* IDENTIFY word 60/61 is the 28-bit sector count; a drive that
      * reports more than LBA28 can address is clamped, not trusted. */

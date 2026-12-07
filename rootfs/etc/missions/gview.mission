@@ -1,0 +1,11 @@
+# Kestrel mission manifest
+app: Image Viewer
+exec: /bin/gview
+mission: View image files
+display: yes
+fs.read: /lib /etc /share /doc /media ~ /tmp
+fs.write: none
+net: none
+device: none
+ipc: pulse
+spawn: no

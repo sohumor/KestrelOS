@@ -199,6 +199,11 @@ void tls_close(struct tls_conn *c);
 
 int tls_set_timeout(struct tls_conn *c, int ms);
 
+/* When enabled, a read timeout is reported as retryable TLS_E_TIMEOUT
+ * instead of failing the connection. Intended for event-loop transports
+ * that explicitly poll; normal HTTP callers keep the default fatal timeout. */
+int tls_set_timeout_nonfatal(struct tls_conn *c, int nonfatal);
+
 /* The message for the most recent failure on this connection. */
 const char *tls_conn_error(const struct tls_conn *c);
 
@@ -279,6 +284,18 @@ int tls_transport_open(const char *host, int port, int timeout_ms,
  * explaining the most recent tls_transport_open() failure is kept here for
  * the browser to show. */
 const char *tls_last_transport_error(void);
+
+/* The ALPN protocol negotiated by the most recent successful
+ * tls_transport_open(), or "" for none/failure.  Like the error string this
+ * is process-global transport-factory state, matching libweb's synchronous
+ * connection-open use. */
+const char *tls_last_transport_alpn(void);
+
+/* Override the ALPN list for the next tls_transport_open() call only.  This
+ * is process-global factory state, just like tls_last_transport_alpn(), and
+ * exists so libweb can make a bounded HTTP/1.1 fallback connection after an
+ * HTTP/2 stream failure.  Passing NULL or an empty string sends no ALPN. */
+void tls_transport_force_next_alpn(const char *alpn);
 
 #define TLS_REGISTER_HTTPS(opts)                                             \
     http_register_scheme("https",                                            \

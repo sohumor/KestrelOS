@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wmkeys.h>
 
 #include "gui.h"
 
@@ -33,6 +34,34 @@
 
 #define CALC_LONG_MAX  __LONG_MAX__
 #define CALC_LONG_MIN  (-__LONG_MAX__ - 1L)
+
+/* Shell chrome derives from the scaled UI body face.  At the normal tier
+ * these formulas reproduce the historical 34 px top panel and 50/60 px
+ * dock; larger font tiers enlarge hit targets instead of clipping text. */
+static int shell_top_h(void)
+{
+    return gui_ui_font_h() + 18;
+}
+
+static int shell_small_h(void)
+{
+    return font_get_ui(FONT_SMALL, FONT_REGULAR, FONT_ROMAN)->h;
+}
+
+static int shell_small_w(void)
+{
+    return font_get_ui(FONT_SMALL, FONT_REGULAR, FONT_ROMAN)->w;
+}
+
+static int shell_dock_item_h(int compact)
+{
+    return gui_ui_font_h() + (compact ? 20 : 28);
+}
+
+static int shell_text_center_y(int y, int h, int fh)
+{
+    return y + (h - fh) / 2;
+}
 
 enum popup_kind {
     POP_NONE = 0,
@@ -71,8 +100,12 @@ static struct app_entry apps[] = {
       GUI_ICON_FILES, 0xF59E0BU, 0, 1 },
     { "System Monitor", "Telemetry, procs & pulses", "/bin/sysmon", 0,
       GUI_ICON_MONITOR, 0x22C55EU, 0, 1 },
+    { "Atlas", "Live system topology map", "/bin/atlas", 0,
+      GUI_ICON_MONITOR, 0x38BDF8U, 0, 1 },
     { "Paint", "Draw and edit KPX images", "/bin/gpaint", 0,
       GUI_ICON_PAINT, 0xEC4899U, 0, 0 },
+    { "Image Viewer", "View PNG, JPEG, GIF and BMP images", "/bin/gview", 0,
+      GUI_ICON_PAINT, 0xF97316U, 0, 0 },
     { "Calculator", "64-bit desktop calculator", "/bin/gcalc", 0,
       GUI_ICON_CALCULATOR, 0x14B8A6U, 0, 0 },
     { "Clock", "UTC dial and calendar", "/bin/gclock", 0,
@@ -115,6 +148,28 @@ static int toast_needs_background;
 static struct k_winsummary tasks[MAX_TASKS];
 static int ntasks;
 static int active_ws;
+static int active_formation;
+static struct k_wm_config shell_wm_cfg;
+static char wm_terminal[96] = "/bin/terminal";
+static char wm_browser[96] = "/bin/browser";
+static int desktop_slip = -1;
+
+#define WM_EXEC_COMMAND_MAX 128
+#define WM_RULE_MAX 16
+
+struct wm_shell_config {
+    struct k_wm_bind_table binds;
+    char exec_commands[K_WM_BIND_MAX][WM_EXEC_COMMAND_MAX];
+    struct wm_rule rules[WM_RULE_MAX];
+    uint32_t rule_count;
+};
+
+/* The kernel table and exec_commands share indices exactly: KEY_WM_EXEC
+ * carries only the binding index, never a string. */
+static struct wm_shell_config wm_shell_active;
+static struct wm_shell_config wm_shell_scratch;
+static char wm_reload_error[48] = "none";
+
 static struct k_netinfo net_cache;
 static int net_online;
 static uint64_t pulse_seq;
@@ -127,6 +182,17 @@ static uint32_t pulse_burst;
 
 static struct talon_slot talon_slots[K_PARCEL_MAX_SLOTS];
 static int ntalon;
+
+/* Desktop-mediated drag-and-drop state. The payload lives in Talon; these
+ * fields track only the gesture and its parcel reference. */
+static gui_window *dnd_chip;
+static int dnd_active, dnd_end_pending, dnd_saw_down;
+static uint32_t dnd_parcel, dnd_ptype;
+static int dnd_source_pid;
+static char dnd_label[48], dnd_preview[56];
+static unsigned long dnd_started, dnd_next_probe;
+static int dnd_hover_valid, dnd_hover_accepting;
+static uint32_t dnd_hover_wid;
 
 /* Popup overlay state */
 static gui_window *popup;
@@ -148,7 +214,7 @@ static int screen_w, screen_h;
 static int brief_app, brief_scroll;
 static struct mission_manifest brief_manifest;
 static int brief_read[K_MISSION_PATHS], brief_write[K_MISSION_PATHS];
-static int brief_net, brief_hosts[K_MISSION_HOSTS], brief_device[4], brief_ipc[4];
+static int brief_net, brief_hosts[K_MISSION_HOSTS], brief_device[4], brief_ipc[5];
 static int brief_display, brief_spawn;
 static char brief_scope[64], brief_error[96];
 static gui_textbox_state brief_scope_box;
@@ -162,6 +228,7 @@ static struct {
 } mission_flashes[K_MISSION_MAX];
 static void open_brief(int index);
 static void close_popup(void);
+static void user_home_path(char *out, size_t outsz, const char *fallback);
 
 static gui_rc hangar_btn_rc;
 
@@ -182,7 +249,12 @@ static int win_ctl(uint32_t wid, int action)
 
 static int dock_h(const gui_settings *settings)
 {
-    return settings->compact ? DOCK_H_COMPACT : DOCK_H_FULL;
+    int item_h;
+
+    if (shell_wm_cfg.hide_dock)
+        return 0;
+    item_h = shell_dock_item_h(settings->compact);
+    return item_h + (settings->compact ? 14 : 16);
 }
 
 static int clicked(const gui_ui *ui, gui_rc r)
@@ -230,9 +302,22 @@ static int app_index(const char *path)
     return -1;
 }
 
+/* Plain spawn() and spawn_caps() with no fd mappings both give the child
+ * console-backed stdio and no copied file table. Keep that behavior while
+ * adding the desktop user's home as first-class cwd metadata. */
+static int spawn_home_cwd(const char *path, char *const argv[])
+{
+    struct k_spawn_caps caps;
+
+    memset(&caps, 0, sizeof(caps));
+    user_home_path(caps.cwd, sizeof(caps.cwd), "/");
+    return spawn_caps(path, argv, &caps);
+}
+
 static int launch_mission_app(int index, const struct mission_options *options)
 {
     char *argv[3];
+    char home[128];
     int pid;
 
     if (index < 0 || index >= NAPPS || !apps[index].enabled) {
@@ -255,11 +340,12 @@ static int launch_mission_app(int index, const struct mission_options *options)
             notify("Mission: %s", error);
             return -1;
         }
-        pid = mission_spawn(m.exec, argv, &grant);
+        user_home_path(home, sizeof(home), "/");
+        pid = mission_spawn_cwd(m.exec, argv, &grant, home);
     } else if (options) {
         notify("No manifest for %s", apps[index].name);
         return -1;
-    } else pid = spawn(apps[index].path, argv);
+    } else pid = spawn_home_cwd(apps[index].path, argv);
     if (pid < 0) {
         notify("Could not start %s", apps[index].name);
         return -1;
@@ -479,6 +565,660 @@ static int parse_color_string(const char *s, int len, uint32_t *rgb_out)
     return -1;
 }
 
+static void trim_ws(char *s)
+{
+    char *p = s;
+    size_t n;
+
+    while (*p == ' ' || *p == '\t')
+        p++;
+    if (p != s)
+        memmove(s, p, strlen(p) + 1);
+    n = strlen(s);
+    while (n && (s[n - 1] == ' ' || s[n - 1] == '\t' ||
+                 s[n - 1] == '\r' || s[n - 1] == '\n'))
+        s[--n] = '\0';
+}
+
+static unsigned long parse_u32_text(const char *s)
+{
+    unsigned long v = 0;
+    int base = 10;
+
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        base = 16;
+        s += 2;
+    } else if (s[0] == '#') {
+        base = 16;
+        s++;
+    }
+    while (*s) {
+        int d;
+        if (*s >= '0' && *s <= '9') d = *s - '0';
+        else if (*s >= 'a' && *s <= 'f') d = *s - 'a' + 10;
+        else if (*s >= 'A' && *s <= 'F') d = *s - 'A' + 10;
+        else break;
+        if (d >= base) break;
+        v = v * (unsigned long)base + (unsigned long)d;
+        s++;
+    }
+    return v;
+}
+
+static unsigned formation_from_name(const char *name)
+{
+    if (!strcmp(name, "wingman")) return K_WM_FORM_WINGMAN;
+    if (!strcmp(name, "grid")) return K_WM_FORM_GRID;
+    if (!strcmp(name, "deck")) return K_WM_FORM_DECK;
+    if (!strcmp(name, "bsp")) return K_WM_FORM_BSP;
+    if (!strcmp(name, "monocle")) return K_WM_FORM_MONOCLE;
+    return K_WM_FORM_FREE;
+}
+
+static unsigned titlebar_from_name(const char *name)
+{
+    if (!strcmp(name, "compact")) return K_WM_TITLE_COMPACT;
+    if (!strcmp(name, "none")) return K_WM_TITLE_NONE;
+    return K_WM_TITLE_FULL;
+}
+
+static int parse_u32_strict(const char *s, unsigned long *out)
+{
+    unsigned long v = 0;
+    int base = 10;
+    int digits = 0;
+
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        base = 16;
+        s += 2;
+    } else if (s[0] == '#') {
+        base = 16;
+        s++;
+    }
+    while (*s) {
+        int d;
+        if (*s >= '0' && *s <= '9') d = *s - '0';
+        else if (*s >= 'a' && *s <= 'f') d = *s - 'a' + 10;
+        else if (*s >= 'A' && *s <= 'F') d = *s - 'A' + 10;
+        else return -1;
+        if (d >= base)
+            return -1;
+        v = v * (unsigned long)base + (unsigned long)d;
+        digits = 1;
+        s++;
+    }
+    if (!digits)
+        return -1;
+    *out = v;
+    return 0;
+}
+
+static int formation_parse_strict(const char *name, unsigned *out)
+{
+    static const char *const names[] = {
+        "free", "wingman", "grid", "deck", "bsp", "monocle"
+    };
+    unsigned i;
+
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (!strcasecmp(name, names[i])) {
+            *out = i;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static const char *formation_display_name(unsigned mode)
+{
+    static const char *const names[] = {
+        "free", "wingman", "grid", "deck", "bsp", "monocle"
+    };
+
+    return mode < K_WM_FORM_COUNT ? names[mode] : "unknown";
+}
+
+static void warn_conf(const char *path, int line_no, const char *kind)
+{
+    printf("desktop: %s:%d: ignoring invalid %s\n",
+           path ? path : "wm.conf", line_no, kind);
+}
+
+/* UI scaling is deliberately tiered rather than fractional: the typeface
+ * only exists at 6x12, 8x16, 12x24 and 16x32.  wm.conf uses names; the
+ * percent forms are accepted as aliases because desktop.conf stores the
+ * setting numerically. */
+static int font_scale_value(const char *val)
+{
+    unsigned long n;
+
+    if (!strcasecmp(val, "small"))
+        return FONT_UI_SCALE_SMALL;
+    if (!strcasecmp(val, "normal") || !strcasecmp(val, "medium"))
+        return FONT_UI_SCALE_NORMAL;
+    if (!strcasecmp(val, "large"))
+        return FONT_UI_SCALE_LARGE;
+    if (!strcasecmp(val, "huge") || !strcasecmp(val, "xlarge"))
+        return FONT_UI_SCALE_HUGE;
+    if (parse_u32_strict(val, &n) == 0 && n <= 1000)
+        return font_ui_scale_normalize((int)n);
+    return -1;
+}
+
+/* Scan only the font_scale key.  This intentionally stays independent of
+ * the window-rule parser above: the desktop is just the configuration
+ * broker, while libgui/desktop.conf is the system-wide propagation
+ * mechanism applications already understand. */
+static int scan_font_scale_file(const char *path, int *scale_out)
+{
+    char buf[8192];
+    long n;
+    int fd, line_no = 0, found = 0;
+
+    fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return 0;
+    n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0)
+        return 0;
+    buf[n] = '\0';
+    for (char *line = buf; line && *line;) {
+        char *next = strchr(line, '\n');
+        char *eq, *key, *val;
+        int scale;
+
+        if (next)
+            *next = '\0';
+        line_no++;
+        trim_ws(line);
+        if (line[0] && line[0] != '#') {
+            eq = strchr(line, '=');
+            if (eq) {
+                *eq = '\0';
+                key = line;
+                val = eq + 1;
+                trim_ws(key);
+                trim_ws(val);
+                if (!strcmp(key, "font_scale")) {
+                    scale = font_scale_value(val);
+                    if (scale < 0)
+                        warn_conf(path, line_no, "font_scale");
+                    else {
+                        *scale_out = scale;
+                        found = 1;
+                    }
+                }
+            }
+        }
+        line = next ? next + 1 : 0;
+    }
+    return found;
+}
+
+static void apply_font_scale_setting(int scale)
+{
+    gui_settings settings;
+
+    if (scale <= 0)
+        return;
+    gui_settings_get(&settings);
+    if (settings.font_scale == scale) {
+        font_ui_scale_set(scale);
+        return;
+    }
+    settings.font_scale = scale;
+    if (gui_settings_save(&settings) < 0)
+        notify("Could not apply font scale");
+}
+
+static int bind_find(const struct wm_shell_config *state,
+                     uint16_t key, uint8_t mods)
+{
+    uint32_t i;
+
+    for (i = 0; i < state->binds.count; i++)
+        if (state->binds.entries[i].key == key &&
+            state->binds.entries[i].mods == mods)
+            return (int)i;
+    return -1;
+}
+
+static int bind_upsert(struct wm_shell_config *state,
+                       const struct k_wm_bind *bind, const char *exec_command)
+{
+    int index = bind_find(state, bind->key, bind->mods);
+    uint32_t at;
+
+    if (index < 0) {
+        if (state->binds.count >= K_WM_BIND_MAX)
+            return -1;
+        index = (int)state->binds.count++;
+    }
+    at = (uint32_t)index;
+    state->binds.entries[at] = *bind;
+    state->exec_commands[at][0] = '\0';
+    if (exec_command) {
+        strncpy(state->exec_commands[at], exec_command,
+                WM_EXEC_COMMAND_MAX - 1);
+        state->exec_commands[at][WM_EXEC_COMMAND_MAX - 1] = '\0';
+    }
+    return 0;
+}
+
+static void bind_remove(struct wm_shell_config *state, int index)
+{
+    uint32_t at = (uint32_t)index;
+    uint32_t tail = state->binds.count - at - 1;
+
+    if (tail) {
+        memmove(&state->binds.entries[at], &state->binds.entries[at + 1],
+                tail * sizeof(state->binds.entries[0]));
+        memmove(&state->exec_commands[at], &state->exec_commands[at + 1],
+                tail * sizeof(state->exec_commands[0]));
+    }
+    state->binds.count--;
+    state->binds.entries[state->binds.count].key = 0;
+    state->exec_commands[state->binds.count][0] = '\0';
+}
+
+static char *split_first_word(char *text)
+{
+    char *rest = text;
+
+    while (*rest && *rest != ' ' && *rest != '\t')
+        rest++;
+    if (!*rest)
+        return rest;
+    *rest++ = '\0';
+    trim_ws(rest);
+    return rest;
+}
+
+static void parse_bind_value(char *val, struct wm_shell_config *state,
+                             const char *path, int line_no)
+{
+    struct k_wm_bind bind;
+    char *comma = strchr(val, ',');
+    char *chord, *action_text, *args;
+    const char *exec_command = 0;
+    int action;
+
+    if (!comma)
+        return warn_conf(path, line_no, "bind");
+    *comma = '\0';
+    chord = val;
+    action_text = comma + 1;
+    trim_ws(chord);
+    trim_ws(action_text);
+    memset(&bind, 0, sizeof(bind));
+    if (wm_bind_parse_chord(chord, &bind.key, &bind.mods) < 0)
+        return warn_conf(path, line_no, "bind chord");
+
+    args = split_first_word(action_text);
+    if (!strcasecmp(action_text, "scratchpad")) {
+        char *subcommand = args;
+
+        if (!*subcommand)
+            return warn_conf(path, line_no, "scratchpad bind");
+        args = split_first_word(subcommand);
+        if (!strcasecmp(subcommand, "move"))
+            action = K_WM_BIND_ACT_SCRATCHPAD_MOVE;
+        else if (!strcasecmp(subcommand, "show"))
+            action = K_WM_BIND_ACT_SCRATCHPAD_SHOW;
+        else
+            return warn_conf(path, line_no, "scratchpad bind");
+    } else {
+        action = wm_bind_action_from_name(action_text);
+    }
+    if (action < 0)
+        return warn_conf(path, line_no, "bind action");
+    bind.action = (uint8_t)action;
+
+    if (bind.action == K_WM_BIND_ACT_FORMATION_SET) {
+        unsigned long number;
+        unsigned mode;
+        if (!*args)
+            return warn_conf(path, line_no, "formation-set bind");
+        if (parse_u32_strict(args, &number) == 0) {
+            if (number >= K_WM_FORM_COUNT)
+                return warn_conf(path, line_no, "formation-set bind");
+            mode = (unsigned)number;
+        } else if (formation_parse_strict(args, &mode) < 0) {
+            return warn_conf(path, line_no, "formation-set bind");
+        }
+        bind.arg = mode;
+    } else if (bind.action == K_WM_BIND_ACT_WORKSPACE_SWITCH ||
+               bind.action == K_WM_BIND_ACT_WORKSPACE_MOVE) {
+        unsigned long ws;
+        if (parse_u32_strict(args, &ws) < 0 || ws < 1 ||
+            ws > K_WM_MAX_WORKSPACES)
+            return warn_conf(path, line_no, "workspace bind");
+        bind.arg = (uint32_t)ws - 1;
+    } else if (bind.action == K_WM_BIND_ACT_EXEC) {
+        if (!*args || strlen(args) >= WM_EXEC_COMMAND_MAX)
+            return warn_conf(path, line_no, "exec bind");
+        exec_command = args;
+    } else if (*args) {
+        return warn_conf(path, line_no, "bind arguments");
+    }
+
+    if (bind_upsert(state, &bind, exec_command) < 0)
+        warn_conf(path, line_no, "bind (table full)");
+}
+
+static void parse_unbind_value(char *val, struct wm_shell_config *state,
+                               const char *path, int line_no)
+{
+    uint16_t key;
+    uint8_t mods;
+    int index;
+
+    if (wm_bind_parse_chord(val, &key, &mods) < 0)
+        return warn_conf(path, line_no, "unbind");
+    index = bind_find(state, key, mods);
+    if (index >= 0)
+        bind_remove(state, index);
+}
+
+static void parse_windowrule_value(char *val, struct wm_shell_config *state,
+                                   const char *path, int line_no)
+{
+    struct wm_rule rule;
+
+    if (state->rule_count >= WM_RULE_MAX)
+        return warn_conf(path, line_no, "windowrule (table full)");
+    if (wm_rule_parse(val, &rule) < 0)
+        return warn_conf(path, line_no, "windowrule");
+    state->rules[state->rule_count++] = rule;
+}
+
+static void parse_wm_conf_text(char *text, struct k_wm_config *cfg,
+                               struct wm_shell_config *state,
+                               const char *path)
+{
+    int line_no = 0;
+
+    for (char *line = text; line && *line;) {
+        char *next = strchr(line, '\n');
+        char *eq, *key, *val;
+        unsigned long v;
+
+        if (next)
+            *next = '\0';
+        line_no++;
+        trim_ws(line);
+        if (line[0] && line[0] != '#') {
+            eq = strchr(line, '=');
+            if (eq) {
+                *eq = '\0';
+                key = line;
+                val = eq + 1;
+                trim_ws(key);
+                trim_ws(val);
+                v = parse_u32_text(val);
+                if (!strcmp(key, "bind"))
+                    parse_bind_value(val, state, path, line_no);
+                else if (!strcmp(key, "unbind"))
+                    parse_unbind_value(val, state, path, line_no);
+                else if (!strcmp(key, "windowrule"))
+                    parse_windowrule_value(val, state, path, line_no);
+                else if (!strcmp(key, "formation")) cfg->default_formation = formation_from_name(val);
+                else if (!strcmp(key, "gaps_inner")) cfg->gaps_inner = (uint32_t)v;
+                else if (!strcmp(key, "gaps_outer")) cfg->gaps_outer = (uint32_t)v;
+                else if (!strcmp(key, "border_width")) cfg->border_width = (uint32_t)v;
+                else if (!strcmp(key, "corner_radius")) cfg->corner_radius = (uint32_t)v;
+                else if (!strcmp(key, "titlebar")) cfg->titlebar_mode = titlebar_from_name(val);
+                else if (!strcmp(key, "master_ratio")) cfg->master_ratio_pct = (uint32_t)v;
+                else if (!strcmp(key, "focus_follows_mouse")) cfg->focus_follows_mouse = (uint32_t)(v != 0);
+                else if (!strcmp(key, "hide_dock")) cfg->hide_dock = (uint32_t)(v != 0);
+                else if (!strcmp(key, "top_inset")) cfg->top_inset = (uint32_t)v;
+                else if (!strcmp(key, "bottom_inset")) cfg->bottom_inset = (uint32_t)v;
+                else if (!strcmp(key, "anim_ms")) cfg->anim_ms = (uint32_t)v;
+                else if (!strcmp(key, "border_active")) cfg->border_active_rgb = (uint32_t)v;
+                else if (!strcmp(key, "border_inactive")) cfg->border_inactive_rgb = (uint32_t)v;
+                else if (!strcmp(key, "terminal")) {
+                    strncpy(wm_terminal, val, sizeof(wm_terminal) - 1);
+                    wm_terminal[sizeof(wm_terminal) - 1] = '\0';
+                } else if (!strcmp(key, "browser")) {
+                    strncpy(wm_browser, val, sizeof(wm_browser) - 1);
+                    wm_browser[sizeof(wm_browser) - 1] = '\0';
+                }
+            }
+        }
+        line = next ? next + 1 : 0;
+    }
+}
+
+static int split_passwd_fields(char *line, char *fields[6])
+{
+    int count = 1;
+    char *p = line;
+
+    fields[0] = line;
+    while (*p && count < 6) {
+        if (*p == ':') {
+            *p = '\0';
+            fields[count++] = p + 1;
+        }
+        p++;
+    }
+    return count;
+}
+
+/* Resolve the desktop process uid's home from /etc/passwd. `fallback`
+ * preserves the caller's preferred behavior when the account database is
+ * missing, unreadable, or has no valid entry for this uid. */
+static void user_home_path(char *out, size_t outsz, const char *fallback)
+{
+    char buf[2048];
+    uint32_t uid = getuid_();
+    long n;
+    int fd;
+
+    if (!outsz)
+        return;
+    snprintf(out, outsz, "%s", fallback);
+    fd = open("/etc/passwd", O_RDONLY);
+    if (fd < 0)
+        return;
+    n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0)
+        return;
+    buf[n] = '\0';
+    for (char *line = buf; *line;) {
+        char *end = strchr(line, '\n');
+        char *fields[6];
+
+        if (end)
+            *end = '\0';
+        if (*line && *line != '#' && split_passwd_fields(line, fields) == 6 &&
+            parse_u32_text(fields[1]) == uid && fields[4][0] == '/' &&
+            strlen(fields[4]) < outsz) {
+            strcpy(out, fields[4]);
+            return;
+        }
+        if (!end)
+            break;
+        line = end + 1;
+    }
+}
+
+static void user_wm_conf_path(char out[96])
+{
+    char home[96];
+
+    user_home_path(home, sizeof(home), "/home/kestrel");
+    if (home[1])
+        snprintf(out, 96, "%s/.wm.conf", home);
+    else
+        strcpy(out, "/.wm.conf");
+}
+
+static void parse_wm_conf_file(const char *path, struct k_wm_config *cfg,
+                               struct wm_shell_config *state)
+{
+    char buf[8192];
+    long n;
+    int fd = open(path, O_RDONLY);
+
+    if (fd < 0)
+        return;
+    n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0)
+        return;
+    buf[n] = '\0';
+    parse_wm_conf_text(buf, cfg, state, path);
+}
+
+static int reload_wm_config(int quiet)
+{
+    struct k_wm_config cfg;
+    int font_scale = 0;
+
+    if (wm_config_get(&cfg) < 0)
+        memset(&cfg, 0, sizeof(cfg));
+    if (!cfg.master_ratio_pct) {
+        cfg.default_formation = K_WM_FORM_FREE;
+        cfg.gaps_inner = cfg.gaps_outer = 10;
+        cfg.border_width = 2;
+        cfg.corner_radius = 8;
+        cfg.titlebar_mode = K_WM_TITLE_FULL;
+        cfg.master_ratio_pct = 60;
+        cfg.focus_follows_mouse = 1;
+        cfg.top_inset = shell_top_h();
+        cfg.bottom_inset = DOCK_H_FULL;
+        cfg.anim_ms = 110;
+    }
+    strcpy(wm_terminal, "/bin/terminal");
+    strcpy(wm_browser, "/bin/browser");
+    memset(&wm_shell_scratch, 0, sizeof(wm_shell_scratch));
+    {
+        char user_conf[96];
+        user_wm_conf_path(user_conf);
+        parse_wm_conf_file("/etc/wm.conf", &cfg, &wm_shell_scratch);
+        parse_wm_conf_file(user_conf, &cfg, &wm_shell_scratch);
+        scan_font_scale_file("/etc/wm.conf", &font_scale);
+        scan_font_scale_file(user_conf, &font_scale);
+    }
+    if (cfg.hide_dock)
+        cfg.bottom_inset = 0;
+    else if (cfg.bottom_inset == 0)
+        cfg.bottom_inset = DOCK_H_FULL;
+    /* Carry the UI text tier into the kernel so titlebar metrics follow
+     * the same scale as libgui applications (0 = normal). */
+    cfg.font_scale = (uint32_t)font_scale;
+    if (wm_config_set(&cfg) < 0) {
+        snprintf(wm_reload_error, sizeof(wm_reload_error), "config-denied");
+        if (!quiet)
+            notify("WM config update denied");
+        return -1;
+    }
+    if (wm_bindings_set(&wm_shell_scratch.binds) < 0) {
+        snprintf(wm_reload_error, sizeof(wm_reload_error),
+                 "bindings-denied count=%u", wm_shell_scratch.binds.count);
+        if (!quiet)
+            notify("WM keybinding update denied");
+        return -1;
+    }
+    snprintf(wm_reload_error, sizeof(wm_reload_error), "none");
+    wm_shell_active = wm_shell_scratch;
+    apply_font_scale_setting(font_scale);
+    if (wm_config_get(&shell_wm_cfg) == 0)
+        cfg = shell_wm_cfg;
+    else
+        shell_wm_cfg = cfg;
+    active_formation = (int)cfg.default_formation;
+    if (!quiet)
+        notify("WM config reloaded");
+    return 0;
+}
+
+static void launch_terminal(void)
+{
+    char *argv[2];
+    int pid;
+    int index = app_index(wm_terminal);
+
+    if (index >= 0) {
+        launch_app(index);
+        return;
+    }
+    argv[0] = wm_terminal;
+    argv[1] = 0;
+    pid = spawn_home_cwd(wm_terminal, argv);
+    if (pid < 0) {
+        notify("Could not start terminal");
+        return;
+    }
+    if (nchildren < MAX_CHILDREN)
+        children[nchildren++] = pid;
+    notify("Opening Terminal");
+}
+
+/* Exec bindings carry a small command line, not shell syntax: whitespace
+ * separates argv entries, paths containing / are used verbatim, and a bare
+ * command is resolved in /bin. */
+static void launch_exec_command(const char *command)
+{
+    char text[WM_EXEC_COMMAND_MAX];
+    char path[160];
+    char *argv[10];
+    int argc = 0;
+    char *p;
+    int pid;
+
+    strncpy(text, command, sizeof(text) - 1);
+    text[sizeof(text) - 1] = '\0';
+    p = text;
+    while (*p && argc < 9) {
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (!*p)
+            break;
+        argv[argc++] = p;
+        while (*p && *p != ' ' && *p != '\t')
+            p++;
+        if (*p)
+            *p++ = '\0';
+    }
+    argv[argc] = 0;
+    if (!argc)
+        return;
+    if (strchr(argv[0], '/')) {
+        strncpy(path, argv[0], sizeof(path) - 1);
+        path[sizeof(path) - 1] = '\0';
+    } else {
+        snprintf(path, sizeof(path), "/bin/%s", argv[0]);
+    }
+    if (argc == 1) {
+        int index = app_index(path);
+        if (index >= 0) {
+            launch_app(index);
+            return;
+        }
+    }
+    argv[0] = path;
+    pid = spawn_home_cwd(path, argv);
+    if (pid < 0) {
+        notify("Could not exec %s", path);
+        return;
+    }
+    if (nchildren < MAX_CHILDREN)
+        children[nchildren++] = pid;
+}
+
+static void launch_exec_binding(uint32_t index)
+{
+    if (index >= K_WM_BIND_MAX || !wm_shell_active.exec_commands[index][0]) {
+        notify("No command for exec binding %u", index);
+        return;
+    }
+    launch_exec_command(wm_shell_active.exec_commands[index]);
+}
+
 static void refresh_tasks(void)
 {
     int n = 0;
@@ -489,6 +1229,8 @@ static void refresh_tasks(void)
     if (ntasks > 0) {
         active_ws = (int)((tasks[0].state >> K_WIN_STATE_ACTIVE_WS_SHIFT) &
                           K_WIN_STATE_WS_MASK);
+        active_formation = (int)((tasks[0].state >> K_WIN_STATE_FORM_SHIFT) &
+                                 K_WIN_STATE_FORM_MASK);
     }
 }
 
@@ -672,6 +1414,586 @@ static void sample_telemetry(void)
     ram_hist[SPARK_SAMPLES - 1] = ram_pct;
 }
 
+static int desktop_theme_preset(const char *name)
+{
+    if (!strcmp(name, "avionics") || !strcmp(name, "dark"))
+        return GUI_THEME_AVIONICS_DARK;
+    if (!strcmp(name, "daylight") || !strcmp(name, "light"))
+        return GUI_THEME_DAYLIGHT;
+    if (!strcmp(name, "amber"))
+        return GUI_THEME_AMBER;
+    if (!strcmp(name, "borealis"))
+        return GUI_THEME_BOREALIS;
+    return -1;
+}
+
+static int desktop_set_theme(const char *name)
+{
+    gui_settings settings;
+    int preset = desktop_theme_preset(name);
+
+    if (preset < 0)
+        return -1;
+    gui_settings_get(&settings);
+    settings.preset = preset;
+    settings.light = preset == GUI_THEME_DAYLIGHT;
+    if (preset == GUI_THEME_AMBER)
+        settings.accent = 4;
+    else if (preset == GUI_THEME_BOREALIS)
+        settings.accent = 2;
+    else
+        settings.accent = 0;
+    if (gui_settings_save(&settings) < 0)
+        return -1;
+    (void)gui_theme_sync_wm();
+    return 0;
+}
+
+static void desktop_launch_name(const char *name)
+{
+    char path[96];
+    int index;
+
+    if (!name || !*name)
+        return;
+    if (name[0] == '/')
+        index = app_index(name);
+    else {
+        snprintf(path, sizeof(path), "/bin/%s", name);
+        index = app_index(path);
+    }
+    if (index >= 0)
+        launch_app(index);
+    else
+        notify("No installed app named %s", name);
+}
+
+static int find_task_window(uint32_t wid, struct k_winsummary *out)
+{
+    int i;
+
+    for (i = 0; i < MAX_TASKS; i++) {
+        if (gui_window_list(i, out) != 0)
+            break;
+        if (out->wid == wid)
+            return 0;
+    }
+    return -1;
+}
+
+static void process_name_for_pid(int pid, char out[32])
+{
+    struct k_psinfo ps;
+    int i;
+
+    out[0] = '\0';
+    for (i = 0; psinfo(i, &ps) == 0; i++) {
+        if (ps.pid == pid) {
+            strncpy(out, ps.name, 31);
+            out[31] = '\0';
+            return;
+        }
+    }
+}
+
+static int another_window_focused(uint32_t wid)
+{
+    struct k_winsummary other;
+    int i;
+
+    for (i = 0; i < MAX_TASKS; i++) {
+        if (gui_window_list(i, &other) != 0)
+            break;
+        if (other.wid != wid && (other.state & K_WIN_STATE_FOCUSED))
+            return 1;
+    }
+    return 0;
+}
+
+/* Window rules are shell policy. The compositor intentionally leaves focus
+ * selection to the desktop when one owns this uid (see wm_sys_create), so
+ * evaluation here is complete before the first focus decision is made. */
+static void apply_window_rules(uint32_t wid, int pid, const char *pulse_title)
+{
+    struct k_winsummary summary;
+    struct wm_rule_effects effects;
+    char process[32], title[64];
+    const char *base;
+    unsigned ws;
+    uint32_t i;
+
+    memset(&summary, 0, sizeof(summary));
+    if (find_task_window(wid, &summary) == 0) {
+        strncpy(title, summary.title, sizeof(title) - 1);
+        ws = (summary.state >> K_WIN_STATE_WS_SHIFT) & K_WIN_STATE_WS_MASK;
+    } else {
+        strncpy(title, pulse_title ? pulse_title : "", sizeof(title) - 1);
+        ws = (unsigned)active_ws;
+    }
+    title[sizeof(title) - 1] = '\0';
+    process_name_for_pid(pid, process);
+    base = strrchr(process, '/');
+    base = base ? base + 1 : process;
+
+    memset(&effects, 0, sizeof(effects));
+    for (i = 0; i < wm_shell_active.rule_count; i++) {
+        const struct wm_rule *rule = &wm_shell_active.rules[i];
+
+        if (wm_rule_matcher_match(&rule->match, base, title))
+            wm_rule_effects_apply(&effects, rule);
+    }
+
+    /* Apply the accumulated result in a fixed order rather than simulating
+     * a series of user commands. In particular centering always uses the
+     * final size, and formation changes always target the final workspace. */
+    if (effects.have_workspace) {
+        if (win_ctl(wid, K_WIN_CTL_MOVE_WS |
+                    ((int)effects.workspace << 8)) == 0)
+            ws = effects.workspace;
+    }
+    if (effects.have_formation)
+        win_ctl(ws, K_WIN_CTL_SET_FORMATION | ((int)effects.formation << 8));
+    if ((effects.floating || effects.center) &&
+        !(summary.state & K_WIN_STATE_FLOATING))
+        win_ctl(wid, K_WIN_CTL_TOGGLE_FLOAT);
+    if (effects.have_size) {
+        uint32_t action = K_WIN_CTL_SIZE_ACTION(effects.width, effects.height);
+        win_ctl(wid, (int)action);
+    }
+    if (effects.center)
+        win_ctl(wid, K_WIN_CTL_CENTER);
+
+    /* i3's no_focus first-window exception is important here: focus is a
+     * scarce keyboard resource in this compositor, so a negative rule must
+     * not leave the very first client with no keyboard owner at all. */
+    if ((int)ws == active_ws &&
+        (!effects.nofocus || !another_window_focused(wid)))
+        win_ctl(wid, K_WIN_CTL_FOCUS);
+}
+
+static void format_rule_matcher(const struct wm_rule_matcher *match,
+                                char out[64])
+{
+    const char *neg = match->negated ? "!" : "";
+
+    if (match->target == WM_RULE_TARGET_TITLE)
+        snprintf(out, 64, "title:%s%s", neg, match->pattern);
+    else if (match->negated)
+        snprintf(out, 64, "app:!%s", match->pattern);
+    else
+        snprintf(out, 64, "%s", match->pattern);
+}
+
+static void format_window_rules(char *out, size_t cap)
+{
+    size_t used = 0;
+    uint32_t i;
+
+    if (!cap)
+        return;
+    out[0] = '\0';
+    if (!wm_shell_active.rule_count) {
+        snprintf(out, cap, "none\n");
+        return;
+    }
+    for (i = 0; i < wm_shell_active.rule_count; i++) {
+        const struct wm_rule *rule = &wm_shell_active.rules[i];
+        char matcher[64];
+        char line[160];
+        int n;
+
+        format_rule_matcher(&rule->match, matcher);
+        if (rule->type == WM_RULE_FLOAT)
+            n = snprintf(line, sizeof(line), "float, %s\n", matcher);
+        else if (rule->type == WM_RULE_WORKSPACE)
+            n = snprintf(line, sizeof(line), "workspace %u, %s\n",
+                         (unsigned)rule->workspace + 1, matcher);
+        else if (rule->type == WM_RULE_FORMATION)
+            n = snprintf(line, sizeof(line), "formation %s, %s\n",
+                         formation_display_name(rule->formation), matcher);
+        else if (rule->type == WM_RULE_SIZE)
+            n = snprintf(line, sizeof(line), "size %ux%u, %s\n",
+                         (unsigned)rule->width, (unsigned)rule->height,
+                         matcher);
+        else if (rule->type == WM_RULE_CENTER)
+            n = snprintf(line, sizeof(line), "center, %s\n", matcher);
+        else if (rule->type == WM_RULE_NOFOCUS)
+            n = snprintf(line, sizeof(line), "nofocus, %s\n", matcher);
+        else
+            continue;
+        if (n < 0 || used + (size_t)n >= cap)
+            break;
+        memcpy(out + used, line, (size_t)n);
+        used += (size_t)n;
+        out[used] = '\0';
+    }
+}
+
+/* --------------------------------------------------------- Talon DnD shell */
+
+static const char *dnd_type_name(uint32_t type)
+{
+    switch (type) {
+    case K_PARCEL_TEXT:   return "text";
+    case K_PARCEL_PATH:   return "path";
+    case K_PARCEL_URL:    return "url";
+    case K_PARCEL_COLOR:  return "color";
+    case K_PARCEL_NUMBER: return "number";
+    case K_PARCEL_KREC:   return "krec";
+    case K_PARCEL_IMAGE:  return "image";
+    default:              return "parcel";
+    }
+}
+
+static void dnd_reset(void)
+{
+    if (dnd_chip) {
+        gui_close(dnd_chip);
+        dnd_chip = 0;
+    }
+    dnd_active = 0;
+    dnd_end_pending = 0;
+    dnd_saw_down = 0;
+    dnd_parcel = 0;
+    dnd_ptype = K_PARCEL_NONE;
+    dnd_source_pid = 0;
+    dnd_hover_valid = 0;
+    dnd_hover_accepting = 0;
+    dnd_hover_wid = 0;
+    dnd_next_probe = 0;
+}
+
+static void dnd_chip_paint(void)
+{
+    char type_line[32];
+    uint32_t edge;
+
+    if (!dnd_chip)
+        return;
+    edge = dnd_hover_accepting ? GUI_OK : GUI_ACCENT;
+    gui_clear(dnd_chip, GUI_PANEL);
+    gui_fill_round_rect(dnd_chip, gui_mkrc(0, 0, dnd_chip->w, dnd_chip->h),
+                        7, gui_mix(GUI_SURFACE_ALT, GUI_ACCENT, 18));
+    gui_stroke_round_rect(dnd_chip, gui_mkrc(0, 0, dnd_chip->w, dnd_chip->h),
+                          7, 1, edge);
+    snprintf(type_line, sizeof(type_line), "Talon %s",
+             dnd_type_name(dnd_ptype));
+    gui_draw_text_aa(dnd_chip, 10, 6, type_line, FONT_SMALL, FONT_BOLD,
+                     FONT_ROMAN, edge, GUI_TRANSPARENT);
+    gui_push_clip_xy(dnd_chip, 8, 20, dnd_chip->w - 16, 18);
+    gui_text(dnd_chip, 10, 22,
+             dnd_preview[0] ? dnd_preview : dnd_label,
+             GUI_TEXT, GUI_TRANSPARENT);
+    gui_pop_clip(dnd_chip);
+    gui_flush(dnd_chip);
+}
+
+static void dnd_position_chip(int x, int y)
+{
+    int nx, ny;
+
+    if (!dnd_chip)
+        return;
+    nx = x + 14;
+    ny = y + 18;
+    if (nx + dnd_chip->w > screen_w - 2)
+        nx = x - dnd_chip->w - 10;
+    if (ny + dnd_chip->h > screen_h - 2)
+        ny = y - dnd_chip->h - 10;
+    if (nx < 2)
+        nx = 2;
+    if (ny < 2)
+        ny = 2;
+    gui_move(dnd_chip, nx, ny);
+}
+
+static int dnd_load_parcel(uint32_t parcel, uint32_t claimed_type)
+{
+    struct k_parcel_info info;
+    char raw[40];
+    long got;
+    int o = 0;
+
+    if (parcel_get(parcel, &info, 0, 0) < 0 || info.size == 0 ||
+        info.type != claimed_type)
+        return -1;
+    info.label[sizeof(info.label) - 1] = '\0';
+    dnd_ptype = info.type;
+    snprintf(dnd_label, sizeof(dnd_label), "%s",
+             info.label[0] ? info.label : dnd_type_name(info.type));
+    dnd_preview[0] = '\0';
+    got = parcel_get(info.id, 0, raw, sizeof(raw) - 1);
+    if (got > 0) {
+        long k;
+        raw[got] = '\0';
+        for (k = 0; k < got && o < (int)sizeof(dnd_preview) - 1; k++) {
+            unsigned char ch = (unsigned char)raw[k];
+            if (ch == '\n' || ch == '\r' || ch == '\t')
+                dnd_preview[o++] = ' ';
+            else if (ch >= 0x20 && ch <= 0x7e)
+                dnd_preview[o++] = (char)ch;
+        }
+        dnd_preview[o] = '\0';
+    }
+    return 0;
+}
+
+static void dnd_begin(uint32_t parcel, uint32_t ptype, int sender_pid)
+{
+    struct k_mouse m;
+    int lw, pw, w;
+
+    dnd_reset();
+    if (ptype == K_PARCEL_NONE || ptype > K_PARCEL_IMAGE ||
+        dnd_load_parcel(parcel, ptype) != 0)
+        return;
+
+    dnd_active = 1;
+    dnd_parcel = parcel;
+    dnd_source_pid = sender_pid;
+    dnd_started = uptime_ms();
+    memset(&m, 0, sizeof(m));
+    if (gui_mouse(&m) == 0)
+        dnd_saw_down = (m.buttons & K_MOUSE_LEFT) != 0;
+
+    lw = gui_measure_text_aa(dnd_label, FONT_SMALL, FONT_BOLD,
+                             FONT_ROMAN, 0);
+    pw = gui_measure_text_aa(dnd_preview, FONT_SMALL, FONT_REGULAR,
+                             FONT_ROMAN, 0);
+    w = (lw > pw ? lw : pw) + 44;
+    if (w < 112)
+        w = 112;
+    if (w > 236)
+        w = 236;
+    dnd_chip = gui_open("Talon Drag", 0, 0, w, 42,
+                        K_WIN_NODECOR | K_WIN_OVERLAY);
+    if (dnd_chip) {
+        dnd_chip_paint();
+        dnd_position_chip((int)m.x, (int)m.y);
+    }
+    dnd_next_probe = 0;
+}
+
+static int dnd_target_at(int x, int y, struct k_winsummary *out)
+{
+    int i;
+
+    for (i = 0; i < ntasks; i++) {
+        const struct k_winsummary *t = &tasks[i];
+        int ws = (int)((t->state >> K_WIN_STATE_WS_SHIFT) &
+                       K_WIN_STATE_WS_MASK);
+        int aws = (int)((t->state >> K_WIN_STATE_ACTIVE_WS_SHIFT) &
+                        K_WIN_STATE_WS_MASK);
+        int pinned = (t->state & K_WIN_STATE_PINNED) != 0;
+
+        if ((t->state & K_WIN_STATE_MINIMIZED) ||
+            (!pinned && ws != aws) ||
+            ((t->state & K_WIN_STATE_SCRATCHPAD) &&
+             !(t->state & K_WIN_STATE_SCRATCHPAD_SHOWN)))
+            continue;
+        if (x >= t->x && x < t->x + (int)t->width &&
+            y >= t->y && y < t->y + (int)t->height) {
+            if (out)
+                *out = *t;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int dnd_service_available(int pid)
+{
+    struct k_slip_port_info info;
+    char name[K_SLIP_NAME_MAX];
+    int i;
+
+    if (gui_dnd_service_name(name, sizeof(name), pid) != 0)
+        return 0;
+    for (i = 0; i < K_SLIP_MAX_PORTS; i++) {
+        if (slip_list(i, &info) != 0)
+            break;
+        info.name[sizeof(info.name) - 1] = '\0';
+        if (!strcmp(info.name, name))
+            return info.owner_pid == pid;
+    }
+    return 0;
+}
+
+static void dnd_probe_target(int x, int y)
+{
+    struct k_winsummary target;
+    int valid, accepting = 0;
+    uint32_t wid = 0;
+
+    refresh_tasks();
+    valid = dnd_target_at(x, y, &target);
+    if (valid) {
+        wid = target.wid;
+        accepting = dnd_service_available(target.pid);
+    }
+    if (valid != dnd_hover_valid || accepting != dnd_hover_accepting ||
+        wid != dnd_hover_wid) {
+        dnd_hover_valid = valid;
+        dnd_hover_accepting = accepting;
+        dnd_hover_wid = wid;
+        dnd_chip_paint();
+    }
+}
+
+static void dnd_complete(int x, int y)
+{
+    struct k_winsummary target;
+    char service[K_SLIP_NAME_MAX];
+    char payload[128];
+    int h, sent = 0;
+
+    refresh_tasks();
+    if (dnd_target_at(x, y, &target) &&
+        gui_dnd_service_name(service, sizeof(service), target.pid) == 0 &&
+        dnd_service_available(target.pid) &&
+        gui_dnd_pack_drop(payload, sizeof(payload), dnd_parcel, target.wid,
+                          x - target.x, y - target.y) == 0) {
+        h = slip_connect(service);
+        if (h >= 0) {
+            sent = slip_send(h, K_SLIP_KREC, GUI_DND_VERB_DROP,
+                             payload, (uint32_t)strlen(payload)) >= 0;
+            (void)slip_close(h);
+        }
+    }
+    if (sent) {
+        target.title[sizeof(target.title) - 1] = '\0';
+        notify("Dropped %s into %s", dnd_type_name(dnd_ptype), target.title);
+    }
+    dnd_reset();
+}
+
+static void poll_dnd(void)
+{
+    struct k_mouse m;
+    unsigned long now;
+
+    if (!dnd_active)
+        return;
+    now = uptime_ms();
+    memset(&m, 0, sizeof(m));
+    if (gui_mouse(&m) != 0 || !m.present) {
+        if (now - dnd_started > 3000)
+            dnd_reset();
+        return;
+    }
+
+    if (m.buttons & K_MOUSE_LEFT)
+        dnd_saw_down = 1;
+    dnd_position_chip((int)m.x, (int)m.y);
+    if (now >= dnd_next_probe) {
+        dnd_next_probe = now + 70;
+        dnd_probe_target((int)m.x, (int)m.y);
+    }
+
+    if (dnd_end_pending && !(m.buttons & K_MOUSE_LEFT)) {
+        if (dnd_saw_down)
+            dnd_complete((int)m.x, (int)m.y);
+        else
+            dnd_reset();
+        return;
+    }
+    if (now - dnd_started > 30000)
+        dnd_reset();
+}
+
+static void poll_desktop_service(void)
+{
+    char buf[K_SLIP_MAX_PAYLOAD + 1];
+    struct k_slip_msg meta;
+
+    if (desktop_slip < 0)
+        return;
+    for (;;) {
+        long n = slip_recv(desktop_slip, buf, K_SLIP_MAX_PAYLOAD, 0, &meta);
+        /* slip_recv() uses -2 for a nonblocking empty queue. Zero is a
+         * valid zero-length message and must still be consumed; treating it
+         * as empty leaves that message permanently at the head of the queue. */
+        if (n < 0)
+            break;
+        buf[n] = '\0';
+        if (!strcmp(meta.verb, "notify")) {
+            notify("%s", buf);
+        } else if (!strcmp(meta.verb, "reload")) {
+            int rc = reload_wm_config(0);
+            if (meta.reply_handle) {
+                char reply[256];
+                int len = snprintf(reply, sizeof(reply), "%s count=%u rules=%u error=%s",
+                                   rc == 0 ? "ok" : "error",
+                                   wm_shell_scratch.binds.count,
+                                   wm_shell_scratch.rule_count,
+                                   wm_reload_error);
+                slip_send((int)meta.reply_handle, K_SLIP_REPLY, "ok", reply,
+                          (uint32_t)len);
+            }
+        } else if (!strcmp(meta.verb, "theme")) {
+            if (desktop_set_theme(buf) == 0)
+                notify("Theme: %s", buf);
+            else
+                notify("Unknown theme %s", buf);
+        } else if (!strcmp(meta.verb, "form")) {
+            unsigned mode;
+            int action;
+            if (!strcmp(buf, "cycle")) {
+                action = K_WIN_CTL_CYCLE_FORMATION;
+            } else {
+                mode = formation_from_name(buf);
+                if (strcmp(buf, "free") && mode == K_WM_FORM_FREE &&
+                    strcmp(buf, "wingman") && strcmp(buf, "grid") &&
+                    strcmp(buf, "deck") && strcmp(buf, "bsp") &&
+                    strcmp(buf, "monocle")) {
+                    notify("Unknown formation %s", buf);
+                    continue;
+                }
+                action = K_WIN_CTL_SET_FORMATION | ((int)mode << 8);
+            }
+            win_ctl((uint32_t)active_ws, action);
+        } else if (!strcmp(meta.verb, "launch")) {
+            desktop_launch_name(buf);
+        } else if (!strcmp(meta.verb, "status")) {
+            char reply[128];
+            if (meta.reply_handle) {
+                snprintf(reply, sizeof(reply),
+                         "ws:%d form:%d wins:%d cpu:%d%% ram:%d%%",
+                         active_ws + 1, active_formation, ntasks,
+                         last_cpu_pct, last_ram_pct);
+                slip_send((int)meta.reply_handle, K_SLIP_REPLY, "ok", reply,
+                          (uint32_t)strlen(reply));
+            }
+        } else if (!strcmp(meta.verb, GUI_DND_VERB_BEGIN)) {
+            uint32_t parcel, ptype;
+            if (meta.kind == K_SLIP_KREC &&
+                gui_dnd_parse_begin(buf, &parcel, &ptype) == 0)
+                dnd_begin(parcel, ptype, meta.sender_pid);
+        } else if (!strcmp(meta.verb, GUI_DND_VERB_END)) {
+            uint32_t parcel, ptype;
+            if (dnd_active && meta.kind == K_SLIP_KREC &&
+                meta.sender_pid == dnd_source_pid &&
+                gui_dnd_parse_begin(buf, &parcel, &ptype) == 0 &&
+                parcel == dnd_parcel && ptype == dnd_ptype)
+                dnd_end_pending = 1;
+        } else if (!strcmp(meta.verb, GUI_DND_VERB_CANCEL)) {
+            uint32_t parcel, ptype;
+            if (dnd_active && meta.kind == K_SLIP_KREC &&
+                meta.sender_pid == dnd_source_pid &&
+                gui_dnd_parse_begin(buf, &parcel, &ptype) == 0 &&
+                parcel == dnd_parcel && ptype == dnd_ptype)
+                dnd_reset();
+        } else if (!strcmp(meta.verb, "rules")) {
+            char reply[K_SLIP_MAX_PAYLOAD];
+            if (meta.reply_handle) {
+                format_window_rules(reply, sizeof(reply));
+                slip_send((int)meta.reply_handle, K_SLIP_REPLY, "ok", reply,
+                          (uint32_t)strlen(reply));
+            }
+        }
+    }
+}
+
 static void init_pulses(void)
 {
     struct k_pulse_query q;
@@ -734,8 +2056,16 @@ static void poll_pulses(gui_settings *settings, int *wallpaper_dirty,
             }
             if (pulses[i].topic & K_TOPIC_WIN) {
                 got_win = 1;
+                if (pulses[i].kind == K_PULSE_WIN_OPEN)
+                    apply_window_rules(pulses[i].arg0, (int)pulses[i].arg1,
+                                       pulses[i].tag);
                 if (pulses[i].kind == K_PULSE_WIN_WS)
                     active_ws = (int)(pulses[i].arg0 & K_WIN_STATE_WS_MASK);
+                if (pulses[i].kind == K_PULSE_WIN_FORM &&
+                    (int)(pulses[i].arg0 & K_WIN_STATE_WS_MASK) == active_ws)
+                    active_formation = (int)(pulses[i].arg1 & K_WIN_STATE_FORM_MASK);
+                if (pulses[i].kind == K_PULSE_WM_CONFIG)
+                    wm_config_get(&shell_wm_cfg);
             }
             if (pulses[i].topic & K_TOPIC_PROC)
                 got_proc = 1;
@@ -1145,7 +2475,7 @@ static void text_scaled(gui_window *win, int x, int y, const char *s,
 
 static gui_rc shortcut_rc(int index)
 {
-    return gui_mkrc(30, TOP_H + 34 + index * 86, 188, 70);
+    return gui_mkrc(30, shell_top_h() + 34 + index * 86, 188, 70);
 }
 
 static void paint_shortcut(gui_window *win, int index, const char *path,
@@ -1246,16 +2576,19 @@ static void paint_topbar(gui_window *win, gui_ui *ui)
 {
     char clock_s[32], talon_lbl[24], cpu_s[16], ram_s[16];
     int compact_bar = win->w < 920;
+    int small_h = shell_small_h();
+    int small_w = shell_small_w();
+    int body_h = gui_ui_font_h();
     int x = 8;
     int clock_w, net_w, spark_w, talon_w, right_x;
     gui_rc clock_rc, net_rc, spark_rc;
     int ws_tasks[MAX_TASKS], n_ws_tasks = 0;
 
-    gui_rect(win, 0, 0, win->w, TOP_H, gui_mix(GUI_PANEL, GUI_BLACK, 26));
-    gui_rect(win, 0, TOP_H - 1, win->w, 1, GUI_EDGE);
+    gui_rect(win, 0, 0, win->w, shell_top_h(), gui_mix(GUI_PANEL, GUI_BLACK, 26));
+    gui_rect(win, 0, shell_top_h() - 1, win->w, 1, GUI_EDGE);
 
     /* 1. [Perch] Apps button + Super badge */
-    perch_btn_rc = gui_mkrc(x, 4, compact_bar ? 84 : 104, TOP_H - 8);
+    perch_btn_rc = gui_mkrc(x, 4, compact_bar ? 84 : 104, shell_top_h() - 8);
     {
         int hov = gui_hit(perch_btn_rc, ui->mx, ui->my);
         int act = popup_kind == POP_LAUNCHER;
@@ -1268,16 +2601,18 @@ static void paint_topbar(gui_window *win, gui_ui *ui)
         gui_stroke_round_rect(win, perch_btn_rc, 7, 1, bd);
         gui_icon(win, perch_btn_rc.x + 7, perch_btn_rc.y + 5, 16,
                  GUI_ICON_APPS, act ? GUI_WHITE : GUI_ACCENT);
-        gui_draw_text_aa(win, perch_btn_rc.x + 26, perch_btn_rc.y + 6,
+        gui_draw_text_aa(win, perch_btn_rc.x + 26,
+                         shell_text_center_y(perch_btn_rc.y, perch_btn_rc.h, small_h),
                          "Perch", FONT_SMALL, FONT_BOLD, FONT_ROMAN,
                          act ? GUI_WHITE : GUI_TEXT, GUI_TRANSPARENT);
         if (!compact_bar) {
             gui_rc sup = gui_mkrc(perch_btn_rc.x + perch_btn_rc.w - 34,
-                                  perch_btn_rc.y + 4, 28, 18);
+                                  perch_btn_rc.y + 4, 28, small_h + 6);
             gui_draw_pill(win, sup,
                           act ? gui_mix(GUI_ACCENT, GUI_BLACK, 80) : GUI_SUNKEN,
                           (long)(act ? GUI_WHITE : GUI_EDGE));
-            gui_draw_text_aa(win, sup.x + 5, sup.y + 3, "Sup",
+            gui_draw_text_aa(win, sup.x + 5,
+                             shell_text_center_y(sup.y, sup.h, small_h), "Sup",
                              FONT_SMALL, FONT_REGULAR, FONT_ROMAN,
                              act ? GUI_WHITE : GUI_TEXT_DIM, GUI_TRANSPARENT);
         }
@@ -1295,13 +2630,13 @@ static void paint_topbar(gui_window *win, gui_ui *ui)
         int ws_w = compact_bar ? 28 : 32;
         int ws_strip_w = K_WM_MAX_WORKSPACES * ws_w +
                          (K_WM_MAX_WORKSPACES - 1) * 3 + 6;
-        gui_rc strip = gui_mkrc(x, 3, ws_strip_w, TOP_H - 6);
+        gui_rc strip = gui_mkrc(x, 3, ws_strip_w, shell_top_h() - 6);
 
         gui_fill_round_rect(win, strip, 8, GUI_SUNKEN);
         gui_stroke_round_rect(win, strip, 8, 1, GUI_BORDER);
 
         for (int ws = 0; ws < K_WM_MAX_WORKSPACES; ws++) {
-            gui_rc wr = gui_mkrc(x + 3 + ws * (ws_w + 3), 5, ws_w, TOP_H - 10);
+            gui_rc wr = gui_mkrc(x + 3 + ws * (ws_w + 3), 5, ws_w, shell_top_h() - 10);
             int is_act = (ws == active_ws);
             int hov = gui_hit(wr, ui->mx, ui->my);
             int win_cnt = 0;
@@ -1325,7 +2660,8 @@ static void paint_topbar(gui_window *win, gui_ui *ui)
 
             num[0] = (char)('1' + ws);
             num[1] = '\0';
-            gui_draw_text_aa(win, wr.x + (wr.w - 6) / 2, wr.y + 3, num,
+            gui_draw_text_aa(win, wr.x + (wr.w - small_w) / 2,
+                             shell_text_center_y(wr.y, wr.h - 4, small_h), num,
                              FONT_SMALL, is_act ? FONT_BOLD : FONT_REGULAR,
                              FONT_ROMAN,
                              is_act ? GUI_WHITE
@@ -1352,28 +2688,62 @@ static void paint_topbar(gui_window *win, gui_ui *ui)
         x += ws_strip_w + 8;
     }
 
-    /* 3. Right telemetry cluster */
-    mission_btn_rc = gui_mkrc(x, 4, 86, TOP_H - 8);
+    /* 3. Flight formation selector */
+    {
+        static const char *const form_names[] = { "FREE", "WING", "GRID", "DECK", "BSP", "MONO" };
+        static const char *const form_toasts[] = {
+            "Formation: Free Flight", "Formation: Wingman Split",
+            "Formation: Grid Patrol", "Formation: Deck Stack",
+            "Formation: BSP Canopy", "Formation: Monocle Focus"
+        };
+        unsigned mode = (unsigned)active_formation & K_WIN_STATE_FORM_MASK;
+        gui_rc fr = gui_mkrc(x, 4, compact_bar ? 52 : 64, shell_top_h() - 8);
+        int hov = gui_hit(fr, ui->mx, ui->my);
+
+        gui_fill_round_rect(win, fr, 7, mode ? GUI_ACCENT_DARK : GUI_SUNKEN);
+        gui_stroke_round_rect(win, fr, 7, 1,
+                              hov || mode ? GUI_ACCENT : GUI_BORDER);
+        gui_draw_text_aa(win, fr.x + (fr.w - gui_measure_text_aa(form_names[mode], FONT_SMALL,
+                         FONT_REGULAR, FONT_ROMAN, 0)) / 2,
+                         shell_text_center_y(fr.y, fr.h, small_h),
+                         form_names[mode], FONT_SMALL,
+                         mode ? FONT_BOLD : FONT_REGULAR, FONT_ROMAN,
+                         mode ? GUI_WHITE : GUI_TEXT_DIM, GUI_TRANSPARENT);
+        if (clicked(ui, fr) &&
+            win_ctl((uint32_t)active_ws, K_WIN_CTL_CYCLE_FORMATION) == 0) {
+            active_formation = (active_formation + 1) % (int)K_WM_FORM_COUNT;
+            notify("%s", form_toasts[active_formation & K_WIN_STATE_FORM_MASK]);
+            refresh_tasks();
+        }
+        x += fr.w + 8;
+    }
+
+    /* 4. Right telemetry cluster */
+    mission_btn_rc = gui_mkrc(x, 4,
+        gui_measure_text_aa("Missions", FONT_BODY, FONT_REGULAR, FONT_ROMAN, 0) + 24,
+        shell_top_h() - 8);
     if (gui_button_ex(win, mission_btn_rc, "Missions", ui, 1, mission_hud != NULL))
         mission_hidden = !mission_hidden;
-    x += 94;
+    x += mission_btn_rc.w + 8;
     clock_text(clock_s, sizeof(clock_s), win->w >= 1160);
-    clock_w = gui_text_w(clock_s) + 18;
-    net_w = compact_bar ? 46 : 54;
+    clock_w = gui_measure_text_aa(clock_s, FONT_BODY, FONT_REGULAR,
+                                  FONT_ROMAN, 0) + 18;
+    net_w = 30 + gui_measure_text_aa(net_online ? "NET" : "OFF", FONT_SMALL,
+                                 FONT_BOLD, FONT_ROMAN, 0);
     spark_w = compact_bar ? 104 : 124;
     talon_w = compact_bar ? 96 : 134;
 
     right_x = win->w - 8 - clock_w;
-    clock_rc = gui_mkrc(right_x, 4, clock_w, TOP_H - 8);
+    clock_rc = gui_mkrc(right_x, 4, clock_w, shell_top_h() - 8);
 
     right_x -= (4 + net_w);
-    net_rc = gui_mkrc(right_x, 4, net_w, TOP_H - 8);
+    net_rc = gui_mkrc(right_x, 4, net_w, shell_top_h() - 8);
 
     right_x -= (4 + spark_w);
-    spark_rc = gui_mkrc(right_x, 4, spark_w, TOP_H - 8);
+    spark_rc = gui_mkrc(right_x, 4, spark_w, shell_top_h() - 8);
 
     right_x -= (4 + talon_w);
-    talon_btn_rc = gui_mkrc(right_x, 4, talon_w, TOP_H - 8);
+    talon_btn_rc = gui_mkrc(right_x, 4, talon_w, shell_top_h() - 8);
 
     /* Clock pill */
     {
@@ -1382,8 +2752,10 @@ static void paint_topbar(gui_window *win, gui_ui *ui)
                             hov ? GUI_PANEL_HI : GUI_SUNKEN);
         gui_stroke_round_rect(win, clock_rc, 7, 1,
                               hov ? GUI_EDGE : GUI_BORDER);
-        gui_text(win, clock_rc.x + 9, clock_rc.y + 5, clock_s, GUI_TEXT,
-                 GUI_TRANSPARENT);
+        gui_draw_text_aa(win, clock_rc.x + 9,
+                         shell_text_center_y(clock_rc.y, clock_rc.h, body_h),
+                         clock_s, FONT_BODY, FONT_REGULAR, FONT_ROMAN,
+                         GUI_TEXT, GUI_TRANSPARENT);
         if (clicked(ui, clock_rc)) {
             if (popup_kind == POP_QUICK)
                 close_popup();
@@ -1402,7 +2774,8 @@ static void paint_topbar(gui_window *win, gui_ui *ui)
                               net_online ? gui_mix(GUI_OK, GUI_BORDER, 140)
                                          : GUI_BORDER);
         gui_icon(win, net_rc.x + 6, net_rc.y + 5, 16, GUI_ICON_NETWORK, nc);
-        gui_draw_text_aa(win, net_rc.x + 24, net_rc.y + 7,
+        gui_draw_text_aa(win, net_rc.x + 24,
+                         shell_text_center_y(net_rc.y, net_rc.h, small_h),
                          net_online ? "NET" : "OFF",
                          FONT_SMALL, FONT_BOLD, FONT_ROMAN,
                          net_online ? GUI_OK : GUI_TEXT_DIM,
@@ -1543,7 +2916,7 @@ static void paint_topbar(gui_window *win, gui_ui *ui)
                 int focused = (t->state & K_WIN_STATE_FOCUSED) != 0;
                 int minimized = (t->state & K_WIN_STATE_MINIMIZED) != 0;
                 int pinned = (t->state & K_WIN_STATE_PINNED) != 0;
-                gui_rc pr = gui_mkrc(mid_x, 4, pill_w - 4, TOP_H - 8);
+                gui_rc pr = gui_mkrc(mid_x, 4, pill_w - 4, shell_top_h() - 8);
                 int show_pin = pr.w >= 96;
                 int show_close = pr.w >= 76;
                 gui_rc close_rc = show_close
@@ -1643,7 +3016,7 @@ static void paint_dock(gui_window *win, gui_ui *ui,
 {
     int bar_h = dock_h(settings);
     int y = win->h - bar_h;
-    int item_h = settings->compact ? 36 : 44;
+    int item_h = shell_dock_item_h(settings->compact);
     int item_y = y + (bar_h - item_h) / 2;
     int x = 14;
     int status_w = 194;
@@ -1780,7 +3153,7 @@ static void paint_toast(gui_window *win)
     w = gui_text_w(toast) + 58;
     if (w > 640)
         w = 640;
-    r = gui_mkrc(win->w - w - 18, TOP_H + 14, w, 50);
+    r = gui_mkrc(win->w - w - 18, shell_top_h() + 14, w, 50);
     gui_shadow(win, r, 10, gui_mix(GUI_BORDER, GUI_DESK_BOTTOM, 80));
     gui_round_rect(win, r, 10, GUI_PANEL);
     gui_round_frame(win, r, 10, GUI_ACCENT);
@@ -1796,7 +3169,8 @@ static void paint_shell(gui_window *win, gui_ui *ui,
                         const gui_settings *settings)
 {
     paint_topbar(win, ui);
-    paint_dock(win, ui, settings);
+    if (!shell_wm_cfg.hide_dock)
+        paint_dock(win, ui, settings);
     paint_toast(win);
 }
 
@@ -1833,27 +3207,27 @@ static void open_popup(enum popup_kind kind, int sw, int sh,
         refresh_app_availability();
         refresh_tasks();
         w = sw - 28 < LAUNCH_W ? sw - 28 : LAUNCH_W;
-        h = sh - TOP_H - dh - 20 < LAUNCH_H ? sh - TOP_H - dh - 20 : LAUNCH_H;
+        h = sh - shell_top_h() - dh - 20 < LAUNCH_H ? sh - shell_top_h() - dh - 20 : LAUNCH_H;
         x = 10;
-        y = TOP_H + 6;
+        y = shell_top_h() + 6;
         title = "Kestrel Perch";
     } else if (kind == POP_TALON) {
         refresh_talon();
         w = sw - 28 < TALON_W ? sw - 28 : TALON_W;
-        h = sh - TOP_H - dh - 20 < TALON_H ? sh - TOP_H - dh - 20 : TALON_H;
+        h = sh - shell_top_h() - dh - 20 < TALON_H ? sh - shell_top_h() - dh - 20 : TALON_H;
         x = sw - w - 10;
-        y = TOP_H + 6;
+        y = shell_top_h() + 6;
         title = "Talon Visual Shelf";
     } else if (kind == POP_HANGAR) {
         refresh_hangar();
         w = sw - 28 < HANGAR_W ? sw - 28 : HANGAR_W;
-        h = sh - TOP_H - dh - 20 < HANGAR_H ? sh - TOP_H - dh - 20 : HANGAR_H;
+        h = sh - shell_top_h() - dh - 20 < HANGAR_H ? sh - shell_top_h() - dh - 20 : HANGAR_H;
         x = (sw - w) / 2;
         y = sh - dh - h - 8;
         title = "Hangar";
     } else {
         w = sw - 28 < QUICK_W ? sw - 28 : QUICK_W;
-        h = sh - TOP_H - dh - 20 < QUICK_H ? sh - TOP_H - dh - 20 : QUICK_H;
+        h = sh - shell_top_h() - dh - 20 < QUICK_H ? sh - shell_top_h() - dh - 20 : QUICK_H;
         x = sw - w - 10;
         y = sh - dh - h - 8;
         title = "Quick settings";
@@ -1892,6 +3266,112 @@ static void copy_eval_to_talon(const struct perch_eval *ev)
     } else {
         notify("Failed to copy to Talon");
     }
+}
+
+static int perch_is_url(const char *q)
+{
+    return !strncmp(q, "http://", 7) || !strncmp(q, "https://", 8) ||
+           !strncmp(q, "kestrel://", 10);
+}
+
+static void perch_open_url(const char *url)
+{
+    char *argv[3];
+    int pid;
+
+    argv[0] = wm_browser;
+    argv[1] = (char *)url;
+    argv[2] = 0;
+    pid = spawn_home_cwd(wm_browser, argv);
+    if (pid >= 0) {
+        if (nchildren < MAX_CHILDREN)
+            children[nchildren++] = pid;
+        notify("Opening %s", url);
+    } else {
+        notify("Could not open browser");
+    }
+}
+
+/* Execute a Perch ':' command. Returns nonzero when the popup should close. */
+static int run_perch_command(const char *query)
+{
+    char cmd[96], arg[64];
+    struct k_wm_config cfg;
+    const char *sp;
+    size_t len;
+
+    if (query[0] != ':')
+        return 0;
+    memset(cmd, 0, sizeof(cmd));
+    memset(arg, 0, sizeof(arg));
+    sp = strchr(query, ' ');
+    len = sp ? (size_t)(sp - query) : strlen(query);
+    if (len >= sizeof(cmd))
+        len = sizeof(cmd) - 1;
+    memcpy(cmd, query, len);
+    if (sp) {
+        while (*sp == ' ')
+            sp++;
+        strncpy(arg, sp, sizeof(arg) - 1);
+    }
+    if (wm_config_get(&cfg) < 0)
+        memset(&cfg, 0, sizeof(cfg));
+
+    if (!strcmp(cmd, ":form")) {
+        unsigned mode = K_WM_FORM_COUNT;
+        int action;
+        if (!strcmp(arg, "cycle")) {
+            action = K_WIN_CTL_CYCLE_FORMATION;
+        } else {
+            if (!strcmp(arg, "wing")) mode = K_WM_FORM_WINGMAN;
+            else if (!strcmp(arg, "grid")) mode = K_WM_FORM_GRID;
+            else if (!strcmp(arg, "deck")) mode = K_WM_FORM_DECK;
+            else if (!strcmp(arg, "bsp")) mode = K_WM_FORM_BSP;
+            else if (!strcmp(arg, "mono")) mode = K_WM_FORM_MONOCLE;
+            else if (!strcmp(arg, "free")) mode = K_WM_FORM_FREE;
+            else if (!strcmp(arg, "wingman")) mode = K_WM_FORM_WINGMAN;
+            else if (!strcmp(arg, "monocle")) mode = K_WM_FORM_MONOCLE;
+            if (mode == K_WM_FORM_COUNT)
+                return 1;
+            action = K_WIN_CTL_SET_FORMATION | ((int)mode << 8);
+        }
+        win_ctl((uint32_t)active_ws, action);
+        return 1;
+    }
+    if (!strcmp(cmd, ":theme")) {
+        if (desktop_set_theme(arg) == 0)
+            notify("Theme: %s", arg);
+        return 1;
+    }
+    if (!strcmp(cmd, ":reload")) {
+        reload_wm_config(0);
+        return 1;
+    }
+    if (!strcmp(cmd, ":park")) {
+        if (ntasks > 0 && hangar_park(tasks[0].pid, 0) >= 0)
+            notify("Parked %s", tasks[0].title);
+        return 1;
+    }
+
+    if (!strcmp(cmd, ":gaps")) {
+        cfg.gaps_inner = cfg.gaps_outer = (uint32_t)parse_u32_text(arg);
+    } else if (!strcmp(cmd, ":border")) {
+        cfg.border_width = (uint32_t)parse_u32_text(arg);
+    } else if (!strcmp(cmd, ":ratio")) {
+        cfg.master_ratio_pct = (uint32_t)parse_u32_text(arg);
+    } else if (!strcmp(cmd, ":barless")) {
+        cfg.titlebar_mode = K_WM_TITLE_NONE;
+    } else if (!strcmp(cmd, ":bar")) {
+        cfg.titlebar_mode = K_WM_TITLE_FULL;
+    } else if (!strcmp(cmd, ":dock")) {
+        cfg.hide_dock = !cfg.hide_dock;
+        cfg.bottom_inset = cfg.hide_dock ? 0 : DOCK_H_FULL;
+    } else {
+        return 1;
+    }
+    if (wm_config_set(&cfg) == 0)
+        shell_wm_cfg = cfg;
+    return 1;
 }
 
 /* Paint Kestrel Perch. Returns:
@@ -1965,7 +3445,13 @@ static int paint_launcher(gui_window *win, gui_ui *ui)
     }
 
     if (entered) {
-        if (evres.valid) {
+        if (search[0] == ':') {
+            if (run_perch_command(search))
+                return -2;
+        } else if (perch_is_url(search)) {
+            perch_open_url(search);
+            return -2;
+        } else if (evres.valid) {
             copy_eval = 1;
         } else if (nwin_matches > 0) {
             activate_win = win_matches[0];
@@ -2169,7 +3655,7 @@ static int paint_launcher(gui_window *win, gui_ui *ui)
 
     gui_rect(win, 0, win->h - 24, win->w, 24, GUI_SUNKEN);
     gui_draw_text_aa(win, margin, win->h - 18,
-                     "Tip: type =2+2*8, 0xFF, #60A5FA, or @krec and press Enter",
+                     "Tip: =2+2*8, #60A5FA, URLs, window titles, or :form/:theme commands",
                      FONT_SMALL, FONT_REGULAR, FONT_ROMAN,
                      GUI_TEXT_DIM, GUI_TRANSPARENT);
 
@@ -2714,17 +4200,17 @@ static void open_brief(int index)
     }
     brief_net = !!g->net_mode;
     for (unsigned i = 0; i < K_MISSION_HOSTS; i++) brief_hosts[i] = i < g->host_count;
-    for (unsigned i = 0; i < 4; i++) {
+    for (unsigned i = 0; i < 4; i++)
         brief_device[i] = !!(g->device_bits & (1U << i));
+    for (unsigned i = 0; i < 5; i++)
         brief_ipc[i] = !!(g->ipc_bits & (1U << i));
-    }
     brief_display = !!(g->cap_mask & KCAP_WM); brief_spawn = !!(g->cap_mask & KCAP_SPAWN);
     brief_scope[0] = brief_error[0] = 0;
     memset(&brief_scope_box, 0, sizeof(brief_scope_box));
     brief_scope_box.buf = brief_scope; brief_scope_box.cap = sizeof(brief_scope);
-    int height = screen_h - TOP_H - DOCK_H_FULL - 20;
+    int height = screen_h - shell_top_h() - DOCK_H_FULL - 20;
     if (height > 660) height = 660;
-    popup = gui_open("Mission Briefing", 12, TOP_H + 8, 510, height, K_WIN_NODECOR);
+    popup = gui_open("Mission Briefing", 12, shell_top_h() + 8, 510, height, K_WIN_NODECOR);
     if (!popup) { notify("Could not open Mission Briefing"); return; }
     popup_kind = POP_BRIEF;
     memset(&popup_ui, 0, sizeof(popup_ui));
@@ -2746,7 +4232,7 @@ static int paint_brief(gui_window *w, gui_ui *ui)
 {
     struct k_mission_grant *g = &brief_manifest.declared;
     static const char *const devices[] = {"audio", "camera", "input", "random"};
-    static const char *const ipc[] = {"talon", "pulse", "signal", "pipe"};
+    static const char *const ipc[] = {"talon", "pulse", "signal", "pipe", "slip"};
     gui_clear(w, GUI_PANEL);
     gui_rect(w, 0, 0, w->w, 3, GUI_ACCENT);
     gui_text(w, 18, 16, "MISSION BRIEFING", GUI_ACCENT, GUI_TRANSPARENT);
@@ -2756,7 +4242,8 @@ static int paint_brief(gui_window *w, gui_ui *ui)
     for (unsigned i = 0; i < g->path_count; i++)
         rows += !!(g->paths[i].mode & K_MISSION_READ) + !!(g->paths[i].mode & K_MISSION_WRITE);
     rows += g->host_count;
-    for (unsigned i = 0; i < 4; i++) rows += !!(g->device_bits & (1U << i)) + !!(g->ipc_bits & (1U << i));
+    for (unsigned i = 0; i < 4; i++) rows += !!(g->device_bits & (1U << i));
+    for (unsigned i = 0; i < 5; i++) rows += !!(g->ipc_bits & (1U << i));
     brief_scroll -= ui->wheel * 56;
     int max = rows * 28 - (w->h - 210);
     if (brief_scroll > max) brief_scroll = max;
@@ -2785,6 +4272,8 @@ static int paint_brief(gui_window *w, gui_ui *ui)
             snprintf(label, sizeof(label), "Device / %s", devices[i]);
             brief_toggle(w, ui, &y, label, &brief_device[i]);
         }
+    }
+    for (unsigned i = 0; i < 5; i++) {
         if (g->ipc_bits & (1U << i)) {
             snprintf(label, sizeof(label), "IPC / %s", ipc[i]);
             brief_toggle(w, ui, &y, label, &brief_ipc[i]);
@@ -2813,10 +4302,10 @@ static int paint_brief(gui_window *w, gui_ui *ui)
                 if (brief_hosts[i]) strcpy(o.hosts[o.host_count++], brief_manifest.hosts[i]);
             if (!o.host_count) o.net_mode = K_MISSION_NET_NONE;
         }
-        for (unsigned i = 0; i < 4; i++) {
+        for (unsigned i = 0; i < 4; i++)
             if (!brief_device[i]) o.drop_devices |= 1U << i;
+        for (unsigned i = 0; i < 5; i++)
             if (!brief_ipc[i]) o.drop_ipc |= 1U << i;
-        }
         if (!brief_display) o.drop_caps |= KCAP_WM;
         if (!brief_spawn) o.drop_caps |= KCAP_SPAWN;
         if (mission_build_current(&brief_manifest, &o, &grant, brief_error, sizeof(brief_error)) < 0) return -1;
@@ -2832,20 +4321,44 @@ static int mission_channel_enabled(const struct k_mission_grant *g, unsigned c)
     return c < K_MISSION_AUDIO ? !!(g->cap_mask & caps[c]) : !!(g->device_bits & (1U << (c - K_MISSION_AUDIO)));
 }
 
+static int mission_hud_height(void)
+{
+    int max_height = screen_h - shell_top_h() - DOCK_H_FULL - 20;
+    int height;
+
+    if (max_height > 660) max_height = 660;
+    /* Mission cards are 222 px tall on a 232 px pitch, beginning at y=66.
+     * Size the panel to the final card plus enough room for the footer instead
+     * of always using the full 660 px maximum and leaving a dead lower band
+     * when only one or two missions are live. Scroll still takes over once
+     * the content exceeds the capped height. */
+    height = 106 + mission_count * 232;
+    if (height > max_height) height = max_height;
+    if (height < 180) height = 180;
+    return height;
+}
+
 static void update_mission_hud(void)
 {
+    int height;
+
     mission_count = 0;
     while (mission_count < K_MISSION_MAX && mission_info(mission_count, &mission_snap[mission_count]) == 0) mission_count++;
     if (mission_hidden || !mission_count) {
         if (mission_hud) gui_close(mission_hud);
         mission_hud = NULL; return;
     }
+    height = mission_hud_height();
     if (!mission_hud) {
-        int height = screen_h - TOP_H - DOCK_H_FULL - 20;
-        if (height > 660) height = 660;
-        mission_hud = gui_open("Mission HUD", screen_w - 482, TOP_H + 8, 470,
+        mission_hud = gui_open("Mission HUD", screen_w - 482, shell_top_h() + 8, 470,
                                height, K_WIN_NODECOR | K_WIN_OVERLAY);
         memset(&mission_ui, 0, sizeof(mission_ui));
+    } else if (mission_hud->h != height) {
+        if (gui_resize(mission_hud, 470, height) < 0) {
+            gui_close(mission_hud);
+            mission_hud = NULL;
+            return;
+        }
     }
     if (!mission_hud) return;
     struct k_event ev;
@@ -2951,13 +4464,17 @@ int main(int argc, char **argv)
     memset(&ui, 0, sizeof(ui));
     gui_settings_get(&settings);
     painted_settings = settings;
+    reload_wm_config(1);
+    desktop_slip = slip_bind("svc://desktop", "@krec verb:str arg:str",
+                             K_SLIP_FLAG_PUBLIC);
 
     while (desktop->open) {
         unsigned long now;
         int got;
 
         gui_ui_begin(&ui);
-        got = gui_next_event(desktop, &ev, popup ? 20 : 120);
+        got = gui_next_event(desktop, &ev,
+                             dnd_active ? 16 : (popup ? 20 : 40));
         if (got < 0)
             break;
         if (got > 0) {
@@ -2980,6 +4497,14 @@ int main(int argc, char **argv)
                     shell_dirty = 1;
                 } else if (ev.key == KEY_MISSION) {
                     mission_hidden = !mission_hidden;
+                    shell_dirty = 1;
+                } else if (ev.key == KEY_WM_TERM) {
+                    launch_terminal();
+                } else if (ev.key == KEY_WM_EXEC) {
+                    launch_exec_binding((uint32_t)ev.x);
+                } else if (ev.key == KEY_WM_RELOAD) {
+                    reload_wm_config(0);
+                    wallpaper_dirty = 1;
                     shell_dirty = 1;
                 } else if (ev.key >= KEY_WM_WS1 && ev.key <= KEY_WM_WS4) {
                     int ws = (int)(ev.key - KEY_WM_WS1);
@@ -3009,7 +4534,7 @@ int main(int argc, char **argv)
             if (clicked(&ui, shortcut_rc(0)))
                 launch_app(app_index("/bin/gfiles"));
             if (clicked(&ui, shortcut_rc(1)))
-                launch_app(app_index("/bin/browser"));
+                launch_app(app_index(wm_browser));
             if (clicked(&ui, shortcut_rc(2)))
                 launch_app(app_index("/bin/terminal"));
             shell_dirty = 1;
@@ -3037,6 +4562,8 @@ int main(int argc, char **argv)
         }
 
         poll_pulses(&settings, &wallpaper_dirty, &shell_dirty, &popup_dirty);
+        poll_desktop_service();
+        poll_dnd();
         update_mission_hud();
 
         now = uptime_ms();
@@ -3115,6 +4642,8 @@ int main(int argc, char **argv)
     }
 
     close_popup();
+    dnd_reset();
+    if (desktop_slip >= 0) slip_close(desktop_slip);
     if (mission_hud) gui_close(mission_hud);
     gui_close(desktop);
     return 0;

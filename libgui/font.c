@@ -28,6 +28,7 @@
     typedef char font_assert_##name[(cond) ? 1 : -1]
 
 FONT_ASSERT(cov6x12, sizeof gui_font_cov6x12 == GLYPH_CELLS * 6 * 12 / 2);
+FONT_ASSERT(cov8x16, sizeof gui_font_cov8x16 == GLYPH_CELLS * 8 * 16 / 2);
 FONT_ASSERT(cov12x24, sizeof gui_font_cov12x24 == GLYPH_CELLS * 12 * 24 / 2);
 FONT_ASSERT(cov16x32, sizeof gui_font_cov16x32 == GLYPH_CELLS * 16 * 32 / 2);
 FONT_ASSERT(bits8x16, sizeof gui_font8x16 == GLYPH_COUNT * 16);
@@ -57,20 +58,38 @@ FONT_ASSERT(bits8x16, sizeof gui_font8x16 == GLYPH_COUNT * 16);
         { nm " bold italic", cv, bt, W, H, ASC, (H) - (ASC), CAP, XH,       \
           SM, SG, PIV, 4, SZ, FONT_BOLD, FONT_ITALIC } } }
 
-/* The small face smears at reduced strength.  At 0.75x a stem is already
- * spread over two partly-covered columns, so a full-strength smear turns
- * every bowl into a black lozenge; bleeding a little over half of the
- * neighbouring column adds weight without closing the counters. */
+/* Synthetic bold bleeds into both side bearings rather than pushing every
+ * glyph one-sidedly to the right.  Its gain is calibrated per size: enough
+ * extra ink to read as bold, but partial rather than solid so counters stay
+ * open and the glyph centroid remains where the regular face put it.  The
+ * small face uses the least because at 0.75x a stem is already spread over
+ * two partly-covered columns. */
 static const struct font faces[FONT_SIZE_COUNT][FONT_WEIGHT_COUNT]
                              [FONT_STYLE_COUNT] = {
     FONT_VARIANTS("6x12",  gui_font_cov6x12,  0,
-                  6,  12,  9,  8,  5,  6, 1, 140, FONT_SMALL),
+                  6,  12,  9,  8,  5,  6, 1, 120, FONT_SMALL),
     FONT_VARIANTS("8x16",  0, &gui_font8x16[0][0],
                   8,  16, 12, 10,  7,  8, 1, 256, FONT_BODY),
     FONT_VARIANTS("12x24", gui_font_cov12x24, 0,
-                  12, 24, 18, 15, 11, 12, 1, 256, FONT_LARGE),
+                  12, 24, 18, 15, 11, 12, 1, 168, FONT_LARGE),
     FONT_VARIANTS("16x32", gui_font_cov16x32, 0,
-                  16, 32, 24, 20, 14, 17, 2, 256, FONT_HUGE)
+                  16, 32, 24, 20, 14, 17, 2, 192, FONT_HUGE)
+};
+
+/* Anti-aliased UI variants. These share the metrics of faces[] but give
+ * FONT_BODY the generated 8x16 coverage table.  The native bitmap pointer
+ * is additive there: rendering prefers coverage, while the exact console
+ * bitmap remains part of the face for callers that inspect or snapshot it. */
+static const struct font ui_faces[FONT_SIZE_COUNT][FONT_WEIGHT_COUNT]
+                                [FONT_STYLE_COUNT] = {
+    FONT_VARIANTS("6x12",  gui_font_cov6x12,  0,
+                  6,  12,  9,  8,  5,  6, 1, 120, FONT_SMALL),
+    FONT_VARIANTS("8x16",  gui_font_cov8x16, &gui_font8x16[0][0],
+                  8,  16, 12, 10,  7,  8, 1, 128, FONT_BODY),
+    FONT_VARIANTS("12x24", gui_font_cov12x24, 0,
+                  12, 24, 18, 15, 11, 12, 1, 168, FONT_LARGE),
+    FONT_VARIANTS("16x32", gui_font_cov16x32, 0,
+                  16, 32, 24, 20, 14, 17, 2, 192, FONT_HUGE)
 };
 
 static int clampi(int v, int lo, int hi)
@@ -88,6 +107,75 @@ const struct font *font_get(int size, int weight, int style)
     weight = clampi(weight, 0, FONT_WEIGHT_COUNT - 1);
     style = clampi(style, 0, FONT_STYLE_COUNT - 1);
     return &faces[size][weight][style];
+}
+
+/* Process-local UI scale.  Keeping the state here rather than in every
+ * caller is what makes the preference transparent to applications, while
+ * the module itself remains free of I/O: gui.c parses the desktop setting
+ * and pushes the parsed tier into this variable. */
+static int ui_scale_percent = FONT_UI_SCALE_NORMAL;
+
+int font_ui_scale_normalize(int percent)
+{
+    static const int tiers[] = {
+        FONT_UI_SCALE_SMALL, FONT_UI_SCALE_NORMAL,
+        FONT_UI_SCALE_LARGE, FONT_UI_SCALE_HUGE
+    };
+    int best = FONT_UI_SCALE_NORMAL;
+    int best_d = 0;
+    int i;
+
+    /* Zero is the memset/uninitialised value in gui_settings, not a real
+     * request for a zero-point typeface. */
+    if (percent == 0)
+        return FONT_UI_SCALE_NORMAL;
+    for (i = 0; i < (int)(sizeof(tiers) / sizeof(tiers[0])); i++) {
+        int d = percent - tiers[i];
+
+        if (d < 0)
+            d = -d;
+        if (i == 0 || d < best_d) {
+            best = tiers[i];
+            best_d = d;
+        }
+    }
+    return best;
+}
+
+void font_ui_scale_set(int percent)
+{
+    ui_scale_percent = font_ui_scale_normalize(percent);
+}
+
+int font_ui_scale_percent(void)
+{
+    return ui_scale_percent;
+}
+
+int font_ui_scale_delta(void)
+{
+    if (ui_scale_percent == FONT_UI_SCALE_SMALL)
+        return -1;
+    if (ui_scale_percent == FONT_UI_SCALE_LARGE)
+        return 1;
+    if (ui_scale_percent == FONT_UI_SCALE_HUGE)
+        return 2;
+    return 0;
+}
+
+const struct font *font_get_ui_exact(int size, int weight, int style)
+{
+    size = clampi(size, 0, FONT_SIZE_COUNT - 1);
+    weight = clampi(weight, 0, FONT_WEIGHT_COUNT - 1);
+    style = clampi(style, 0, FONT_STYLE_COUNT - 1);
+    return &ui_faces[size][weight][style];
+}
+
+const struct font *font_get_ui(int size, int weight, int style)
+{
+    size = clampi(size, 0, FONT_SIZE_COUNT - 1);
+    size = clampi(size + font_ui_scale_delta(), 0, FONT_SIZE_COUNT - 1);
+    return font_get_ui_exact(size, weight, style);
 }
 
 const struct font *font_for_height(int px_h, int weight, int style)
@@ -109,7 +197,7 @@ const struct font *font_for_height(int px_h, int weight, int style)
         if (d < b)
             best = i;
     }
-    return font_get(best, weight, style);
+    return font_get_ui_exact(best, weight, style);
 }
 
 /* ------------------------------------------------------------- metrics */
@@ -327,6 +415,20 @@ static void fill(const struct target *t, int x, int y, int w, int h,
 
 /* ---------------------------------------------------------- rasterising */
 
+/* One bit from the native bitmap, when the face carries it alongside its
+ * coverage table.  Only the body face does; derived faces have no exact
+ * 1-bit source at their own resolution. */
+static unsigned bit_at(const struct font *f, int gi, int x, int y)
+{
+    const uint8_t *rows;
+
+    if (!f->bits || x < 0 || y < 0 || x >= f->w || y >= f->h)
+        return 0;
+    rows = gi >= GLYPH_COUNT ? gui_font8x16_fallback
+                             : f->bits + (long)gi * f->h;
+    return (rows[y] & (0x80u >> x)) ? 1u : 0u;
+}
+
 /* Coverage 0..255 of one source pixel of one glyph. */
 static unsigned cov_at(const struct font *f, int gi, int x, int y)
 {
@@ -335,16 +437,25 @@ static unsigned cov_at(const struct font *f, int gi, int x, int y)
 
     if (x < 0 || y < 0 || x >= f->w || y >= f->h)
         return 0;
-    if (f->bits) {
-        const uint8_t *rows = gi >= GLYPH_COUNT ? gui_font8x16_fallback
-                                                : f->bits + (long)gi * f->h;
+    if (f->cov) {
+        i = (long)gi * f->w * f->h / 2 + ((long)y * f->w + x) / 2;
+        b = f->cov[i];
+        b = (x & 1) ? (b >> 4) : (b & 0x0Fu);
 
-        return (rows[y] & (0x80u >> x)) ? 255u : 0u;
+        /* The re-sampler reconstructs the source bitmap as a bilinear
+         * point-sampled field.  That is a useful fiction for the scaled
+         * faces, but at the body's native resolution it moves ink out of
+         * pixels the typeface explicitly set: stroke terminals and the
+         * already-small punctuation come out at 80--93% strength while a
+         * little ink leaks into neighbouring blank pixels.  When the exact
+         * bitmap is attached it is authoritative, so keep its set pixels
+         * full strength.  Coverage in the unset pixels remains unchanged
+         * and still supplies the antialiased contour. */
+        if (f->bits && bit_at(f, gi, x, y))
+            return 255u;
+        return b * 17u;          /* 0..15 -> 0..255, 15 -> exactly 255 */
     }
-    i = (long)gi * f->w * f->h / 2 + ((long)y * f->w + x) / 2;
-    b = f->cov[i];
-    b = (x & 1) ? (b >> 4) : (b & 0x0Fu);
-    return b * 17u;              /* 0..15 -> 0..255, 15 -> exactly 255 */
+    return bit_at(f, gi, x, y) ? 255u : 0u;
 }
 
 /* Horizontal displacement of one row under the synthetic italic shear,
@@ -381,7 +492,7 @@ static void raster(const struct target *t, int x, int y, int gi,
     for (row = 0; row < f->h; row++) {
         int py = y + row;
         uint32_t *dst;
-        int dx, lo, hi, c0;
+        int dx, lo, hi, c0, c1;
 
         if (py < t->y0 || py >= t->y1)
             continue;
@@ -411,27 +522,49 @@ static void raster(const struct target *t, int x, int y, int gi,
             continue;
         }
 
-        /* Synthetic bold unpacks the row once and reads its neighbours
-         * out of that buffer, rather than unpacking each of them again
-         * per pixel: an emboldened heading then costs about what a plain
-         * one does instead of three times as much. */
+        /* Synthetic bold unpacks the row once and dilates it into both
+         * side bearings.  A one-directional smear is simpler, but it moves
+         * a symmetric glyph's ink centroid by half a pixel at 8x16 (and by
+         * nearly a whole pixel at 16x32) while closing counters on the
+         * right-hand side.  Symmetric partial-strength bleeding keeps the
+         * centroid put and reads as weight rather than as positional
+         * jitter.  The second column, used only by the huge face, is
+         * attenuated by distance so it shades the first expansion instead
+         * of turning every stem into a three-column slab. */
         c0 = lo - f->smear;
         if (c0 < 0)
             c0 = 0;
-        for (col = c0; col < hi; col++)
+        c1 = hi + f->smear;
+        if (c1 > f->w)
+            c1 = f->w;
+        for (col = c0; col < c1; col++)
             line[col] = (uint8_t)cov_at(f, gi, col, row);
 
         for (col = hi - 1; col >= lo; col--) {
             unsigned a = line[col];
+            unsigned gain = f->cov ? (unsigned)f->smear_gain : 256u;
             int k, px;
 
-            for (k = 1; k <= f->smear && col - k >= c0 && a < 255; k++) {
-                unsigned s = line[col - k];
+            for (k = 1; k <= f->smear && a < 255; k++) {
+                if (col - k >= c0) {
+                    unsigned s = line[col - k] * gain /
+                                 (256u * (unsigned)k);
 
-                if (f->smear_gain < 256)
-                    s = s * (unsigned)f->smear_gain >> 8;
-                if (s > a)
-                    a = s;
+                    if (s > a)
+                        a = s;
+                }
+                /* The bits-only legacy body face deliberately keeps its
+                 * old rightward, full-strength smear: it is a binary console
+                 * face, and introducing grey bold edge pixels there would
+                 * break the contract font_get() documents.  Coverage faces
+                 * use the centred partial-strength dilation instead. */
+                if (f->cov && col + k < c1) {
+                    unsigned s = line[col + k] * gain /
+                                 (256u * (unsigned)k);
+
+                    if (s > a)
+                        a = s;
+                }
             }
             if (!a)
                 continue;

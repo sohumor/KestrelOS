@@ -1,4 +1,8 @@
 #pragma once
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include <stddef.h>
 #include <kestrel_abi.h>
 
@@ -34,6 +38,11 @@ int mission_build_current(const struct mission_manifest *manifest,
                           const struct mission_options *options,
                           struct k_mission_grant *out, char *error, size_t error_size);
 int mission_spawn(const char *path, char *const argv[], const struct k_mission_grant *grant);
+/* mission_spawn with an initial working directory. `cwd` must be absolute
+ * and shorter than the kernel's 128-byte spawn-cwd field; it is delivered
+ * both as startup metadata and through the legacy trailing --cwd argument. */
+int mission_spawn_cwd(const char *path, char *const argv[],
+                      const struct k_mission_grant *grant, const char *cwd);
 int mission_spawn_id(const char *path, char *const argv[], const struct k_mission_grant *grant,
                      uint32_t *mission_id);
 int mission_ctl(uint32_t id, unsigned op, unsigned arg);
@@ -41,3 +50,7 @@ int mission_info(unsigned index, struct k_mission_info *out);
 const char *mission_channel_name(unsigned channel);
 int mission_channel_index(const char *name);
 unsigned mission_device_bit(const char *name);
+
+#ifdef __cplusplus
+}
+#endif

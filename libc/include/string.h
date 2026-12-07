@@ -1,11 +1,16 @@
 #pragma once
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* KestrelOS libc: string and memory routines (freestanding). */
 
 void *memset(void *dst, int c, unsigned long n);
 void *memcpy(void *dst, const void *src, unsigned long n);
 void *memmove(void *dst, const void *src, unsigned long n);
 int memcmp(const void *a, const void *b, unsigned long n);
+int bcmp(const void *a, const void *b, unsigned long n);
 void *memchr(const void *p, int c, unsigned long n);
 void *memrchr(const void *p, int c, unsigned long n);
 
@@ -28,3 +33,7 @@ char *strstr(const char *hay, const char *needle);
 char *strtok(char *s, const char *delim);
 char *strdup(const char *s);
 char *strndup(const char *s, unsigned long n);
+
+#ifdef __cplusplus
+}
+#endif

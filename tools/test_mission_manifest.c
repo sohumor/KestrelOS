@@ -8,7 +8,7 @@ static const char manifest[] =
     "app: Editor\nexec: /bin/edit\nmission: Edit selected notes\n"
     "display: yes # windows\nfs.read: ~/notes /doc\nfs.write: ~/notes\n"
     "net: host example.test 10.0.2.2\ndevice: random audio\n"
-    "ipc: talon pulse signal pipe\nspawn: yes\n";
+    "ipc: talon pulse signal pipe slip\nspawn: yes\n";
 static char error[96];
 static unsigned queries;
 
@@ -68,7 +68,7 @@ static void narrowing(void)
     assert(!(g.cap_mask & (KCAP_WM | KCAP_SPAWN)));
     assert(g.ipc_bits == (K_MISSION_IPC_ALL & ~K_MISSION_IPC_TALON));
     o.drop_caps = KCAP_NET; assert(BUILD() < 0);
-    o.drop_caps = 0; o.drop_ipc = 16; assert(BUILD() < 0);
+    o.drop_caps = 0; o.drop_ipc = 32; assert(BUILD() < 0);
     o.drop_ipc = 0;
     strcpy(o.read[0], "~/notesX"); assert(BUILD() < 0);
     strcpy(o.read[0], "~/notes/../secret"); assert(BUILD() < 0);
@@ -128,8 +128,9 @@ static void shipped(void)
 {
     static const char *const ids[] = {
         "sight", "notes", "kjs", "edit", "browser", "terminal", "gfiles",
-        "sysmon", "gpaint", "gcalc", "gclock", "settings", "about",
-        "cat", "curl", "ping", "sh", "missionprobe"
+        "sysmon", "gpaint", "gview", "gcalc", "gclock", "settings", "about",
+        "cat", "curl", "ping", "sh", "missionprobe", "slip",
+        "atlas", "kctl", "kwasm", "open"
     };
     for (unsigned i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
         char path[128], text[MISSION_TEXT_MAX + 1];
@@ -144,7 +145,8 @@ static void shipped(void)
         assert(mission_build(&m, NULL, "/home/kestrel", NULL, NULL, &g, error, sizeof(error)) == 0);
         assert((g.cap_mask & ~KCAP_USER_DEF) == 0);
     }
-    puts("mission manifest: all 18 shipped manifests parsed and built");
+    printf("mission manifest: all %u shipped manifests parsed and built\n",
+           (unsigned)(sizeof(ids) / sizeof(ids[0])));
 }
 
 int main(void)

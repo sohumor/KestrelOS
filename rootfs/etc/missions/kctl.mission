@@ -1,0 +1,11 @@
+# Kestrel mission manifest
+app: KCtl
+exec: /bin/kctl
+mission: Inspect and tune the avionics window manager
+display: yes
+fs.read: /bin /lib /etc /doc ~ /tmp
+fs.write: ~
+net: none
+device: none
+ipc: pulse slip
+spawn: no

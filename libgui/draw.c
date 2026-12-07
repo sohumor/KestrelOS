@@ -992,37 +992,57 @@ void gui_icon(gui_window *win, int x, int y, int size, enum gui_icon icon,
 
 /* ----------------------------------------------------------------- text */
 
+/* The legacy gui_text API is monospaced terminal-shaped text with an
+ * exact 8x16 cell contract.  Route it through the coverage renderer for
+ * smooth edges, but deliberately bypass the scale-aware UI picker: old
+ * console-like callers use GUI_FONT_W/H for hit-testing and grid geometry,
+ * so changing their cell size underneath them would corrupt layout.  New
+ * scalable UI code should call gui_draw_text_aa() or measure the scaled
+ * body face explicitly.  A null surface is passed when the window is
+ * unusable because font.c still performs the same advance calculation;
+ * gui_text has always advanced even when there was nowhere to draw. */
+static const font_surface *gui_text_target(gui_window *win, font_surface *fs,
+                                           font_rc *clip)
+{
+    if (!usable(win))
+        return 0;
+    *fs = font_surface_of(win->px, win->w, win->h, pixel_stride(win));
+    *clip = font_mkrc(win->clip.x, win->clip.y, win->clip.w, win->clip.h);
+    return fs;
+}
+
 int gui_char(gui_window *win, int x, int y, char c, uint32_t fg, long bg)
 {
-    const uint8_t *g = gui_glyph((unsigned char)c);
-    int row, col;
+    const struct font *f = font_get_ui_exact(FONT_BODY, FONT_REGULAR,
+                                             FONT_ROMAN);
+    font_surface fs;
+    font_rc clip = font_mkrc(0, 0, 0, 0);
+    const font_surface *dst = gui_text_target(win, &fs, &clip);
+    unsigned char uc = (unsigned char)c;
 
-    if (!usable(win))
-        return x + GUI_FONT_W;
-    if (bg >= 0)
-        gui_rect(win, x, y, GUI_FONT_W, GUI_FONT_H, (uint32_t)bg);
-    for (row = 0; row < GUI_FONT_H; row++) {
-        uint8_t bits = g[row];
-
-        if (!bits)
-            continue;
-        for (col = 0; col < GUI_FONT_W; col++)
-            if (bits & (0x80 >> col))
-                gui_pixel(win, x + col, y + row, fg);
-    }
-    return x + GUI_FONT_W;
+    /* gui_glyph(0) historically drew the fallback box and advanced like
+     * every other character.  font_draw_char treats NUL as a terminator,
+     * so substitute another out-of-range control code with the same box. */
+    if (!uc)
+        uc = 1;
+    return x + font_draw_char(dst, clip, x, y, uc, f, fg, bg);
 }
 
 int gui_text_n(gui_window *win, int x, int y, const char *s, int n,
                uint32_t fg, long bg)
 {
-    int i;
+    const struct font *f = font_get_ui_exact(FONT_BODY, FONT_REGULAR,
+                                             FONT_ROMAN);
+    font_surface fs;
+    font_rc clip = font_mkrc(0, 0, 0, 0);
+    const font_surface *dst;
 
-    if (!s)
+    /* A negative n is not "unlimited" in this legacy API: the original
+     * counted loop simply drew nothing. */
+    if (!s || n <= 0)
         return x;
-    for (i = 0; i < n && s[i]; i++)
-        x = gui_char(win, x, y, s[i], fg, bg);
-    return x;
+    dst = gui_text_target(win, &fs, &clip);
+    return x + font_draw_text_n(dst, clip, x, y, s, n, f, fg, bg);
 }
 
 int gui_text(gui_window *win, int x, int y, const char *s, uint32_t fg,

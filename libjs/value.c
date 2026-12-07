@@ -224,7 +224,17 @@ js_value js_string_value(js_string *s)
 
 int js_is_function(js_value v)
 {
-    return v.type == JS_OBJECT && v.u.obj->cls == JS_CLASS_FUNCTION;
+    js_object *o;
+    int depth = 0;
+
+    if (v.type != JS_OBJECT)
+        return 0;
+    o = v.u.obj;
+    while (o && o->cls == JS_CLASS_PROXY && depth < 16) {
+        o = o->proxy_target;
+        depth++;
+    }
+    return o && o->cls == JS_CLASS_FUNCTION;
 }
 
 int js_is_array(js_value v)
@@ -661,6 +671,21 @@ js_value js_arraybuffer_new(js_ctx *ctx, const void *data, unsigned long len)
     return js_object_value(o);
 }
 
+js_value js_arraybuffer_wrap_external(js_ctx *ctx, uint8_t *data,
+                                       unsigned long len)
+{
+    js_object *o;
+
+    if (!ctx || ctx->fatal || len > 0xFFFFFFFFu)
+        return js_undefined();
+    o = js_obj_alloc(ctx, JS_CLASS_ARRAYBUFFER, ctx->proto[P_ARRAYBUFFER]);
+    if (!o)
+        return js_undefined();
+    o->buffer = data;
+    o->byte_length = (uint32_t)len;
+    return js_object_value(o);
+}
+
 const void *js_arraybuffer_data(js_value v, unsigned long *len)
 {
     if (v.type != JS_OBJECT || v.u.obj->cls != JS_CLASS_ARRAYBUFFER)
@@ -699,8 +724,10 @@ static int typedarray_proto_slot(int cls)
 double js_typedarray_read(js_object *o, uint32_t idx)
 {
     int es = js_typedarray_elem_size(o->cls);
-    const uint8_t *p = o->view_buffer->buffer + o->byte_offset +
-                       (unsigned long)idx * (unsigned long)es;
+    const uint8_t *p = o->view_buffer->buffer;
+    if (!p)
+        return 0.0;
+    p += o->byte_offset + (unsigned long)idx * (unsigned long)es;
 
     switch (o->cls) {
     case JS_CLASS_INT8ARRAY: {
@@ -767,8 +794,10 @@ static uint8_t to_uint8_clamped(double d)
 void js_typedarray_write_num(js_object *o, uint32_t idx, double d)
 {
     int es = js_typedarray_elem_size(o->cls);
-    uint8_t *p = o->view_buffer->buffer + o->byte_offset +
-                 (unsigned long)idx * (unsigned long)es;
+    uint8_t *p = o->view_buffer->buffer;
+    if (!p)
+        return;
+    p += o->byte_offset + (unsigned long)idx * (unsigned long)es;
 
     switch (o->cls) {
     case JS_CLASS_INT8ARRAY: {
@@ -997,6 +1026,156 @@ int js_array_get(js_ctx *ctx, js_object *a, unsigned long i, js_value *out)
 }
 
 /* ================================================================== */
+/* Proxy trap dispatch                                                 */
+/* ================================================================== */
+
+static js_value proxy_key_value(js_ctx *ctx, js_string *key, int is_sym)
+{
+    uint32_t i;
+
+    if (!is_sym)
+        return js_string_value(key);
+    for (i = 0; i < ctx->nsymbols; i++)
+        if (ctx->symbols[i] && ctx->symbols[i]->host == key) {
+            js_value v;
+            v.type = JS_SYMBOL;
+            v.pad = 0;
+            v.u.obj = ctx->symbols[i];
+            return v;
+        }
+    return js_string_value(key);
+}
+
+static int proxy_check(js_ctx *ctx, js_object *proxy)
+{
+    if (proxy->proxy_revoked)
+        return js_throw_error(ctx, JS_ERR_TYPE,
+            "Cannot perform operation on a revoked Proxy");
+    return JS_OK;
+}
+
+static int proxy_get_trap(js_ctx *ctx, js_object *proxy, const char *name,
+                          js_value *trap, int *present)
+{
+    js_string *key;
+
+    *present = 0;
+    *trap = js_undefined();
+    if (proxy_check(ctx, proxy) != JS_OK)
+        return JS_THROW;
+    key = js_str_intern(ctx, name, strlen(name));
+    if (!key)
+        return JS_THROW;
+    if (js_obj_get(ctx, proxy->proxy_handler, key,
+                   js_object_value(proxy->proxy_handler), trap) != JS_OK)
+        return JS_THROW;
+    if (trap->type == JS_UNDEFINED || trap->type == JS_NULL)
+        return JS_OK;
+    if (!js_is_function(*trap))
+        return js_throw_error(ctx, JS_ERR_TYPE,
+                              "Proxy trap is not a function");
+    *present = 1;
+    return JS_OK;
+}
+
+static int proxy_invoke(js_ctx *ctx, js_object *proxy, js_value trap,
+                        int argc, js_value *argv, js_value *out)
+{
+    int r;
+
+    if (ctx->proxy_depth >= 16)
+        return js_throw_error(ctx, JS_ERR_RANGE,
+                              "Proxy recursion limit exceeded");
+    ctx->proxy_depth++;
+    r = js_call(ctx, trap, js_object_value(proxy->proxy_handler),
+                argc, argv, out);
+    ctx->proxy_depth--;
+    return r;
+}
+
+static int proxy_args_array(js_ctx *ctx, int argc, js_value *argv,
+                            js_value *out)
+{
+    js_object *a = js_new_array(ctx);
+    int i;
+
+    if (!a)
+        return JS_THROW;
+    for (i = 0; i < argc; i++)
+        if (js_array_push(ctx, a, argv[i]) != JS_OK)
+            return JS_THROW;
+    *out = js_object_value(a);
+    return JS_OK;
+}
+
+int js_proxy_apply(js_ctx *ctx, js_object *proxy, js_value this_val,
+                   int argc, js_value *argv, js_value *ret)
+{
+    js_value trap, args[3], list;
+    int present;
+
+    if (proxy_get_trap(ctx, proxy, "apply", &trap, &present) != JS_OK)
+        return JS_THROW;
+    if (!present)
+        return js_call(ctx, js_object_value(proxy->proxy_target),
+                       this_val, argc, argv, ret);
+    if (proxy_args_array(ctx, argc, argv, &list) != JS_OK)
+        return JS_THROW;
+    args[0] = js_object_value(proxy->proxy_target);
+    args[1] = this_val;
+    args[2] = list;
+    return proxy_invoke(ctx, proxy, trap, 3, args, ret);
+}
+
+int js_proxy_construct(js_ctx *ctx, js_object *proxy, int argc,
+                       js_value *argv, js_object *new_target,
+                       js_value *ret)
+{
+    js_value trap, args[3], list;
+    int present;
+
+    if (proxy_get_trap(ctx, proxy, "construct", &trap, &present) != JS_OK)
+        return JS_THROW;
+    if (!present)
+        return js_construct_with_target(ctx,
+                       js_object_value(proxy->proxy_target), argc, argv,
+                       new_target, ret);
+    if (proxy_args_array(ctx, argc, argv, &list) != JS_OK)
+        return JS_THROW;
+    args[0] = js_object_value(proxy->proxy_target);
+    args[1] = list;
+    args[2] = js_object_value(new_target ? new_target : proxy);
+    if (proxy_invoke(ctx, proxy, trap, 3, args, ret) != JS_OK)
+        return JS_THROW;
+    if (ret->type != JS_OBJECT)
+        return js_throw_error(ctx, JS_ERR_TYPE,
+                              "Proxy construct trap must return an object");
+    return JS_OK;
+}
+
+/* Returns 2 when the trap supplied the keys, 0 when it is absent, and
+ * JS_THROW on error. */
+int js_proxy_try_ownkeys(js_ctx *ctx, js_object *proxy, js_value *out)
+{
+    js_value trap, arg;
+    int present;
+
+    if (proxy_get_trap(ctx, proxy, "ownKeys", &trap, &present) != JS_OK)
+        return JS_THROW;
+    if (!present) {
+        *out = js_undefined();
+        return 0;
+    }
+    arg = js_object_value(proxy->proxy_target);
+    if (proxy_invoke(ctx, proxy, trap, 1, &arg, out) != JS_OK)
+        return JS_THROW;
+    if (out->type != JS_OBJECT)
+        return js_throw_error(ctx, JS_ERR_TYPE,
+                              "Proxy ownKeys trap must return an object");
+    return 2;
+}
+
+/* ================================================================== */
 /* Property get / put / delete                                         */
 /* ================================================================== */
 
@@ -1030,6 +1209,20 @@ int js_obj_get_key(js_ctx *ctx, js_object *o, js_string *key, int is_sym,
     int guard = 0;
 
     *out = js_undefined();
+    if (o->cls == JS_CLASS_PROXY) {
+        js_value trap, args[3];
+        int present;
+
+        if (proxy_get_trap(ctx, o, "get", &trap, &present) != JS_OK)
+            return JS_THROW;
+        if (!present)
+            return js_obj_get_key(ctx, o->proxy_target, key, is_sym,
+                                  this_val, out);
+        args[0] = js_object_value(o->proxy_target);
+        args[1] = proxy_key_value(ctx, key, is_sym);
+        args[2] = this_val;
+        return proxy_invoke(ctx, o, trap, 3, args, out);
+    }
     for (; p && guard < 1000; p = p->proto, guard++) {
         js_prop *pr;
 
@@ -1100,11 +1293,83 @@ static js_prop *find_setter(js_object *o, js_string *key, int is_sym)
     return 0;
 }
 
-int js_obj_put_key(js_ctx *ctx, js_object *o, js_string *key, int is_sym,
-                   js_value v)
+static int ordinary_set_receiver(js_ctx *ctx, js_object *o, js_string *key,
+                                 int is_sym, js_value v, js_value receiver,
+                                 int depth)
+{
+    js_prop *pr, *rp;
+
+    if (depth >= 1000)
+        return js_throw_error(ctx, JS_ERR_RANGE,
+                              "prototype chain is too deep");
+    if (o->cls == JS_CLASS_PROXY)
+        return js_obj_put_key_receiver(ctx, o, key, is_sym, v, receiver);
+    pr = js_own_prop_key(o, key, is_sym);
+    if (!pr) {
+        if (!o->proto) {
+            if (receiver.type != JS_OBJECT)
+                return js_throw_error(ctx, JS_ERR_TYPE,
+                                      "Reflect.set receiver must be an object");
+            if (!receiver.u.obj->extensible)
+                return JS_OK;
+            rp = js_add_prop_key(ctx, receiver.u.obj, key,
+                                 JS_P_DEFAULT | (is_sym ? JS_P_SYMBOL : 0u));
+            if (!rp)
+                return JS_THROW;
+            rp->value = v;
+            return JS_OK;
+        }
+        return ordinary_set_receiver(ctx, o->proto, key, is_sym, v,
+                                     receiver, depth + 1);
+    }
+    if (pr->flags & JS_P_ACCESSOR) {
+        if (pr->setter.type != JS_OBJECT)
+            return JS_OK;
+        return js_call(ctx, pr->setter, receiver, 1, &v, 0);
+    }
+    if (!(pr->flags & JS_P_WRITE) || receiver.type != JS_OBJECT)
+        return JS_OK;
+    rp = js_own_prop_key(receiver.u.obj, key, is_sym);
+    if (rp) {
+        if ((rp->flags & JS_P_ACCESSOR) || !(rp->flags & JS_P_WRITE))
+            return JS_OK;
+        rp->value = v;
+        return JS_OK;
+    }
+    if (!receiver.u.obj->extensible)
+        return JS_OK;
+    rp = js_add_prop_key(ctx, receiver.u.obj, key,
+                         JS_P_DEFAULT | (is_sym ? JS_P_SYMBOL : 0u));
+    if (!rp)
+        return JS_THROW;
+    rp->value = v;
+    return JS_OK;
+}
+
+int js_obj_put_key_receiver(js_ctx *ctx, js_object *o, js_string *key,
+                            int is_sym, js_value v, js_value receiver)
 {
     js_prop *pr;
     long idx;
+
+    if (o->cls == JS_CLASS_PROXY) {
+        js_value trap, args[4], ignored;
+        int present;
+
+        if (proxy_get_trap(ctx, o, "set", &trap, &present) != JS_OK)
+            return JS_THROW;
+        if (!present)
+            return js_obj_put_key(ctx, o->proxy_target, key, is_sym, v);
+        args[0] = js_object_value(o->proxy_target);
+        args[1] = proxy_key_value(ctx, key, is_sym);
+        args[2] = v;
+        args[3] = receiver;
+        return proxy_invoke(ctx, o, trap, 4, args, &ignored);
+    }
+    if (receiver.type == JS_OBJECT && receiver.u.obj != o &&
+        o->cls != JS_CLASS_ARRAY && !js_is_typedarray_cls(o->cls) &&
+        o->cls != JS_CLASS_STRING)
+        return ordinary_set_receiver(ctx, o, key, is_sym, v, receiver, 0);
 
     if (!is_sym) {
         if (o->cls == JS_CLASS_ARRAY) {
@@ -1164,7 +1429,7 @@ int js_obj_put_key(js_ctx *ctx, js_object *o, js_string *key, int is_sym,
         if (inh && (inh->flags & JS_P_ACCESSOR)) {
             if (inh->setter.type != JS_OBJECT)
                 return JS_OK;                   /* setter-less: silently drop */
-            return js_call(ctx, inh->setter, js_object_value(o), 1, &v, 0);
+            return js_call(ctx, inh->setter, receiver, 1, &v, 0);
         }
         if (inh && !(inh->flags & JS_P_WRITE))
             return JS_OK;
@@ -1180,7 +1445,7 @@ int js_obj_put_key(js_ctx *ctx, js_object *o, js_string *key, int is_sym,
     if (pr->flags & JS_P_ACCESSOR) {
         if (pr->setter.type != JS_OBJECT)
             return JS_OK;
-        return js_call(ctx, pr->setter, js_object_value(o), 1, &v, 0);
+        return js_call(ctx, pr->setter, receiver, 1, &v, 0);
     }
     if (!(pr->flags & JS_P_WRITE))
         return JS_OK;
@@ -1188,44 +1453,87 @@ int js_obj_put_key(js_ctx *ctx, js_object *o, js_string *key, int is_sym,
     return JS_OK;
 }
 
+int js_obj_put_key(js_ctx *ctx, js_object *o, js_string *key, int is_sym,
+                   js_value v)
+{
+    return js_obj_put_key_receiver(ctx, o, key, is_sym, v, js_object_value(o));
+}
+
 int js_obj_put(js_ctx *ctx, js_object *o, js_string *key, js_value v)
 {
     return js_obj_put_key(ctx, o, key, 0, v);
 }
 
-int js_obj_delete_key(js_ctx *ctx, js_object *o, js_string *key, int is_sym)
+int js_obj_delete_key_status(js_ctx *ctx, js_object *o, js_string *key,
+                             int is_sym, int *out)
 {
     js_prop *pr;
     long idx;
 
+    if (o->cls == JS_CLASS_PROXY) {
+        js_value trap, args[2], r;
+        int present;
+
+        if (proxy_get_trap(ctx, o, "deleteProperty", &trap,
+                           &present) != JS_OK)
+            return JS_THROW;
+        if (!present)
+            return js_obj_delete_key_status(ctx, o->proxy_target, key,
+                                            is_sym, out);
+        args[0] = js_object_value(o->proxy_target);
+        args[1] = proxy_key_value(ctx, key, is_sym);
+        if (proxy_invoke(ctx, o, trap, 2, args, &r) != JS_OK)
+            return JS_THROW;
+        *out = js_to_boolean(r);
+        return JS_OK;
+    }
     if (!is_sym) {
         if (o->cls == JS_CLASS_ARRAY) {
             idx = js_array_index(key);
             if (idx >= 0 && (uint32_t)idx < o->elen) {
-                if (o->integrity & JS_OBJ_SEALED)
-                    return 0;
+                if (o->integrity & JS_OBJ_SEALED) {
+                    *out = 0;
+                    return JS_OK;
+                }
                 if ((uint32_t)idx == o->elen - 1)
                     o->elen--;
                 else
                     o->elems[idx] = js_undefined();
-                return 1;
+                *out = 1;
+                return JS_OK;
             }
         } else if (js_is_typedarray_cls(o->cls)) {
             idx = js_array_index(key);
-            if (idx >= 0 && (uint32_t)idx < o->view_length)
-                return 0;
+            if (idx >= 0 && (uint32_t)idx < o->view_length) {
+                *out = 0;
+                return JS_OK;
+            }
         }
     }
     pr = js_own_prop_key(o, key, is_sym);
-    if (!pr)
-        return 1;
-    if (!(pr->flags & JS_P_CONFIG))
-        return 0;
+    if (!pr) {
+        *out = 1;
+        return JS_OK;
+    }
+    if (!(pr->flags & JS_P_CONFIG)) {
+        *out = 0;
+        return JS_OK;
+    }
     pr->flags = JS_P_DEAD;
     pr->value = js_undefined();
     pr->setter = js_undefined();
     (void)ctx;
-    return 1;
+    *out = 1;
+    return JS_OK;
+}
+
+int js_obj_delete_key(js_ctx *ctx, js_object *o, js_string *key, int is_sym)
+{
+    int out = 0;
+
+    if (js_obj_delete_key_status(ctx, o, key, is_sym, &out) != JS_OK)
+        return 0;
+    return out;
 }
 
 int js_obj_delete(js_ctx *ctx, js_object *o, js_string *key)
@@ -1264,15 +1572,44 @@ int js_obj_has_own(js_ctx *ctx, js_object *o, js_string *key)
     return js_obj_has_own_key(ctx, o, key, 0);
 }
 
-int js_obj_has_key(js_ctx *ctx, js_object *o, js_string *key, int is_sym)
+int js_obj_has_key_status(js_ctx *ctx, js_object *o, js_string *key,
+                          int is_sym, int *out)
 {
     js_object *p;
     int guard = 0;
 
+    if (o->cls == JS_CLASS_PROXY) {
+        js_value trap, args[2], r;
+        int present;
+
+        if (proxy_get_trap(ctx, o, "has", &trap, &present) != JS_OK)
+            return JS_THROW;
+        if (!present)
+            return js_obj_has_key_status(ctx, o->proxy_target, key,
+                                         is_sym, out);
+        args[0] = js_object_value(o->proxy_target);
+        args[1] = proxy_key_value(ctx, key, is_sym);
+        if (proxy_invoke(ctx, o, trap, 2, args, &r) != JS_OK)
+            return JS_THROW;
+        *out = js_to_boolean(r);
+        return JS_OK;
+    }
     for (p = o; p && guard < 1000; p = p->proto, guard++)
-        if (js_obj_has_own_key(ctx, p, key, is_sym))
-            return 1;
-    return 0;
+        if (js_obj_has_own_key(ctx, p, key, is_sym)) {
+            *out = 1;
+            return JS_OK;
+        }
+    *out = 0;
+    return JS_OK;
+}
+
+int js_obj_has_key(js_ctx *ctx, js_object *o, js_string *key, int is_sym)
+{
+    int out = 0;
+
+    if (js_obj_has_key_status(ctx, o, key, is_sym, &out) != JS_OK)
+        return 0;
+    return out;
 }
 
 int js_obj_has(js_ctx *ctx, js_object *o, js_string *key)
@@ -2747,7 +3084,7 @@ const char *js_typeof(js_value v)
     case JS_STRING:    return "string";
     case JS_SYMBOL:    return "symbol";
     default:
-        return v.u.obj->cls == JS_CLASS_FUNCTION ? "function" : "object";
+        return js_is_function(v) ? "function" : "object";
     }
 }
 

@@ -31,7 +31,7 @@ on-disk format), [net.md](net.md) (network stack), [testing.md](testing.md)
             |  init -> desktop / terminal / sh / browser / apps ... |
             |  libc/ (@krec), libgui/ 2.0, libweb/, libjs/, libtls/ |
             +---------------------------|---------------------------+
-                                        |  int 0x80 (syscalls 0..77)
+                                        |  int 0x80 (syscalls 0..92)
    ring 0   +---------------------------v---------------------------+
             |  syscall.c  (dispatch, caps/sandbox, copy-in/out)     |
             |                                                       |
@@ -116,7 +116,7 @@ initcall_run_level(INITCALL_DRIVER)         PCI + block/NIC driver binding
 net_init()          PCI NIC bring-up (RTL8139/e1000), DHCP with static fallback
 tcp_init()          client TCP state, out-of-order reassembly and SACK
 wm_init()           Avionics compositor (4 workspaces, resize, live theme state)
-syscall_init()      install int 0x80 dispatcher (0..77) and user_fault()
+syscall_init()      install int 0x80 dispatcher (0..92) and user_fault()
 initcall_run_level(INITCALL_LATE)
 smp_start_aps()     INIT/SIPI application processors into pinned idle tasks
 klog_hook_kprintf()
@@ -158,7 +158,7 @@ Built by `tools/mkimage.py` from the stage binaries, `kernel.bin` and
 | Input | `keyboard.c`, `mouse.c`, `input.c` | PS/2 keyboard + mouse and COM1 keys into shared event/input queues (`KEY_*`) |
 | FPU / Memory | `fpu.c`, `pmm.c`, `vmm.c`, `vm.c`, `kheap.c` | x87/SSE FXSAVE; E820 page bitmap; 4-level paging; lazy ELF/heap/stack faults + dynamic swap; kernel heap |
 | Processes / IPC | `proc.c`, `signal.c`, `pipe.c`, `pulse.c`, `parcel.c`, `switch.asm` | SMP-safe circular run queue, per-CPU current/slices, `proc_mark_current_idle()`, sleep/wake, signals, pipes, 128-slot Kernel Pulses ring, Talon typed parcels, Aerie `/dev/{procs,caps,parcels}` `@krec` views |
-| Userspace / Modules | `uproc.c`, `elf.c`, `usermode.asm`, `syscall.c`, `module.c`, `ksyms.c` | static/`ET_DYN` ELF64 loading, capability masks & path prefix unveiling (`SYS_SPAWN_CAPS`, `SYS_SANDBOX`), ring-3 dispatch (`0..77`), `.ko` modules |
+| Userspace / Modules | `uproc.c`, `elf.c`, `usermode.asm`, `syscall.c`, `module.c`, `ksyms.c` | static/`ET_DYN` ELF64 loading, capability masks & path prefix unveiling (`SYS_SPAWN_CAPS`, `SYS_SANDBOX`), ring-3 dispatch (`0..92`), `.ko` modules |
 | Compositor | `wm.c` | kernel window objects (`USER_WIN_BASE`..), 4 workspaces, pinning, live `SYS_WIN_RESIZE` remapping, `SYS_WM_THEME` broadcast |
 | Devices / Storage | `initcall.c`, `device.c`, `bus_pci.c`, `bus_platform.c`, `pci.c`, `ata.c`, `blockdev.c`, `kfs.c`, `vfs.c`, `mount.c`, `devfs.c` | unified initcall/bus/device model, ATA PIO + block devices, KFS v3 (33-block data+metadata redo journal, FIFO ticket `fs_lock`, atomic rename), VFS mounts + `/dev` devices and `@krec` tables |
 | Network | `rtl8139.c`, `e1000.c`, `net.c`, `net_checksum.c`, `dhcp.c`, `udp.c`, `dns.c`, `tcp.c`, `tcp_reassembly.c` | two PCI NICs, Ethernet/ARP/IPv4/ICMP/UDP/DNS (with Wave 9 TTL cache)/DHCP, full TCP with out-of-order reassembly, retransmission and SACK, `/dev/sockets` + Wave 9 `/dev/{net,arp,dns}` telemetry |
@@ -456,11 +456,12 @@ Full details, including the IRQ-context constraints: [net.md](net.md).
 
 | Module | Contents |
 |---|---|
-| `libc/` | `crt0.asm`, `syscall.asm`, `kestrel.c` (syscalls 0..77 + helpers), `stdio.c`, `stdlib.c` (`SYS_BRK` allocator), `string.c`, `krec.c` (`@krec` typed structured record parser/formatter) |
+| `libc/` | `crt0.asm`, `syscall.asm`, `kestrel.c` (syscalls 0..92 + helpers), `stdio.c`, `stdlib.c` (`SYS_BRK` allocator), `string.c`, `krec.c` (`@krec` typed structured record parser/formatter) |
 | `libgui/` | Avionics 2.0 immediate-mode widget toolkit: rounded surfaces, gradients, shadows, sparklines, AA bitmap fonts, live `KEV_THEME`/`KEV_RESIZE` handling, Talon clipboard, and `gui_editor` (`editor.c`) |
-| `libweb/` | HTML5 parser, mutable DOM, CSS cascade/variables/`calc()`/`light-dark()`/`@media`/Grid/Flexbox/`aspect-ratio`/`object-fit`/`outline`/2D `transform`/`text-overflow`, layout, multi-subpath SVG & paint, HTTP/1.1 Keep-Alive pool, Web Storage, Canvas 2D (`CanvasGradient`, `ImageData`) + rich Web APIs |
-| `libjs/` | ES6+ AST interpreter (`let`/`const` block scope + TDZ, `class`/`extends`/`super`, `async`/`await`, templates, destructuring, `Symbol`, `Map`/`Set`/`WeakMap`/`WeakSet`, all 9 TypedArrays + `DataView`, WHATWG `URL`, `structuredClone`, ES2022/2023 helpers, standalone `crypto.c` SHA-1/256/384/512 + `randomUUID`/`getRandomValues`, `AbortController`, `Blob`/`FormData`) |
+| `libweb/` | HTML5 parser, mutable DOM, CSS cascade/variables/`calc()`/`light-dark()`/`@media`/Grid/Flexbox/`aspect-ratio`/`object-fit`/`outline`/2D `transform`/`text-overflow`, layout, multi-subpath SVG & paint, HTTP/1.1 Keep-Alive and HTTP/2 over TLS 1.3 ALPN connection pooling, RFC 6455 WebSocket transport/jsdom binding, Web Storage, Canvas 2D (`CanvasGradient`, `ImageData`) + rich Web APIs |
+| `libjs/` | ES6+/modern AST interpreter (`let`/`const` block scope + TDZ, `class`/`extends`/`super`, `async`/`await`, generators, `Proxy`/`Reflect`, templates, destructuring, `Symbol`, `Map`/`Set`/`WeakMap`/`WeakSet`, all 9 TypedArrays + `DataView`, WHATWG `URL`, `structuredClone`, ES2022/2023 helpers, WebAssembly 1.0 via `kestrel_wasm`, standalone `crypto.c` SHA-1/256/384/512 + `randomUUID`/`getRandomValues`, `AbortController`, `Blob`/`FormData`) |
 | `libtls/` | TLS 1.3 client, X.509 certificate validator (up to 128 SANs), SHA-2, ChaCha20/Poly1305, AES-GCM |
+| `rust/` | `kestrel_slipstream` kernel typed capability message bus, `kestrel_wasm` WebAssembly 1.0 core engine used by `libjs`, and `kestrel_h2` HTTP/2 + HPACK client core used by `libweb` |
 | `libimg/` & `libz/` | PNG, GIF, BMP, baseline + progressive (`SOF2`) JPEG, ICO/CUR (PNG + 1/4/8/24/32-bpp DIB), standalone fixed-point SVG rasterizer, QOI, and Netpbm (`P1`–`P6`) decoders; deflate/inflate, CRC32, Adler32 |
 
 Headers live under `libc/include/` (plus library headers in `lib*/`).
@@ -485,7 +486,7 @@ userspace.
    are baked into compiled binaries.
 
    ```c
-   #define SYS_HOSTNAME  78  /* (buf, len) -> length copied */
+   #define SYS_HOSTNAME  93  /* (buf, len) -> length copied */
    ```
 
    Add any new struct here too, so kernel and libc always agree.

@@ -312,9 +312,12 @@ or by hand:
 qemu-img convert -O vmdk build/os.img build/kestrel.vmdk
 ```
 
-Create a VM with guest type "Other 64-bit", remove the default disk and
-attach `kestrel.vmdk` as an **IDE** disk. The same NIC caveat as
-VirtualBox applies.
+Create a VM with **BIOS/legacy firmware** (not UEFI) and guest type
+"Other 64-bit", remove the default disk and attach `kestrel.vmdk` as an
+**IDE** disk. For networking, select an **e1000 / Intel PRO/1000 MT
+(82540EM)** adapter; the kernel does not drive VMXNET3. Re-run the
+`qemu-img convert` command (or `make vm-images`) after
+rebuilding `build/os.img` to regenerate `build/kestrel.vmdk`.
 
 ## Running in Bochs
 

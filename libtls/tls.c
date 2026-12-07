@@ -701,6 +701,7 @@ struct tls_conn {
     int    ccs_sent, ccs_seen;
     int    got_close_notify, sent_close_notify;
     int    handshake_done;
+    int    timeout_nonfatal;
 
     /* our key shares */
     uint8_t client_random[32];
@@ -2588,10 +2589,13 @@ int tls_read(struct tls_conn *c, void *buf, int len)
                         "the server closed the connection without sending "
                         "close_notify, so the data may be incomplete");
         }
-        if (rc == TLS_E_TIMEOUT)
+        if (rc == TLS_E_TIMEOUT) {
+            if (c->timeout_nonfatal)
+                return TLS_E_TIMEOUT;
             return fail(c, TLS_E_TIMEOUT, -1,
                         "the server stopped sending (nothing arrived for "
                         "%d ms)", c->opt.timeout_ms);
+        }
         if (rc != TLS_OK)
             return rc;
 
@@ -2635,6 +2639,14 @@ int tls_write(struct tls_conn *c, const void *buf, int len)
     if (rc != TLS_OK)
         return fail(c, rc, -1, "the connection failed while sending data");
     return len;
+}
+
+int tls_set_timeout_nonfatal(struct tls_conn *c, int nonfatal)
+{
+    if (!c)
+        return TLS_E_INVAL;
+    c->timeout_nonfatal = !!nonfatal;
+    return TLS_OK;
 }
 
 int tls_set_timeout(struct tls_conn *c, int ms)
@@ -3235,10 +3247,27 @@ struct tls_conn *tls_connect(const char *host, int port,
  * ===================================================================== */
 
 static char g_transport_err[TLS_ERR_LEN];
+static char g_transport_alpn[32];
+static char g_transport_next_alpn[32];
+static int g_transport_next_alpn_set;
 
 const char *tls_last_transport_error(void)
 {
     return g_transport_err[0] ? g_transport_err : "no error";
+}
+
+const char *tls_last_transport_alpn(void)
+{
+    return g_transport_alpn;
+}
+
+void tls_transport_force_next_alpn(const char *alpn)
+{
+    if (!alpn)
+        alpn = "";
+    snprintf(g_transport_next_alpn, sizeof(g_transport_next_alpn),
+             "%s", alpn);
+    g_transport_next_alpn_set = 1;
 }
 
 static int tp_read(void *ctx, void *buf, int len)
@@ -3304,7 +3333,18 @@ int tls_transport_open(const char *host, int port, int timeout_ms,
         tls_options_default(&local);
     if (timeout_ms > 0)
         local.timeout_ms = timeout_ms;
+    /* This factory exists specifically for libweb's HTTP client.  Older
+     * embedders explicitly pass "http/1.1"; now that the client speaks
+     * HTTP/2 as well, offer both while keeping HTTP/1.1 as the fallback.
+     * Direct tls_connect() users are not rewritten. */
+    if (local.alpn && strcmp(local.alpn, "http/1.1") == 0)
+        local.alpn = "h2,http/1.1";
+    if (g_transport_next_alpn_set) {
+        local.alpn = g_transport_next_alpn[0] ? g_transport_next_alpn : 0;
+        g_transport_next_alpn_set = 0;
+    }
 
+    g_transport_alpn[0] = 0;
     c = tls_connect(host, port, &local, &err);
     if (!c) {
         snprintf(g_transport_err, sizeof(g_transport_err), "%s", err.msg);
@@ -3315,6 +3355,7 @@ int tls_transport_open(const char *host, int port, int timeout_ms,
         return err.code == TLS_E_DNS ? -4 : -5;
     }
     g_transport_err[0] = 0;
+    snprintf(g_transport_alpn, sizeof(g_transport_alpn), "%s", c->alpn);
     out->ctx = c;
     out->read = tp_read;
     out->write = tp_write;

@@ -635,12 +635,32 @@ fail:
     return -1;
 }
 
+/* SYS_MISSION_SPAWN has no k_spawn_caps sideband, so mission_spawn_cwd()
+ * passes the launch directory through the established trailing --cwd
+ * argument. Promote that argument to the same first-class startup metadata
+ * which SYS_SPAWN_CAPS supplies directly. The argument remains in argv for
+ * applications using the legacy convention. */
+static void pkg_adopt_trailing_cwd(struct uproc_pkg *pkg)
+{
+    const char *cwd;
+    size_t len;
+
+    if (!pkg->argc ||
+        strncmp(pkg->argv[pkg->argc - 1], "--cwd=", 6) != 0)
+        return;
+    cwd = pkg->argv[pkg->argc - 1] + 6;
+    len = strlen(cwd);
+    if (cwd[0] == '/' && len < sizeof(pkg->cwd))
+        memcpy(pkg->cwd, cwd, len + 1);
+}
+
 int uproc_spawn_mission_from_user(const char *upath, char *const *uargv,
                                  const struct k_mission_grant *grant, uint32_t *mission_id)
 {
     if (!spawn_user_allowed()) return -1;
     struct uproc_pkg *pkg = alloc_pkg_from_user(upath, uargv);
     if (!pkg) return -1;
+    pkg_adopt_trailing_cwd(pkg);
     int id = mission_create(grant, pkg->path);
     if (id < 0) { free_pkg(pkg); return -1; }
     pkg->mission_id = id;

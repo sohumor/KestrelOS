@@ -24,6 +24,7 @@ extern bool wm_keyboard_captured(void) __attribute__((weak));
 #include "tcp.h"
 #include "parcel.h"
 #include "mission.h"
+#include "slipstream.h"
 #include "net.h"
 #include "hda.h"
 
@@ -85,6 +86,7 @@ static const struct devdesc devtab[] = {
     { "caps",    DEV_CAPS,    0444 },
     { "parcels", DEV_PARCELS, 0444 },
     { "missions", DEV_MISSIONS, 0444 },
+    { "slipstream", DEV_SLIPSTREAM, 0444 },
     { "net",     DEV_NET,     0444 },
     { "arp",     DEV_ARP,     0444 },
     { "dns",     DEV_DNS,     0444 },
@@ -282,7 +284,8 @@ static bool is_krec_dev(int id)
 {
     return id == DEV_FLIGHT || id == DEV_PROCS || id == DEV_SOCKETS ||
            id == DEV_CAPS || id == DEV_PARCELS || id == DEV_MISSIONS ||
-           id == DEV_NET || id == DEV_ARP || id == DEV_DNS;
+           id == DEV_NET || id == DEV_ARP || id == DEV_DNS ||
+           id == DEV_SLIPSTREAM;
 }
 
 static uint32_t krec_dev_cap(int id)
@@ -318,6 +321,8 @@ static uint32_t render_krec_view(int id, char *buf, uint32_t cap)
         return parcel_snapshot_krec(buf, cap);
     case DEV_MISSIONS:
         return mission_snapshot_krec(buf, cap);
+    case DEV_SLIPSTREAM:
+        return slipstream_snapshot_krec(buf, cap);
     case DEV_NET:
         return net_snapshot_krec(buf, cap);
     case DEV_ARP:
@@ -686,6 +691,7 @@ static long devfs_op_read(struct file *f, void *buf, unsigned long n, int blocki
     case DEV_CAPS:
     case DEV_PARCELS:
     case DEV_MISSIONS:
+    case DEV_SLIPSTREAM:
     case DEV_NET:
     case DEV_ARP:
     case DEV_DNS:

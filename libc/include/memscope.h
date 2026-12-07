@@ -1,5 +1,9 @@
 #pragma once
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #include <stddef.h>
 
 struct k_mem_chunk;
@@ -27,3 +31,7 @@ void *k_mem_scope_alloc(k_mem_scope *scope, size_t bytes);
 /* Invalidates this scope's allocations and returns its backing credit.
  * The scope can be reused with the same budget after reset. */
 void k_mem_scope_reset(k_mem_scope *scope);
+
+#ifdef __cplusplus
+}
+#endif

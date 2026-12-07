@@ -1,5 +1,9 @@
 #pragma once
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* KestrelOS libc: heap, conversions, process exit (freestanding). */
 
 void *malloc(unsigned long size);
@@ -18,3 +22,9 @@ int abs(int v);
 #define RAND_MAX 0x7fffffff
 int rand(void);
 void srand(unsigned int seed);
+
+#ifdef __cplusplus
+}
+#endif
+
+void kestrel_wasm_abort(void);

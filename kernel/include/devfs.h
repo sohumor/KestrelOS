@@ -42,6 +42,7 @@
 #define DEV_DNS      18         /* DNS TTL cache @krec snapshot */
 /* 19-20 are DEV_AUDIO/DEV_MIXER, defined privately in devfs.c. */
 #define DEV_MISSIONS 21         /* mission grants and counters @krec snapshot */
+#define DEV_SLIPSTREAM 22      /* Slipstream ports @krec snapshot */
 
 /* Register the "devfs" filesystem type. Idempotent. */
 void devfs_init(void);

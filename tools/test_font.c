@@ -116,6 +116,31 @@ static int count_ink(const canvas *c, uint32_t bg)
     return n;
 }
 
+/* Ink centroid in canvas pixels, using the red channel as coverage.  The
+ * test canvases below are white ink over black, so red is the exact alpha. */
+static double centroid_x(const canvas *c)
+{
+    double num = 0.0, den = 0.0;
+    int x, y;
+
+    for (y = 0; y < c->s.h; y++)
+        for (x = 0; x < c->s.w; x++) {
+            unsigned a = (at(c, x, y) >> 16) & 0xFFu;
+
+            num += (x + 0.5) * a;
+            den += a;
+        }
+    return den ? num / den : 0.0;
+}
+
+/* Unpack one 4-bit pixel from the generated body coverage table. */
+static unsigned cov8_at(int glyph, int x, int y)
+{
+    unsigned b = gui_font_cov8x16[glyph * 8 * 16 / 2 + (y * 8 + x) / 2];
+
+    return (x & 1) ? (b >> 4) : (b & 0x0Fu);
+}
+
 /* --------------------------------------------------------- unit tests */
 
 static const char *const size_name[] = { "6x12", "8x16", "12x24", "16x32" };
@@ -178,6 +203,61 @@ static void test_faces(void)
           "font_for_height survives a nonsense size");
     check(font_for_height(2000000000, 0, 0)->h == 32,
           "font_for_height survives a huge size");
+}
+
+static void test_ui_scale(void)
+{
+    check(font_ui_scale_percent() == FONT_UI_SCALE_NORMAL,
+          "UI scale defaults to normal");
+    check(font_ui_scale_normalize(0) == FONT_UI_SCALE_NORMAL,
+          "zero scale means normal");
+    check(font_ui_scale_normalize(74) == FONT_UI_SCALE_SMALL,
+          "low percentage snaps to small");
+    check(font_ui_scale_normalize(125) == FONT_UI_SCALE_NORMAL,
+          "percentage ties snap downward");
+    check(font_ui_scale_normalize(176) == FONT_UI_SCALE_HUGE,
+          "high percentage snaps to huge");
+
+    font_ui_scale_set(FONT_UI_SCALE_NORMAL);
+    check(font_get_ui(FONT_BODY, 0, 0)->h == 16,
+          "normal body stays 8x16");
+    check(font_get_ui(FONT_BODY, 0, 0) ==
+          font_get_ui_exact(FONT_BODY, 0, 0), "normal picker is exact");
+
+    font_ui_scale_set(FONT_UI_SCALE_LARGE);
+    check(font_ui_scale_delta() == 1, "large scale shifts one tier");
+    check(font_get_ui(FONT_SMALL, 0, 0)->h == 16,
+          "large scale: small uses 8x16");
+    check(font_get_ui(FONT_BODY, 0, 0)->h == 24,
+          "large scale: body uses 12x24");
+    check(font_get_ui(FONT_LARGE, 0, 0)->h == 32,
+          "large scale: large uses 16x32");
+    check(font_get_ui(FONT_HUGE, 0, 0)->h == 32,
+          "large scale clamps at huge");
+    check(font_get_ui_exact(FONT_BODY, 0, 0)->h == 16,
+          "exact picker ignores scale");
+    check(font_for_height(16, 0, 0)->h == 16,
+          "pixel-height picker ignores scale");
+
+    font_ui_scale_set(FONT_UI_SCALE_HUGE);
+    check(font_ui_scale_delta() == 2, "huge scale shifts two tiers");
+    check(font_get_ui(FONT_BODY, 0, 0)->h == 32,
+          "huge scale: body uses 16x32");
+    check(font_get_ui(FONT_SMALL, 0, 0)->h == 24,
+          "huge scale: small uses 12x24");
+
+    font_ui_scale_set(FONT_UI_SCALE_SMALL);
+    check(font_ui_scale_delta() == -1, "small scale shifts down one tier");
+    check(font_get_ui(FONT_BODY, 0, 0)->h == 12,
+          "small scale: body uses 6x12");
+    check(font_get_ui(FONT_SMALL, 0, 0)->h == 12,
+          "small scale clamps at the smallest face");
+    check(font_get_ui(FONT_HUGE, 0, 0)->h == 24,
+          "small scale: huge uses 12x24");
+
+    font_ui_scale_set(FONT_UI_SCALE_NORMAL);
+    check(font_ui_scale_percent() == FONT_UI_SCALE_NORMAL,
+          "scale can be reset for subsequent tests");
 }
 
 static void test_metrics(void)
@@ -522,13 +602,173 @@ static void test_native_face_unchanged(void)
     checkf(bad == 0, "8x16 differs from the source bitmap in %ld places (%ld)",
            (long)bad, 0L);
 
-    /* And it is genuinely 1-bit: no intermediate colours anywhere. */
+    /* And it is genuinely 1-bit: no intermediate colours anywhere, even
+     * when the synthetic bold smear is enabled.  The centred partial-strength
+     * boldening is deliberately reserved for coverage faces. */
+    {
+        int wt;
+
+        for (wt = 0; wt < FONT_WEIGHT_COUNT; wt++) {
+            const struct font *bf = font_get(FONT_BODY, wt, FONT_ROMAN);
+            canvas cv = canvas_new(200, 20, 200, 0x000000);
+            font_rc r = { 0, 0, 200, 20 };
+            int mid = 0;
+
+            font_draw_text(&cv.s, r, 0, 2, "Handgloves 0123", bf,
+                           0xFFFFFFu, -1);
+            for (y = 0; y < 20; y++)
+                for (x = 0; x < 200; x++) {
+                    uint32_t v = at(&cv, x, y);
+
+                    if (v != 0 && v != 0xFFFFFFu)
+                        mid++;
+                }
+            checkf(mid == 0, "legacy 8x16 antialiased %ld pixels (weight %ld)",
+                   (long)mid, (long)wt);
+            canvas_free(&cv);
+        }
+    }
+}
+
+/* The UI body face is the same 8x16 design re-sampled to coverage.  The
+ * native bitmap remains attached to the face, coverage remains row-major
+ * with a four-byte row stride, edges genuinely use intermediate levels,
+ * and no glyph drifts far from the ink mass of the 1-bit original. */
+static void test_body_coverage_face(void)
+{
+    const struct font *legacy = font_get(FONT_BODY, FONT_REGULAR, FONT_ROMAN);
+    const struct font *ui = font_get_ui(FONT_BODY, FONT_REGULAR, FONT_ROMAN);
+    int wt, st, c, x, y;
+    int edge_total = 0, min_milli = 10000, max_milli = 0;
+    int space_cov = 0, fallback_edge = 0, fallback_full = 0;
+
+    check(legacy->cov == 0 && legacy->bits == &gui_font8x16[0][0],
+          "legacy body face remains the native bitmap");
+    check(ui->cov == gui_font_cov8x16,
+          "UI body face uses the generated coverage table");
+    check(ui->bits == &gui_font8x16[0][0],
+          "UI body face keeps the native bitmap as additive data");
+    check(font_for_height(16, FONT_REGULAR, FONT_ROMAN)->cov ==
+          gui_font_cov8x16, "font_for_height(16) picks the UI body face");
+
+    for (wt = 0; wt < FONT_WEIGHT_COUNT; wt++)
+        for (st = 0; st < FONT_STYLE_COUNT; st++) {
+            const struct font *f = font_get_ui(FONT_BODY, wt, st);
+
+            check(f->w == 8 && f->h == 16, "UI body cell size unchanged");
+            check(f->ascent == 12 && f->descent == 4,
+                  "UI body ascent/descent unchanged");
+            check(f->cap == 10 && f->xheight == 7,
+                  "UI body cap/x metrics unchanged");
+            check(f->weight == wt && f->style == st,
+                  "UI body reports its selectors");
+        }
+
+    /* Row stride and packing: H has vertical stems in columns 1 and 6,
+     * clean counters in between on row 3, and a solid crossbar on row 6. */
+    {
+        int h = 'H' - 0x20;
+
+        check(cov8_at(h, 1, 3) >= 14 && cov8_at(h, 6, 3) >= 14,
+              "body coverage row stride puts H stems on row 3");
+        check(cov8_at(h, 2, 3) == 0 && cov8_at(h, 5, 3) == 0,
+              "body coverage leaves H counters empty");
+        check(cov8_at(h, 1, 6) >= 14 && cov8_at(h, 4, 6) >= 14 &&
+              cov8_at(h, 6, 6) >= 14,
+              "body coverage row stride puts the H crossbar on row 6");
+    }
+
+    for (c = 0x20; c <= 0x7E; c++) {
+        int gi = c - 0x20;
+        int bits = 0, cov = 0, milli;
+
+        for (y = 0; y < 16; y++) {
+            unsigned row = gui_font8x16[gi][y];
+
+            for (x = 0; x < 8; x++) {
+                unsigned v = cov8_at(gi, x, y);
+
+                if (row & (0x80u >> x))
+                    bits++;
+                cov += (int)v;
+                if (c != ' ' && v > 0 && v < 15)
+                    edge_total++;
+                if (c == ' ')
+                    space_cov += (int)v;
+            }
+        }
+        if (!bits)
+            continue;
+        milli = cov * 1000 / (bits * 15);
+        if (milli < min_milli)
+            min_milli = milli;
+        if (milli > max_milli)
+            max_milli = milli;
+    }
+    check(space_cov == 0, "body coverage space is completely empty");
+    checkf(edge_total > 256, "only %ld intermediate edge pixels (%ld)",
+           (long)edge_total, 0L);
+    checkf(min_milli >= 850, "body coverage ink minimum %ld/1000 (%ld)",
+           (long)min_milli, 0L);
+    checkf(max_milli <= 1150, "body coverage ink maximum %ld/1000 (%ld)",
+           (long)max_milli, 0L);
+
+    for (y = 0; y < 16; y++)
+        for (x = 0; x < 8; x++) {
+            unsigned v = cov8_at(95, x, y);       /* fallback cell */
+
+            if (v == 15)
+                fallback_full = 1;
+            else if (v)
+                fallback_edge = 1;
+        }
+    check(fallback_full && fallback_edge,
+          "body coverage fallback has full ink and antialiased edges");
+
+    /* The generated body coverage deliberately records '.' at partial
+     * strength: it is the rounded end of a one-pixel stroke.  Rendering
+     * must nevertheless honour the native bitmap and make that designed
+     * ink full strength, otherwise punctuation is visibly weaker than the
+     * stems around it. */
+    {
+        canvas cv = canvas_new(16, 24, 16, 0x000000);
+        font_rc r = { 0, 0, 16, 24 };
+        int dot = '.' - 0x20;
+        int cap = 'A' - 0x20;
+        unsigned edge = cov8_at(cap, 2, 2) * 17u;
+        uint32_t want_edge = (edge << 16) | (edge << 8) | edge;
+
+        check(cov8_at(dot, 3, 10) > 0 && cov8_at(dot, 3, 10) < 15,
+              "the coverage table itself still records the soft dot");
+        check((gui_font8x16[dot][10] & (0x80u >> 3)) != 0,
+              "the native bitmap really does set the dot pixel");
+        font_draw_char(&cv.s, r, 4, 4, '.', ui, 0xFFFFFFu,
+                       FONT_TRANSPARENT);
+        check(at(&cv, 4 + 3, 4 + 10) == 0xFFFFFFu,
+              "UI body rendering anchors native bitmap ink at full strength");
+
+        canvas_free(&cv);
+        cv = canvas_new(16, 24, 16, 0x000000);
+        check((gui_font8x16[cap][2] & (0x80u >> 2)) == 0,
+              "the chosen A edge pixel is outside the native bitmap");
+        check(edge > 0 && edge < 255,
+              "the chosen A edge pixel has partial coverage");
+        font_draw_char(&cv.s, r, 4, 4, 'A', ui, 0xFFFFFFu,
+                       FONT_TRANSPARENT);
+        check(at(&cv, 4 + 2, 4 + 2) == want_edge,
+              "bitmap anchoring does not erase antialiased exterior edges");
+        canvas_free(&cv);
+    }
+
+    /* Rendering through the UI face must produce real intermediate pixel
+     * colours; the legacy face test above proves the same text is binary
+     * through font_get(). */
     {
         canvas cv = canvas_new(200, 20, 200, 0x000000);
         font_rc r = { 0, 0, 200, 20 };
         int mid = 0;
 
-        font_draw_text(&cv.s, r, 0, 2, "Handgloves 0123", f, 0xFFFFFFu, -1);
+        font_draw_text(&cv.s, r, 0, 2, "Handgloves 0123", ui, 0xFFFFFFu, -1);
         for (y = 0; y < 20; y++)
             for (x = 0; x < 200; x++) {
                 uint32_t v = at(&cv, x, y);
@@ -536,7 +776,8 @@ static void test_native_face_unchanged(void)
                 if (v != 0 && v != 0xFFFFFFu)
                     mid++;
             }
-        checkf(mid == 0, "8x16 antialiased %ld pixels (%ld)", (long)mid, 0L);
+        checkf(mid > 0, "UI body antialiased %ld pixels (%ld)",
+               (long)mid, 0L);
         canvas_free(&cv);
     }
 }
@@ -576,6 +817,42 @@ static void test_synthesis(void)
         canvas_free(&b);
         canvas_free(&c);
     }
+}
+
+/* Bold may add ink, but it may not move it: the old one-directional smear
+ * shifted a symmetric H by half a pixel at 8x16 (nearly a pixel at 16x32),
+ * which read as spacing jitter rather than weight.  The centred dilation
+ * must keep the centroid stationary and must put the same ink in both
+ * side bearings of a symmetric glyph. */
+static void test_bold_centering(void)
+{
+    font_rc all = { 0, 0, 40, 32 };
+    canvas reg = canvas_new(40, 32, 40, 0x000000);
+    canvas bold = canvas_new(40, 32, 40, 0x000000);
+    const struct font *fr = font_get_ui(FONT_BODY, FONT_REGULAR, FONT_ROMAN);
+    const struct font *fb = font_get_ui(FONT_BODY, FONT_BOLD, FONT_ROMAN);
+    double shift;
+    int x;
+
+    font_draw_char(&reg.s, all, 10, 4, 'H', fr, 0xFFFFFFu,
+                   FONT_TRANSPARENT);
+    font_draw_char(&bold.s, all, 10, 4, 'H', fb, 0xFFFFFFu,
+                   FONT_TRANSPARENT);
+    shift = centroid_x(&bold) - centroid_x(&reg);
+    if (shift < 0.0)
+        shift = -shift;
+    check(shift < 0.05, "bold keeps a symmetric glyph's ink centroid put");
+
+    /* Source row 4 of H has only its two vertical stems.  Every mirrored
+     * pair across the cell centre must carry identical coverage. */
+    for (x = 0; x < 4; x++)
+        check(at(&bold, 10 + x, 4 + 4) == at(&bold, 10 + 7 - x, 4 + 4),
+              "bold H has mirrored left/right side bearings");
+
+    check(count_ink(&bold, 0x000000) > count_ink(&reg, 0x000000),
+          "centred bold still adds ink");
+    canvas_free(&reg);
+    canvas_free(&bold);
 }
 
 /* Baselines: text of different sizes lines up when the caller subtracts
@@ -979,8 +1256,11 @@ static void sheet_zoom(const char *dir)
 
             for (i = 0; i < 4; i++) {
                 const struct font *f =
-                    font_get(sz, i == 1 ? FONT_BOLD : FONT_REGULAR,
-                             i == 2 ? FONT_ITALIC : FONT_ROMAN);
+                    sz == FONT_BODY
+                        ? font_get_ui(sz, i == 1 ? FONT_BOLD : FONT_REGULAR,
+                                      i == 2 ? FONT_ITALIC : FONT_ROMAN)
+                        : font_get(sz, i == 1 ? FONT_BOLD : FONT_REGULAR,
+                                   i == 2 ? FONT_ITALIC : FONT_ROMAN);
 
                 font_draw_text(&src.s, all, 2, y, rows[i], f, INK, -1);
                 y += size_h[sz] + 3;
@@ -1042,6 +1322,7 @@ static void sheet_small(const char *dir)
 int main(int argc, char **argv)
 {
     test_faces();
+    test_ui_scale();
     test_metrics();
     test_runs();
     test_blend();
@@ -1049,7 +1330,9 @@ int main(int argc, char **argv)
     test_degenerate_surfaces();
     test_coverage();
     test_native_face_unchanged();
+    test_body_coverage_face();
     test_synthesis();
+    test_bold_centering();
     test_baselines();
 
     printf("%d checks, %d failures\n", checks, failures);

@@ -1,0 +1,5 @@
+# Kestrel mission manifest
+app: Slipstream
+exec: /bin/slip
+mission: Inspect and message Slipstream services
+ipc: slip pulse

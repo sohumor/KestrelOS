@@ -1,5 +1,9 @@
 #pragma once
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* KestrelOS libc: formatted console I/O (freestanding).
  *
  * printf family supports: %s %c %d %i %u %x %X %p %lu %ld %lx %llu %lld
@@ -31,3 +35,7 @@ int putchar(int c);           /* writes one byte to fd 1, returns c */
  * (>= 0x80, see kestrel_abi.h) for special keys; ctrl-X arrives as
  * 1..26, ESC as 27. Returns EOF only on read error. */
 int getchar(void);
+
+#ifdef __cplusplus
+}
+#endif

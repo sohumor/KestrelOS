@@ -1,5 +1,9 @@
 #pragma once
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* KestrelOS user<->kernel ABI. Shared by the kernel and libc.
  *
  * Syscall convention: int 0x80
@@ -108,6 +112,12 @@
 #define SYS_WIN_RESIZE  77 /* (wid, new_w, new_h) -> 0/-1 */
 /* 78..82 stay reserved for IPv6 (see docs/ABI.md); Hangar takes 83. */
 #define SYS_HANGAR      83 /* (op, a, b, c): park/resume, see K_HANGAR_* */
+#define SYS_SLIP_OPEN   84 /* (const struct k_slip_open*) -> handle (>0) / -1 */
+#define SYS_SLIP_SEND   85 /* (handle, const struct k_slip_send*) -> msg_id / -1 err / -2 full */
+#define SYS_SLIP_RECV   86 /* (handle, const struct k_slip_recv*, struct k_slip_msg*) -> bytes / -2 timeout / -1 */
+#define SYS_SLIP_CLOSE  87 /* (handle) -> 0/-1 */
+#define SYS_SLIP_LIST   88 /* (index, struct k_slip_port_info*) -> 0/-1 end */
+#define SYS_WM_CONFIG   89 /* (K_WM_CFG_*, struct k_wm_config/k_wm_bind_table*) -> 0/-1 */
 #define SYS_MISSION_SPAWN 90 /* (path, argv, const struct k_mission_grant*, u32 *id_or_NULL) -> pid/-1 */
 #define SYS_MISSION_CTL   91 /* (id, op, arg) -> 0/-1 */
 #define SYS_MISSION_INFO  92 /* (index, struct k_mission_info*) -> 0/-1 */
@@ -295,8 +305,9 @@ struct k_netinfo6 {
 #define KEY_PGUP   0x86
 #define KEY_PGDN   0x87
 #define KEY_DELETE 0x88
-/* Window-manager shortcuts synthesized by the keyboard driver. Applications
- * ordinarily never see the first two: the compositor consumes them. */
+/* Window-manager action events. Applications ordinarily never see the first
+ * two: the compositor consumes them. Desktop-routed actions arrive as KEV_KEY
+ * events on the desktop window. */
 #define KEY_WM_NEXT  0x89  /* Alt-Tab */
 #define KEY_WM_CLOSE 0x8A  /* Alt-F4 */
 #define KEY_LAUNCHER 0x8B  /* Super key; routed to the desktop shell */
@@ -304,7 +315,24 @@ struct k_netinfo6 {
 #define KEY_WM_WS2   0x8D  /* Alt-2 */
 #define KEY_WM_WS3   0x8E  /* Alt-3 */
 #define KEY_WM_WS4   0x8F  /* Alt-4 */
+#define KEY_WM_FORMATION 0x91 /* Alt-F */
+#define KEY_WM_TERM       0x92  /* Alt-Enter */
+#define KEY_WM_FOCUS_PREV 0x93  /* Alt-K */
+#define KEY_WM_FOCUS_NEXT 0x94  /* Alt-J */
+#define KEY_WM_MASTER_DEC 0x95  /* Alt-H */
+#define KEY_WM_MASTER_INC 0x96  /* Alt-L */
+#define KEY_WM_SWAP       0x97  /* Alt-Shift-Enter/K */
+#define KEY_WM_FLOAT      0x98  /* Alt-V */
+#define KEY_WM_FULLSCREEN 0x99  /* Alt-M */
+#define KEY_WM_RELOAD     0x9A  /* Alt-Shift-R */
+#define KEY_WM_MOVE_WS1   0x9B  /* Alt-Shift-1 */
+#define KEY_WM_MOVE_WS2   0x9C  /* Alt-Shift-2 */
+#define KEY_WM_MOVE_WS3   0x9D  /* Alt-Shift-3 */
+#define KEY_WM_MOVE_WS4   0x9E  /* Alt-Shift-4 */
 #define KEY_MISSION  0x90  /* Ctrl-M */
+/* Routed to the desktop for a user exec binding; the event's x field is the
+ * kernel binding-table index so the command string never enters the kernel. */
+#define KEY_WM_EXEC  0x9F
 
 /* --- kernel log ---------------------------------------------------- */
 
@@ -411,9 +439,14 @@ struct k_wininfo {
 #define K_WIN_STATE_MINIMIZED       0x02U
 #define K_WIN_STATE_PINNED          0x04U
 #define K_WIN_STATE_MAXIMIZED       0x08U
+#define K_WIN_STATE_FLOATING        0x10U
+#define K_WIN_STATE_SCRATCHPAD      0x20U  /* in the scratchpad, hidden or shown */
+#define K_WIN_STATE_SCRATCHPAD_SHOWN 0x40U /* currently shown from the scratchpad */
 #define K_WIN_STATE_WS_SHIFT        8
 #define K_WIN_STATE_WS_MASK         0x03U
 #define K_WIN_STATE_ACTIVE_WS_SHIFT 10
+#define K_WIN_STATE_FORM_SHIFT 12
+#define K_WIN_STATE_FORM_MASK  0x07U
 
 struct k_winsummary {
     uint32_t wid;
@@ -433,6 +466,113 @@ struct k_winsummary {
 #define K_WIN_CTL_SWITCH_WS  5  /* wid = target workspace 0..3 */
 #define K_WIN_CTL_MOVE_WS    6  /* action = K_WIN_CTL_MOVE_WS | (ws << 8) */
 #define K_WIN_CTL_TOGGLE_PIN 7
+#define K_WIN_CTL_SET_FORMATION   8
+#define K_WIN_CTL_CYCLE_FORMATION 9
+#define K_WIN_CTL_FOCUS_DIR         10  /* wid = 0 previous, 1 next */
+#define K_WIN_CTL_SWAP_MASTER       11  /* wid target or 0xFFFFFFFF focused */
+#define K_WIN_CTL_MASTER_DELTA      12  /* wid = (uint32_t)(int32_t)delta */
+#define K_WIN_CTL_TOGGLE_FLOAT      13  /* wid target or 0xFFFFFFFF focused */
+#define K_WIN_CTL_TOGGLE_FULLSCREEN 14  /* wid target or 0xFFFFFFFF focused */
+#define K_WIN_CTL_CENTER            15  /* center the target frame on the work area */
+#define K_WIN_CTL_SET_SIZE          16  /* width in bits 8..19, height in 20..31 */
+#define K_WIN_CTL_SIZE_ACTION(w, h) \
+    ((uint32_t)K_WIN_CTL_SET_SIZE | (((uint32_t)(w) & 0xFFFU) << 8) | \
+     (((uint32_t)(h) & 0xFFFU) << 20))
+
+#define K_WM_FORM_FREE    0U
+#define K_WM_FORM_WINGMAN 1U
+#define K_WM_FORM_GRID    2U
+#define K_WM_FORM_DECK    3U
+#define K_WM_FORM_BSP     4U
+#define K_WM_FORM_MONOCLE 5U
+#define K_WM_FORM_COUNT   6U
+
+#define K_WM_TITLE_FULL    0U
+#define K_WM_TITLE_COMPACT 1U
+#define K_WM_TITLE_NONE    2U
+
+/* Kernel compositor caption/titlebar scale, in percent of the normal
+ * 8x16 face. These deliberately mirror libgui's discrete UI tiers; zero
+ * in k_wm_config is treated as normal for compatibility with zeroed
+ * configuration structs. */
+#define K_WM_FONT_SCALE_SMALL   75U
+#define K_WM_FONT_SCALE_NORMAL  100U
+#define K_WM_FONT_SCALE_LARGE   150U
+#define K_WM_FONT_SCALE_HUGE    200U
+
+#define K_WM_CFG_GET       0U
+#define K_WM_CFG_SET       1U
+#define K_WM_CFG_BIND_GET  2U
+#define K_WM_CFG_BIND_SET  3U
+
+/* Configurable WM key bindings. `key` is a PC scancode-set-1 make code in
+ * bits 0..7, with K_WM_BIND_KEY_EXTENDED set for E0-prefixed keys. Both
+ * super keys are normalized to K_WM_BIND_KEY_SUPER. Modifier matching is
+ * exact: extra modifiers do not activate a chord. */
+#define K_WM_BIND_MOD_SHIFT 0x01U
+#define K_WM_BIND_MOD_CTRL  0x02U
+#define K_WM_BIND_MOD_ALT   0x04U
+#define K_WM_BIND_MOD_SUPER 0x08U
+#define K_WM_BIND_MOD_MASK  0x0FU
+
+#define K_WM_BIND_KEY_EXTENDED 0x0100U
+#define K_WM_BIND_KEY_SUPER    (K_WM_BIND_KEY_EXTENDED | 0x5BU)
+
+#define K_WM_BIND_ACT_NONE             0U
+#define K_WM_BIND_ACT_FOCUS_CYCLE      1U  /* Alt-Tab style stack cycling */
+#define K_WM_BIND_ACT_FOCUS_PREV       2U
+#define K_WM_BIND_ACT_FOCUS_NEXT       3U
+#define K_WM_BIND_ACT_CLOSE            4U
+#define K_WM_BIND_ACT_FORMATION_CYCLE  5U
+#define K_WM_BIND_ACT_FORMATION_SET    6U  /* arg = K_WM_FORM_* */
+#define K_WM_BIND_ACT_WORKSPACE_SWITCH 7U  /* arg = workspace 0..3 */
+#define K_WM_BIND_ACT_WORKSPACE_MOVE   8U  /* arg = workspace 0..3 */
+#define K_WM_BIND_ACT_MASTER_INC       9U
+#define K_WM_BIND_ACT_MASTER_DEC       10U
+#define K_WM_BIND_ACT_SWAP_MASTER      11U
+#define K_WM_BIND_ACT_TOGGLE_FLOAT     12U
+#define K_WM_BIND_ACT_TOGGLE_FULLSCREEN 13U
+#define K_WM_BIND_ACT_LAUNCHER         14U
+#define K_WM_BIND_ACT_MISSION_CONTROL  15U
+#define K_WM_BIND_ACT_RELOAD_CONFIG    16U
+#define K_WM_BIND_ACT_EXEC_TERMINAL    17U
+#define K_WM_BIND_ACT_EXEC             18U  /* desktop owns the command string */
+#define K_WM_BIND_ACT_SCRATCHPAD_MOVE  19U
+#define K_WM_BIND_ACT_SCRATCHPAD_SHOW  20U
+#define K_WM_BIND_ACT_COUNT            21U
+
+#define K_WM_BIND_MAX 48U
+
+struct k_wm_bind {
+    uint16_t key;
+    uint8_t mods;
+    uint8_t action;
+    uint32_t arg;
+};
+
+struct k_wm_bind_table {
+    uint32_t count;
+    uint32_t reserved;
+    struct k_wm_bind entries[K_WM_BIND_MAX];
+};
+
+struct k_wm_config {
+    uint32_t default_formation;
+    uint32_t gaps_inner;
+    uint32_t gaps_outer;
+    uint32_t border_width;
+    uint32_t corner_radius;
+    uint32_t titlebar_mode;
+    uint32_t master_ratio_pct;
+    uint32_t focus_follows_mouse;
+    uint32_t hide_dock;
+    uint32_t top_inset;
+    uint32_t bottom_inset;
+    uint32_t anim_ms;
+    uint32_t border_active_rgb;
+    uint32_t border_inactive_rgb;
+    uint32_t font_scale;       /* K_WM_FONT_SCALE_* percent; 0 = normal */
+};
 
 /* Window event types */
 #define KEV_NONE        0
@@ -522,7 +662,8 @@ struct k_spawn_caps {
 #define K_TOPIC_NET    0x10U
 #define K_TOPIC_PARCEL 0x20U
 #define K_TOPIC_MISSION 0x40U
-#define K_TOPIC_ALL    0x7FU
+#define K_TOPIC_SLIP   0x80U
+#define K_TOPIC_ALL    0xFFU
 
 #define K_PULSE_PROC_SPAWN  1
 #define K_PULSE_PROC_EXIT   2
@@ -530,6 +671,7 @@ struct k_spawn_caps {
 #define K_PULSE_WIN_CLOSE   4
 #define K_PULSE_WIN_FOCUS   5
 #define K_PULSE_WIN_WS      6
+#define K_PULSE_WIN_FORM    19
 #define K_PULSE_THEME_SET   7
 #define K_PULSE_FS_CHANGE   8
 #define K_PULSE_NET_CHANGE  9
@@ -539,6 +681,10 @@ struct k_spawn_caps {
 #define K_PULSE_MISSION_DENY   13
 #define K_PULSE_MISSION_REVOKE 14
 #define K_PULSE_MISSION_END    15
+#define K_PULSE_SLIP_BIND      16
+#define K_PULSE_SLIP_MSG       17
+#define K_PULSE_SLIP_CLOSE     18
+#define K_PULSE_WM_CONFIG      20
 
 #define K_MISSION_MAX 16
 #define K_MISSION_PATHS 8
@@ -553,7 +699,8 @@ struct k_spawn_caps {
 #define K_MISSION_IPC_PULSE  2U
 #define K_MISSION_IPC_SIGNAL 4U
 #define K_MISSION_IPC_PIPE   8U
-#define K_MISSION_IPC_ALL    15U
+#define K_MISSION_IPC_SLIP   16U
+#define K_MISSION_IPC_ALL    31U
 enum k_mission_channel {
     K_MISSION_FS_READ, K_MISSION_FS_WRITE, K_MISSION_NET,
     K_MISSION_DISPLAY, K_MISSION_SPAWN, K_MISSION_IPC,
@@ -652,6 +799,76 @@ struct k_parcel_put {
     char label[48];
 };
 
+/* --- Slipstream typed capability message bus ------------------------- */
+
+#define K_SLIP_MAX_PORTS    24
+#define K_SLIP_QUEUE_DEPTH  16
+#define K_SLIP_MAX_PAYLOAD  2048
+#define K_SLIP_NAME_MAX     48
+#define K_SLIP_SCHEMA_MAX   48
+#define K_SLIP_VERB_MAX     24
+
+#define K_SLIP_OP_BIND      1U
+#define K_SLIP_OP_CONNECT   2U
+#define K_SLIP_FLAG_SAME_UID 0U
+#define K_SLIP_FLAG_PUBLIC   1U
+
+#define K_SLIP_TEXT   1U
+#define K_SLIP_KREC   2U
+#define K_SLIP_JSON   3U
+#define K_SLIP_BIN    4U
+#define K_SLIP_CMD    5U
+#define K_SLIP_REPLY  6U
+
+#define K_SLIP_E_FULL    (-2)
+#define K_SLIP_E_TIMEOUT (-2)
+
+struct k_slip_open {
+    uint32_t op;
+    uint32_t flags;
+    char name[K_SLIP_NAME_MAX];
+    char schema[K_SLIP_SCHEMA_MAX];
+};
+
+struct k_slip_send {
+    uint32_t kind;
+    uint32_t reply_handle;
+    uint32_t size;
+    uint32_t _pad;
+    uint64_t data;         /* user pointer to payload bytes */
+    char verb[K_SLIP_VERB_MAX];
+};
+
+struct k_slip_recv {
+    uint64_t buf;          /* user payload destination */
+    uint32_t bufsz;
+    uint32_t timeout_ms;
+};
+
+struct k_slip_msg {
+    uint64_t seq;
+    uint32_t msg_id;
+    uint32_t reply_handle;
+    int32_t sender_pid;
+    uint32_t sender_uid;
+    uint32_t kind;
+    uint32_t size;
+    char verb[K_SLIP_VERB_MAX];
+};
+
+struct k_slip_port_info {
+    uint32_t handle;
+    int32_t owner_pid;
+    uint32_t owner_uid;
+    uint32_t flags;
+    uint32_t queued;
+    uint32_t rx_msgs;
+    uint32_t tx_msgs;
+    uint32_t drops;
+    char name[K_SLIP_NAME_MAX];
+    char schema[K_SLIP_SCHEMA_MAX];
+};
+
 /* --- Compositor theme sync ------------------------------------------ */
 
 #define K_WM_MAX_WORKSPACES 4
@@ -681,3 +898,7 @@ struct k_wm_theme {
 #define USER_WIN_BASE   0x0000200000000000ULL
 #define USER_WIN_STRIDE 0x0000000001000000ULL
 #define USER_WIN_MAX    16
+
+#ifdef __cplusplus
+}
+#endif

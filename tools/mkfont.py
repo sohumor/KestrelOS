@@ -33,6 +33,7 @@ Usage
     python3 tools/mkfont.py --png sheet.png  # rendered proof sheet
 """
 
+import math
 import os
 import struct
 import sys
@@ -1513,6 +1514,80 @@ def build():
 
 
 # --------------------------------------------------------------------------
+# Bitmap -> continuous field -> coverage
+# --------------------------------------------------------------------------
+#
+# The userspace faces and the compositor's body-size caption face share this
+# re-sampler, so their 8x16 coverage tables are bit-for-bit identical.  The
+# algorithm is described at length in libgui/mkfont_user.py: reconstruct the
+# bitmap as a bilinear field, contour it, area-sample every target pixel,
+# and quantise the result to four bits.
+
+COVER_SUB = 8           # sub-samples per axis per target pixel
+COVER_LEVELS = 15       # 4-bit coverage: 0..15
+COVER_BODY_THRESHOLD = 0.49
+COVER_BODY_GAIN = 1.00
+
+
+def cov_bit(bm, x, y):
+    if x < 0 or y < 0 or x >= CELL_W or y >= CELL_H:
+        return 0.0
+    return 1.0 if bm[y] & (0x80 >> x) else 0.0
+
+
+def cov_field(bm, u, v):
+    """Bilinear reconstruction of the bitmap at source coordinate (u, v)."""
+    fx = u - 0.5
+    fy = v - 0.5
+    i = math.floor(fx)
+    j = math.floor(fy)
+    tx = fx - i
+    ty = fy - j
+    return (cov_bit(bm, i, j) * (1.0 - tx) * (1.0 - ty)
+            + cov_bit(bm, i + 1, j) * tx * (1.0 - ty)
+            + cov_bit(bm, i, j + 1) * (1.0 - tx) * ty
+            + cov_bit(bm, i + 1, j + 1) * tx * ty)
+
+
+def scale_coverage(bm, tw, th, thresh, gain):
+    """Return tw*th coverage levels (0..COVER_LEVELS), row-major."""
+    sx = CELL_W / float(tw)
+    sy = CELL_H / float(th)
+    out = []
+    for ty_ in range(th):
+        vs = [(ty_ + (b + 0.5) / COVER_SUB) * sy
+              for b in range(COVER_SUB)]
+        for tx_ in range(tw):
+            us = [(tx_ + (a + 0.5) / COVER_SUB) * sx
+                  for a in range(COVER_SUB)]
+            hit = 0
+            for v in vs:
+                for u in us:
+                    if cov_field(bm, u, v) >= thresh:
+                        hit += 1
+            cov = hit / float(COVER_SUB * COVER_SUB) * gain
+            if cov > 1.0:
+                cov = 1.0
+            # A light gamma lift keeps hairline edges visible on the dark
+            # avionics background without filling glyph counters.
+            cov = pow(cov, 1.0 / 1.4)
+            out.append(int(round(cov * COVER_LEVELS)))
+    return out
+
+
+def pack_coverage(cells, tw, th):
+    """Two 4-bit pixels per byte, low nibble = even x."""
+    data = []
+    for cell in cells:
+        for y in range(th):
+            for x in range(0, tw, 2):
+                lo = cell[y * tw + x]
+                hi = cell[y * tw + x + 1] if x + 1 < tw else 0
+                data.append(lo | (hi << 4))
+    return data
+
+
+# --------------------------------------------------------------------------
 # Emitters
 # --------------------------------------------------------------------------
 
@@ -1537,10 +1612,37 @@ def emit_c(path, glyphs, fallback):
     lines.append("const uint8_t font8x16_fallback[16] = {")
     lines.append("    " + ", ".join(f"0x{b:02X}" for b in fallback))
     lines.append("};")
+
+    cov_cells = [scale_coverage(g, CELL_W, CELL_H,
+                                COVER_BODY_THRESHOLD, COVER_BODY_GAIN)
+                 for g in list(glyphs) + [fallback]]
+    cov_data = pack_coverage(cov_cells, CELL_W, CELL_H)
+    if len(cov_data) != 96 * CELL_W * CELL_H // 2:
+        raise ValueError("coverage table size mismatch")
+    per = CELL_W * CELL_H // 2
+    step = CELL_W // 2
+    lines.append("")
+    lines.append("/* The same shapes re-sampled as 4-bit coverage for the")
+    lines.append(" * compositor's antialiased captions: two pixels per byte,")
+    lines.append(" * low nibble first, ASCII 0x20..0x7E then the fallback. */")
+    lines.append("const uint8_t font8x16_cov[FONT_COV_BYTES] = {")
+    for i in range(len(cov_cells)):
+        if i < len(glyphs):
+            ch = chr(FIRST + i)
+            shown = "\\\\" if ch == "\\" else ch
+            lines.append(f"    /* 0x{FIRST + i:02X}  '{shown}' */")
+        else:
+            lines.append("    /* fallback */")
+        cell = cov_data[i * per:(i + 1) * per]
+        for r in range(0, len(cell), step):
+            row = cell[r:r + step]
+            lines.append("    " + " ".join(f"0x{b:02X}," for b in row))
+    lines.append("};")
     lines.append("")
     with open(path, "w", newline="\n") as f:
         f.write("\n".join(lines))
-    print(f"mkfont: wrote {path} ({len(glyphs)} glyphs)")
+    print(f"mkfont: wrote {path} ({len(glyphs)} glyphs, "
+          f"{len(cov_data)} bytes of coverage)")
 
 
 def dump(glyphs, fallback, which):

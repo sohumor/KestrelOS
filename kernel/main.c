@@ -28,6 +28,7 @@
 #include "klog.h"
 #include "devfs.h"
 #include "wm.h"
+#include "slipstream.h"
 #include "initcall.h"
 #include "device.h"
 #include "random.h"
@@ -77,7 +78,7 @@ static void housekeeper(void *arg)
         tcp_tick();
         hda_poll();
         wm_tick();
-        task_sleep_ticks(2);         /* ~50 Hz */
+        task_sleep_ticks(1);         /* 100 Hz compositor tick */
     }
 }
 
@@ -159,6 +160,7 @@ void kmain(uint64_t bootinfo_phys)
     net_init();
     tcp_init();
     wm_init();
+    slipstream_init();
     hangar_init();
     syscall_init();
     initcall_run_level(INITCALL_LATE);

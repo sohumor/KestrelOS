@@ -25,16 +25,22 @@
 #define WM_WINDOW_MAX_W   2560
 #define WM_WINDOW_MAX_H   1440
 
-/* Decoration metrics, in case a panel or a shell wants to reason about the
- * space a decorated window occupies. The frame of a decorated window is
- * (x - 1, y - 1 - 30) sized (w + 2, h + 2 + 30). */
+/* Normal-scale decoration baselines, in case a panel or shell wants to
+ * reason about typical decorated-window geometry. These are not universal
+ * runtime metrics: titlebar_mode/font_scale scale the title height and the
+ * configurable border width replaces the border baseline. Query
+ * k_wm_config when exact current policy matters. */
 #define WM_DECOR_TITLE_H  30
 #define WM_DECOR_BORDER   1
 
 /* Geometry contract: struct k_wincreate's x/y and wm_sys_move's x/y are the
  * top-left corner of the CLIENT AREA (the pixel buffer), not of the frame.
- * The compositor then slides the window so the whole frame — title bar
- * included — stays on screen. */
+ * Create x/y is a placement hint for ordinary decorated windows in FREE
+ * formation: the compositor may offset it by the bounded cascade sequence so
+ * repeated launches do not stack exactly. NODECOR/DESKTOP shell surfaces are
+ * placed exactly, and tiling formations own final placement. In all cases
+ * the compositor slides the window so the whole frame — title bar included —
+ * stays on screen. */
 
 void wm_init(void);
 bool wm_active(void);
@@ -59,6 +65,7 @@ long wm_sys_move(uint64_t wid, int x, int y);
 long wm_sys_list(uint64_t index, uint64_t uout);
 long wm_sys_ctl(uint64_t wid, uint64_t action);
 long wm_sys_theme(uint64_t utheme);
+long wm_sys_config(uint64_t op, uint64_t ucfg);
 long wm_sys_resize(uint64_t wid, uint64_t w, uint64_t h);
 
 /* Hangar support. wm_hangar_window() describes the index-th window of

@@ -1,5 +1,9 @@
 #pragma once
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* KestrelOS libc: a minimal HTTP/1.1 client over plain TCP or libtls.
  * HTTPS uses TLS 1.3 with hostname, chain, validity and signature
  * verification enabled by default.
@@ -50,3 +54,7 @@ const char *http_strerror(int err);
 
 /* Reason phrase for a status code, "Unknown" if it is not one we know. */
 const char *http_status_text(int status);
+
+#ifdef __cplusplus
+}
+#endif

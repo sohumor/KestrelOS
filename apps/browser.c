@@ -32,12 +32,14 @@
 #include "../libweb/dom.h"
 #include "../libweb/css.h"
 #include "../libweb/http.h"
+#include "../libweb/ws.h"
 #include "../libweb/cookie.h"
 #include "../libweb/layout.h"
 #include "../libweb/paint.h"
 #include "../libweb/url.h"
 #include "../libweb/jsdom.h"
 #include "../libweb/storage.h"
+#include "../libweb/kestrel_proto.h"
 #include "../libimg/img.h"
 
 TLS_ASSERT_TRANSPORT_LAYOUT();
@@ -49,6 +51,10 @@ TLS_ASSERT_TRANSPORT_LAYOUT();
 #define RESOURCE_TOTAL_MAX (48UL * 1024UL * 1024UL)
 #define CSS_RESOURCE_MAX (1024UL * 1024UL)
 #define SCRIPT_RESOURCE_MAX (2UL * 1024UL * 1024UL)
+#define IMAGE_PRELOAD_TOTAL_MAX (16UL * 1024UL * 1024UL)
+#define IMAGE_ACCEPT_TYPES \
+    "image/png,image/jpeg,image/gif,image/bmp,image/svg+xml,image/x-icon," \
+    "*/*;q=0.5"
 #define JS_FETCH_MAX (8UL * 1024UL * 1024UL)
 #define RESOURCE_COUNT_MAX 192
 #define CSS_DEPTH_MAX 4
@@ -61,19 +67,35 @@ TLS_ASSERT_TRANSPORT_LAYOUT();
 
 #define WIN_W   900
 #define WIN_H   620
-#define TAB_H   26
-#define BAR_H   30
-#define BMARK_H 24
-#define FIND_H  26
-#define DEV_H   200
-#define DEV_HDR_H 24
-#define REPL_H  24
-#define STAT_H  20
+
+/* Browser chrome text uses the scale-aware UI face.  The constants below
+ * intentionally reduce to the historical fixed pixel values at the normal
+ * 8x16 tier, while larger UI tiers receive taller bars and wider measured
+ * controls.  Page layout continues to use libweb's own zoom-independent
+ * metrics; these helpers are strictly for browser chrome. */
+static int chrome_fw(void)
+{
+    return gui_ui_font_w();
+}
+
+static int chrome_fh(void)
+{
+    return gui_ui_font_h();
+}
+
+#define TAB_H   (chrome_fh() + 10)      /* 26 normally */
+#define BAR_H   (chrome_fh() + 14)      /* 30 normally */
+#define BMARK_H (chrome_fh() + 8)       /* 24 normally */
+#define FIND_H  (chrome_fh() + 10)      /* 26 normally */
+#define DEV_H   (200 + (chrome_fh() - 16) * 4)
+#define DEV_HDR_H (chrome_fh() + 8)     /* 24 normally */
+#define REPL_H  (chrome_fh() + 8)       /* 24 normally */
+#define STAT_H  (chrome_fh() + 4)       /* 20 normally */
 #define SB_W    12
 #define SELECT_SB_W 8
 #define PAD     6
-#define GLYPH_W GUI_FONT_W
-#define GLYPH_H GUI_FONT_H
+#define GLYPH_W chrome_fw()
+#define GLYPH_H chrome_fh()
 
 #define MAX_TABS        8
 #define CONSOLE_LOG_MAX 64
@@ -112,6 +134,7 @@ struct browser_tab;
 
 struct browser_runtime {
     struct tls_options tls;
+    struct ws_open_config websocket;
     struct http_client *http;
     struct css_stylesheet *ua;
     struct web_storage *local_storage;
@@ -147,11 +170,14 @@ struct browser_page {
     struct dom_document *doc;
     struct css_stylesheet *author;
     struct style_engine *styles;
+    struct css_anim_store *anim;
     struct lay_document *layout;
     struct jsdom *js;
     struct browser_runtime *runtime;
     struct browser_tab *tab;
     struct browser_image *images;
+    struct browser_preload_set *preloads;
+    struct browser_preload_set *image_preloads;
 
     unsigned long bytes;
     unsigned long resource_bytes;
@@ -421,7 +447,8 @@ static BROWSER_NOINLINE int url_supported(const char *s)
         return 0;
     ok = (url_parse(s, u) == URL_OK && u->has_scheme &&
           (str_ci_eq(u->scheme, "file") || str_ci_eq(u->scheme, "http") ||
-           str_ci_eq(u->scheme, "https")));
+           str_ci_eq(u->scheme, "https") ||
+           str_ci_eq(u->scheme, "kestrel")));
     free(u);
     return ok;
 }
@@ -476,7 +503,8 @@ static int canonicalize_inner(struct canon_work *w, const char *raw, char *out,
                 return -1;
             }
         }
-        url_normalize(&w->u, URL_N_ALL);
+        url_normalize(&w->u, str_ci_eq(w->u.scheme, "kestrel")
+                              ? URL_N_ALL & ~URL_N_EMPTY_PATH : URL_N_ALL);
         rc = url_serialize(&w->u, out, outsz);
         if (rc != URL_OK) {
             snprintf(err, errsz, "address is too long: %s",
@@ -712,6 +740,8 @@ static BROWSER_NOINLINE int runtime_init(struct browser_runtime *rt, int is_gui,
     }
     rt->store_live = 1;
     rt->tls.roots = roots;
+    ws_open_config_default(&rt->websocket);
+    rt->websocket.tls = &rt->tls;
 
     rc = TLS_REGISTER_HTTPS(&rt->tls);
     if (rc != HTTP_OK) {
@@ -1481,50 +1511,66 @@ make_error_source(const char *url, const char *message, unsigned long *out_len)
     return out;
 }
 
+struct local_url_work {
+    struct url u;
+    char path[URL_PATH_MAX];
+};
+
 static BROWSER_NOINLINE int
 read_local_url(const char *target, char **body, unsigned long *len, char *err,
                unsigned long errsz)
 {
-    struct url u;
+    struct local_url_work *w;
     struct k_stat st;
-    char path[URL_PATH_MAX];
     int fd;
     long n;
     unsigned long got = 0;
 
     *body = 0;
     *len = 0;
-    if (url_parse(target, &u) != URL_OK || !str_ci_eq(u.scheme, "file")) {
+    w = (struct local_url_work *)malloc(sizeof(*w));
+    if (!w) {
+        snprintf(err, errsz, "out of memory resolving local file URL");
+        return -1;
+    }
+    if (url_parse(target, &w->u) != URL_OK || !str_ci_eq(w->u.scheme, "file")) {
         snprintf(err, errsz, "malformed local file URL");
+        free(w);
         return -1;
     }
-    if (url_pct_decode(u.path, ~0UL, 0, path, sizeof(path)) < 0 ||
-        path[0] != '/') {
+    if (url_pct_decode(w->u.path, ~0UL, 0, w->path, sizeof(w->path)) < 0 ||
+        w->path[0] != '/') {
         snprintf(err, errsz, "local file path is invalid or too long");
+        free(w);
         return -1;
     }
-    if (stat_(path, &st) != 0) {
-        snprintf(err, errsz, "no such file: %s", path);
+    if (stat_(w->path, &st) != 0) {
+        snprintf(err, errsz, "no such file: %s", w->path);
+        free(w);
         return -1;
     }
     if (st.is_dir) {
-        snprintf(err, errsz, "%s is a directory", path);
+        snprintf(err, errsz, "%s is a directory", w->path);
+        free(w);
         return -1;
     }
     if ((unsigned long)st.size > FETCH_MAX) {
         snprintf(err, errsz, "%s is too large (%lu bytes; limit %lu)",
-                 path, (unsigned long)st.size, FETCH_MAX);
+                 w->path, (unsigned long)st.size, FETCH_MAX);
+        free(w);
         return -1;
     }
-    fd = open(path, O_RDONLY);
+    fd = open(w->path, O_RDONLY);
     if (fd < 0) {
-        snprintf(err, errsz, "cannot open %s (permission denied?)", path);
+        snprintf(err, errsz, "cannot open %s (permission denied?)", w->path);
+        free(w);
         return -1;
     }
     *body = (char *)malloc((unsigned long)st.size + 1);
     if (!*body) {
         close(fd);
-        snprintf(err, errsz, "out of memory reading %s", path);
+        snprintf(err, errsz, "out of memory reading %s", w->path);
+        free(w);
         return -1;
     }
     while (got < (unsigned long)st.size) {
@@ -1533,7 +1579,8 @@ read_local_url(const char *target, char **body, unsigned long *len, char *err,
             close(fd);
             free(*body);
             *body = 0;
-            snprintf(err, errsz, "read failed for %s", path);
+            snprintf(err, errsz, "read failed for %s", w->path);
+            free(w);
             return -1;
         }
         if (n == 0)
@@ -1543,6 +1590,7 @@ read_local_url(const char *target, char **body, unsigned long *len, char *err,
     close(fd);
     (*body)[got] = 0;
     *len = got;
+    free(w);
     return 0;
 }
 
@@ -1582,34 +1630,56 @@ static int rel_has_token(const char *rel, const char *token)
     return 0;
 }
 
-static int resource_url(struct browser_page *p, const char *base,
-                        const char *ref, char *out, unsigned long outsz,
-                        char *err, unsigned long errsz)
+struct resource_url_work {
+    struct url page;
+    struct url u;
+};
+
+static BROWSER_NOINLINE int resource_url(struct browser_page *p, const char *base,
+                                         const char *ref, char *out,
+                                         unsigned long outsz,
+                                         char *err, unsigned long errsz)
 {
-    struct url page, u;
+    struct resource_url_work *w;
+    int rc = 0;
 
     if (!ref || !*ref ||
         url_resolve_str(base ? base : p->base_url, ref, out, outsz) !=
-            URL_OK ||
-        url_parse(out, &u) != URL_OK || !u.has_scheme ||
-        (!str_ci_eq(u.scheme, "file") && !str_ci_eq(u.scheme, "http") &&
-         !str_ci_eq(u.scheme, "https"))) {
+            URL_OK) {
         snprintf(err, errsz, "unsupported or malformed resource URL");
         return -1;
     }
-    if (url_parse(p->url, &page) == URL_OK) {
-        if (str_ci_eq(page.scheme, "https") && !str_ci_eq(u.scheme, "https")) {
+    w = (struct resource_url_work *)malloc(sizeof(*w));
+    if (!w) {
+        snprintf(err, errsz, "out of memory checking resource URL");
+        return -1;
+    }
+    if (url_parse(out, &w->u) != URL_OK || !w->u.has_scheme ||
+        (!str_ci_eq(w->u.scheme, "file") && !str_ci_eq(w->u.scheme, "http") &&
+         !str_ci_eq(w->u.scheme, "https") &&
+         !str_ci_eq(w->u.scheme, "kestrel"))) {
+        snprintf(err, errsz, "unsupported or malformed resource URL");
+        free(w);
+        return -1;
+    }
+    if (url_parse(p->url, &w->page) == URL_OK) {
+        if (str_ci_eq(w->page.scheme, "https") &&
+            !str_ci_eq(w->u.scheme, "https")) {
             snprintf(err, errsz, "blocked insecure mixed content");
-            return -1;
-        }
-        if ((str_ci_eq(page.scheme, "http") ||
-             str_ci_eq(page.scheme, "https")) &&
-            str_ci_eq(u.scheme, "file")) {
+            rc = -1;
+        } else if ((str_ci_eq(w->page.scheme, "http") ||
+                    str_ci_eq(w->page.scheme, "https")) &&
+                   str_ci_eq(w->u.scheme, "file")) {
             snprintf(err, errsz, "blocked network access to a local file");
-            return -1;
+            rc = -1;
+        } else if (str_ci_eq(w->u.scheme, "kestrel") &&
+                   !str_ci_eq(w->page.scheme, "kestrel")) {
+            snprintf(err, errsz, "blocked cross-origin kestrel access");
+            rc = -1;
         }
     }
-    return 0;
+    free(w);
+    return rc;
 }
 
 static const char *accept_to_net_kind(const char *accept)
@@ -1623,13 +1693,758 @@ static const char *accept_to_net_kind(const char *accept)
     return "res";
 }
 
+/* ------------------------------------------------------------------ *
+ * Head/subresource preloading
+ *
+ * The main document is already complete when the DOM exists.  At that
+ * point external stylesheets and classic scripts are independent byte
+ * streams even though their later application is strictly ordered: CSS is
+ * concatenated in document order and classic scripts still execute one at
+ * a time in document order.  Take advantage of that separation by issuing
+ * the first small wave of same-page HTTPS GETs through http_fetch_many().
+ * Visible static images form a second bounded wave once the cascade is known
+ * and before layout asks for their intrinsic sizes.  Only transport successes
+ * are consumed here; redirects, HTTP errors and multiplexing failures fall
+ * back to the ordinary serialized fetcher when the ordered pipeline reaches
+ * that resource.
+ * ------------------------------------------------------------------ */
+
+#define PRELOAD_KIND_NONE   0
+#define PRELOAD_KIND_CSS    1
+#define PRELOAD_KIND_SCRIPT 2
+#define PRELOAD_KIND_IMAGE  3
+#define PRELOAD_MAX         HTTP_FETCH_MANY_MAX
+
+/* The first wave is one batch wide.  Up to three dependent @import waves
+ * may follow it, also one batch wide each.  The storage bound therefore
+ * matches the speculative dependency depth rather than growing with the
+ * import fan-out of a hostile stylesheet. */
+#define CSS_IMPORT_PRELOAD_DEPTH_MAX 3
+#define CSS_IMPORT_PRELOAD_TOTAL_MAX CSS_TOTAL_MAX
+#define PRELOAD_STORAGE_MAX \
+    (PRELOAD_MAX * (CSS_IMPORT_PRELOAD_DEPTH_MAX + 1))
+
+struct browser_preload_entry {
+    char *url;
+    int kind;
+    int status;                     /* HTTP status, or a negative HTTP_E* */
+    int ready;
+    int css_import;                 /* dependent-wave CSS, aggregate capped */
+    struct resource_body body;
+};
+
+struct browser_preload_set {
+    struct browser_preload_entry entries[PRELOAD_STORAGE_MAX];
+    unsigned int count;
+    unsigned int issued;            /* entries already given to a fetch wave */
+    unsigned long css_import_bytes; /* live dependent-wave body budget */
+};
+
+struct preload_body_sink {
+    struct bytebuf buf;
+    unsigned long *wave_bytes;
+    unsigned long wave_limit;
+};
+
+struct preload_fetch_work {
+    struct http_request requests[PRELOAD_MAX];
+    struct http_response responses[PRELOAD_MAX];
+    int errors[PRELOAD_MAX];
+    unsigned char order[PRELOAD_MAX];
+    char origins[PRELOAD_MAX][URL_HOST_MAX + 32];
+    struct preload_body_sink sinks[PRELOAD_MAX];
+    unsigned long image_bytes;
+    unsigned long css_import_bytes;
+};
+
+static int script_type_supported(const char *type);
+static void preload_cache_store(struct browser_page *p, const char *absolute,
+                                const struct http_response *res);
+
+static void preload_set_free(struct browser_preload_set *ps)
+{
+    unsigned int i;
+
+    if (!ps)
+        return;
+    for (i = 0; i < ps->count; i++) {
+        free(ps->entries[i].url);
+        resource_body_free(&ps->entries[i].body);
+    }
+    free(ps);
+}
+
+static int preload_kind_for_accept(const char *accept)
+{
+    if (accept && str_ci_contains(accept, "text/css"))
+        return PRELOAD_KIND_CSS;
+    if (accept && str_ci_contains(accept, "image/"))
+        return PRELOAD_KIND_IMAGE;
+    if (accept && str_ci_contains(accept, "javascript"))
+        return PRELOAD_KIND_SCRIPT;
+    return PRELOAD_KIND_NONE;
+}
+
+static struct browser_preload_entry *
+preload_set_find(struct browser_preload_set *ps, const char *absolute, int kind)
+{
+    unsigned int i;
+
+    if (!ps || !absolute)
+        return 0;
+    for (i = 0; i < ps->count; i++)
+        if (ps->entries[i].kind == kind &&
+            !strcmp(ps->entries[i].url, absolute))
+            return &ps->entries[i];
+    return 0;
+}
+
+static struct browser_preload_entry *
+preload_find(struct browser_page *p, const char *absolute, int kind)
+{
+    if (!p)
+        return 0;
+    if (kind == PRELOAD_KIND_IMAGE)
+        return preload_set_find(p->image_preloads, absolute, kind);
+    return preload_set_find(p->preloads, absolute, kind);
+}
+
+static BROWSER_NOINLINE void preload_origin(const char *absolute, char *out,
+                                            unsigned long outsz)
+{
+    struct url *u;
+
+    if (outsz)
+        out[0] = 0;
+    u = (struct url *)malloc(sizeof(*u));
+    if (!u)
+        return;
+    if (url_parse(absolute, u) == URL_OK) {
+        url_normalize(u, URL_N_PORT | URL_N_DOTS | URL_N_EMPTY_PATH);
+        (void)url_origin(u, out, outsz);
+    }
+    free(u);
+}
+
+/* http_fetch_many() multiplexes contiguous same-origin entries.  Resource
+ * discovery is in document order, which may alternate origins, so stable-sort
+ * only the network issue order by origin here.  Consumption still looks entries
+ * up by URL and therefore remains in document/cascade/execution order. */
+static unsigned int preload_issue_order(struct browser_preload_set *ps,
+                                        unsigned int start,
+                                        unsigned int count,
+                                        struct preload_fetch_work *w)
+{
+    unsigned int used = 0;
+    unsigned int out = 0;
+    unsigned int i, j;
+
+    for (i = 0; i < count; i++)
+        preload_origin(ps->entries[start + i].url, w->origins[i],
+                       sizeof(w->origins[i]));
+    for (i = 0; i < count; i++) {
+        if (used & (1u << i))
+            continue;
+        w->order[out++] = (unsigned char)i;
+        used |= 1u << i;
+        for (j = i + 1; j < count; j++) {
+            if (!(used & (1u << j)) &&
+                !strcmp(w->origins[i], w->origins[j])) {
+                w->order[out++] = (unsigned char)j;
+                used |= 1u << j;
+            }
+        }
+    }
+    return out;
+}
+
+static const char *preload_accept_for_kind(int kind)
+{
+    if (kind == PRELOAD_KIND_CSS)
+        return "text/css,*/*;q=0.1";
+    if (kind == PRELOAD_KIND_IMAGE)
+        return IMAGE_ACCEPT_TYPES;
+    return "text/javascript,application/javascript,*/*;q=0.1";
+}
+
+static unsigned long preload_max_for_kind(int kind)
+{
+    if (kind == PRELOAD_KIND_CSS)
+        return CSS_RESOURCE_MAX;
+    if (kind == PRELOAD_KIND_IMAGE)
+        return RESOURCE_MAX;
+    return SCRIPT_RESOURCE_MAX;
+}
+
+/* Image and dependent-CSS responses use a sink rather than eight independent
+ * response buffers so each wave has one hard byte budget.  Individual entries
+ * still use their ordinary per-resource caps; the aggregate cap only decides
+ * whether the speculative optimization may retain them all before the ordered
+ * pipeline consumes them. */
+static int preload_body_sink(void *user, const void *data, unsigned long len)
+{
+    struct preload_body_sink *sink = (struct preload_body_sink *)user;
+    unsigned long used = *sink->wave_bytes;
+
+    if (used >= sink->wave_limit || len > sink->wave_limit - used)
+        return -1;
+    if (buf_add(&sink->buf, (const char *)data, len) != 0)
+        return -1;
+    *sink->wave_bytes = used + len;
+    return 0;
+}
+
+static int preload_entry_uses_sink(const struct browser_preload_entry *e)
+{
+    return e->kind == PRELOAD_KIND_IMAGE ||
+           (e->kind == PRELOAD_KIND_CSS && e->css_import);
+}
+
+static BROWSER_NOINLINE void
+preload_fetch_batch(struct browser_page *p, struct browser_preload_set *ps,
+                    int allow_single)
+{
+    struct preload_fetch_work *w;
+    unsigned int start, count, batch, i;
+
+    if (!ps || ps->issued >= ps->count)
+        return;
+    start = ps->issued;
+    count = ps->count - start;
+    if (count < (allow_single ? 1u : 2u)) {
+        /* Keep the historical no-op for a lone first-wave resource, but mark
+         * it issued so a later dependent wave cannot accidentally mix it into
+         * a batch after the ordered pipeline has started. */
+        ps->issued = ps->count;
+        return;
+    }
+    batch = count;
+    if (batch > PRELOAD_MAX)
+        batch = PRELOAD_MAX;
+    ps->issued = start + batch;
+    w = (struct preload_fetch_work *)calloc(1, sizeof(*w));
+    if (!w)
+        return;
+    w->css_import_bytes = ps->css_import_bytes;
+    if (preload_issue_order(ps, start, batch, w) != batch) {
+        free(w);
+        return;
+    }
+    for (i = 0; i < batch; i++) {
+        struct browser_preload_entry *e = &ps->entries[start + w->order[i]];
+
+        w->requests[i].method = "GET";
+        w->requests[i].url = e->url;
+        w->requests[i].accept = preload_accept_for_kind(e->kind);
+        w->requests[i].max_body = preload_max_for_kind(e->kind);
+        w->requests[i].flags = HTTP_F_NO_CACHE | HTTP_F_NO_REDIRECT;
+        if (preload_entry_uses_sink(e)) {
+            w->sinks[i].buf.limit = preload_max_for_kind(e->kind);
+            if (e->kind == PRELOAD_KIND_IMAGE) {
+                w->sinks[i].wave_bytes = &w->image_bytes;
+                w->sinks[i].wave_limit = IMAGE_PRELOAD_TOTAL_MAX;
+            } else {
+                w->sinks[i].wave_bytes = &w->css_import_bytes;
+                w->sinks[i].wave_limit = CSS_IMPORT_PRELOAD_TOTAL_MAX;
+            }
+            w->requests[i].sink = preload_body_sink;
+            w->requests[i].sink_user = &w->sinks[i];
+        }
+    }
+    (void)http_fetch_many(p->runtime->http, w->requests, w->responses,
+                          w->errors, batch);
+    for (i = 0; i < batch; i++) {
+        struct browser_preload_entry *e = &ps->entries[start + w->order[i]];
+        struct http_response *res = &w->responses[i];
+        struct preload_body_sink *sink = &w->sinks[i];
+        int uses_sink = preload_entry_uses_sink(e);
+
+        if (w->errors[i] != HTTP_OK) {
+            e->status = w->errors[i];
+            http_response_free(res);
+            continue;
+        }
+        e->status = res->status;
+        if (uses_sink) {
+            struct http_response cache_view = *res;
+
+            cache_view.body = sink->buf.p ? sink->buf.p : (char *)"";
+            cache_view.body_len = sink->buf.n;
+            preload_cache_store(p, e->url, &cache_view);
+        } else {
+            preload_cache_store(p, e->url, res);
+        }
+        if (res->status >= 200 && res->status < 300) {
+            if (uses_sink) {
+                e->body.data = sink->buf.p;
+                e->body.len = sink->buf.n;
+                sink->buf.p = 0;
+                sink->buf.n = 0;
+                sink->buf.cap = 0;
+                if (!e->body.data) {
+                    e->body.data = (char *)malloc(1);
+                    if (e->body.data)
+                        e->body.data[0] = 0;
+                }
+            } else {
+                e->body.data = res->body;
+                e->body.len = res->body_len;
+                res->body = 0;
+                res->body_len = 0;
+            }
+            e->body.url = str_dup(res->final_url ? res->final_url : e->url);
+            if (e->body.data && e->body.url)
+                e->ready = 1;
+            else
+                resource_body_free(&e->body);
+        }
+        http_response_free(res);
+    }
+    for (i = 0; i < batch; i++)
+        free(w->sinks[i].buf.p);
+    /* Failed sink bytes have just been released and successful bytes may have
+     * moved into entries, while entries consumed by the ordered pipeline have
+     * zeroed bodies.  Recompute the live speculative total so one oversized or
+     * aborted wave cannot permanently poison later dependent waves. */
+    ps->css_import_bytes = 0;
+    for (i = 0; i < ps->count; i++)
+        if (ps->entries[i].kind == PRELOAD_KIND_CSS &&
+            ps->entries[i].css_import)
+            ps->css_import_bytes += ps->entries[i].body.len;
+    free(w);
+}
+
+struct preload_key_work {
+    struct url u;
+    char serialized[URL_MAX];
+};
+
+static BROWSER_NOINLINE int preload_cache_key(const char *absolute, char *out,
+                                              unsigned long outsz)
+{
+    struct preload_key_work *w;
+    int n, rc = -1;
+
+    w = (struct preload_key_work *)malloc(sizeof(*w));
+    if (!w)
+        return -1;
+    if (url_parse(absolute, &w->u) == URL_OK) {
+        url_normalize(&w->u, URL_N_PORT | URL_N_DOTS | URL_N_EMPTY_PATH);
+        if (url_serialize(&w->u, w->serialized, sizeof(w->serialized)) ==
+            URL_OK) {
+            n = snprintf(out, outsz, "GET %s", w->serialized);
+            rc = (n >= 0 && n < (int)outsz) ? 0 : -1;
+        }
+    }
+    free(w);
+    return rc;
+}
+
+/* Do not let the optimization cannibalize the ordinary cache: entries that
+ * are already fresh use the serialized cache-hit path, and stale entries keep
+ * their cheap conditional revalidation.  Only true misses join the parallel
+ * wave; their responses are stored below after the batch completes. */
+static BROWSER_NOINLINE int preload_cache_is_miss(struct browser_page *p,
+                                                  const char *absolute)
+{
+    struct http_cache *cache = http_client_cache(p->runtime->http);
+    char *key;
+    long now;
+    int miss;
+
+    if (!cache)
+        return 1;
+    key = (char *)malloc(URL_MAX + 16);
+    if (!key)
+        return 0;
+    if (preload_cache_key(absolute, key, URL_MAX + 16) != 0) {
+        free(key);
+        return 0;
+    }
+    now = syscall(SYS_TIME, 0, 0, 0, 0);
+    miss = http_cache_lookup(cache, key, now, 0, 0) == HTTP_CACHE_MISS;
+    free(key);
+    return miss;
+}
+
+static BROWSER_NOINLINE void preload_cache_store(struct browser_page *p,
+                                                 const char *absolute,
+                                                 const struct http_response *res)
+{
+    struct http_cache *cache = http_client_cache(p->runtime->http);
+    struct bytebuf raw;
+    char *key;
+    long now;
+    int i;
+
+    if (!cache || !res || (res->status >= 300 && res->status < 400))
+        return;
+    key = (char *)malloc(URL_MAX + 16);
+    if (!key)
+        return;
+    if (preload_cache_key(absolute, key, URL_MAX + 16) != 0) {
+        free(key);
+        return;
+    }
+    memset(&raw, 0, sizeof(raw));
+    raw.limit = HTTP_HEADERS_MAX;
+    for (i = 0; i < res->nheaders; i++) {
+        if (buf_add(&raw, res->headers[i].name,
+                    strlen(res->headers[i].name)) != 0 ||
+            buf_add(&raw, ": ", 2) != 0 ||
+            buf_add(&raw, res->headers[i].value,
+                    strlen(res->headers[i].value)) != 0 ||
+            buf_add(&raw, "\n", 1) != 0) {
+            free(raw.p);
+            free(key);
+            return;
+        }
+    }
+    now = syscall(SYS_TIME, 0, 0, 0, 0);
+    (void)http_cache_store(cache, key, res->status,
+                           raw.p ? raw.p : "",
+                           res->body ? res->body : "", res->body_len,
+                           now, "GET");
+    free(raw.p);
+    free(key);
+}
+
+static int preload_candidate_cap(struct browser_page *p,
+                                 struct browser_preload_set *ps,
+                                 const char *absolute, int kind,
+                                 unsigned int cap, int css_import)
+{
+    struct browser_preload_entry *e;
+
+    if (!ps || ps->count >= cap || !url_is_scheme(absolute, "https") ||
+        preload_set_find(ps, absolute, kind) ||
+        !preload_cache_is_miss(p, absolute))
+        return 0;
+    e = &ps->entries[ps->count];
+    memset(e, 0, sizeof(*e));
+    e->url = str_dup(absolute);
+    if (!e->url)
+        return 0;
+    e->kind = kind;
+    e->css_import = css_import;
+    ps->count++;
+    return 1;
+}
+
+static int preload_candidate(struct browser_page *p,
+                             struct browser_preload_set *ps,
+                             const char *absolute, int kind)
+{
+    return preload_candidate_cap(p, ps, absolute, kind, PRELOAD_MAX, 0);
+}
+
+struct preload_import_scan_work {
+    struct css_media env;
+    char absolute[URL_MAX];
+    char err[96];
+};
+
+static unsigned int preload_import_wave_room(const struct browser_preload_set *ps)
+{
+    unsigned int pending, wave_room, storage_room;
+
+    if (!ps || ps->count >= PRELOAD_STORAGE_MAX)
+        return 0;
+    pending = ps->count > ps->issued ? ps->count - ps->issued : 0;
+    wave_room = pending < PRELOAD_MAX ? PRELOAD_MAX - pending : 0;
+    storage_room = PRELOAD_STORAGE_MAX - ps->count;
+    return wave_room < storage_room ? wave_room : storage_room;
+}
+
+/* Seed only the fetch wave.  The ordered collector still walks the import
+ * list itself below, so this speculative pass cannot reorder application of
+ * the flattened stylesheet.  Duplicate URLs are shared with the first-wave
+ * dedupe rule, which also breaks import cycles through any URL already in the
+ * preload set; the hard depth cap bounds cycles that re-enter through a
+ * non-preloaded parent. */
+static unsigned int
+preload_seed_import_list(struct browser_page *p,
+                         struct browser_preload_set *ps,
+                         struct css_stylesheet *probe,
+                         const char *source_url, int depth,
+                         unsigned int room,
+                         struct preload_import_scan_work *sw)
+{
+    unsigned int added = 0;
+    int i, n;
+
+    if (!p || !ps || !probe || !source_url || !sw || depth < 0 ||
+        depth >= CSS_IMPORT_PRELOAD_DEPTH_MAX)
+        return 0;
+    n = css_import_count(probe);
+    for (i = 0; i < n && added < room; i++) {
+        const char *import_url = css_import_url(probe, i);
+
+        if (!import_url || !*import_url)
+            continue;
+        if (resource_url(p, source_url, import_url,
+                         sw->absolute, sizeof(sw->absolute),
+                         sw->err, sizeof(sw->err)) == 0 &&
+            preload_candidate_cap(p, ps, sw->absolute, PRELOAD_KIND_CSS,
+                                  PRELOAD_STORAGE_MAX, 1))
+            added++;
+    }
+    return added;
+}
+
+static BROWSER_NOINLINE unsigned int
+preload_scan_imports(struct browser_page *p, struct browser_preload_set *ps,
+                     const char *source, unsigned long len,
+                     const char *source_url, int depth, unsigned int room,
+                     struct preload_import_scan_work *sw)
+{
+    struct css_stylesheet *probe;
+    unsigned int added;
+
+    if (!p || !source || !len || !room)
+        return 0;
+    page_fill_media(p->runtime,
+                    p->viewport_w ? p->viewport_w : WIN_W - SB_W,
+                    p->viewport_h ? p->viewport_h : WIN_H - BAR_H - STAT_H,
+                    &sw->env);
+    probe = css_parse(source, len, CSS_ORIGIN_AUTHOR, &sw->env);
+    if (!probe)
+        return 0;
+    added = preload_seed_import_list(p, ps, probe, source_url, depth,
+                                     room, sw);
+    css_free(probe);
+    return added;
+}
+
+/* Expand dependent CSS breadth-first by network wave, not by stylesheet
+ * application order.  This distinction is important: sibling imports at the
+ * same dependency depth can share one multiplexed batch, while the ordered
+ * collector later consumes the resulting entries depth-first and therefore
+ * preserves the cascade exactly. */
+static BROWSER_NOINLINE void
+preload_expand_imports(struct browser_page *p, struct browser_preload_set *ps,
+                       int depth, struct preload_import_scan_work *sw)
+{
+    if (!p || !ps || !sw)
+        return;
+    while (depth <= CSS_IMPORT_PRELOAD_DEPTH_MAX) {
+        unsigned int start = ps->issued;
+        unsigned int end = ps->count;
+        unsigned int batch, room, i;
+
+        if (end <= start)
+            break;
+        batch = end - start;
+        if (batch > PRELOAD_MAX)
+            batch = PRELOAD_MAX;
+        end = start + batch;
+        preload_fetch_batch(p, ps, 1);
+        if (depth >= CSS_IMPORT_PRELOAD_DEPTH_MAX)
+            break;
+        room = preload_import_wave_room(ps);
+        for (i = start; i < end && room; i++) {
+            struct browser_preload_entry *e = &ps->entries[i];
+            unsigned int added;
+
+            if (e->kind != PRELOAD_KIND_CSS || !e->ready)
+                continue;
+            added = preload_scan_imports(p, ps, e->body.data, e->body.len,
+                                         e->body.url ? e->body.url : e->url,
+                                         depth, room, sw);
+            if (added > room)
+                room = 0;
+            else
+                room -= added;
+        }
+        depth++;
+    }
+}
+
+static BROWSER_NOINLINE void
+preload_imports_from_probe(struct browser_page *p,
+                           struct css_stylesheet *probe,
+                           const char *source_url, int depth)
+{
+    struct preload_import_scan_work *sw;
+    unsigned int room;
+
+    if (!p || !p->preloads || !probe || css_import_count(probe) <= 0)
+        return;
+    sw = (struct preload_import_scan_work *)calloc(1, sizeof(*sw));
+    if (!sw)
+        return;
+    room = preload_import_wave_room(p->preloads);
+    (void)preload_seed_import_list(p, p->preloads, probe, source_url,
+                                   depth, room, sw);
+    preload_expand_imports(p, p->preloads, depth + 1, sw);
+    free(sw);
+}
+
+static BROWSER_NOINLINE void
+preload_discover_imports(struct browser_page *p,
+                         struct browser_preload_set *ps)
+{
+    struct preload_import_scan_work *sw;
+    unsigned int initial_count, room, i;
+
+    if (!p || !ps)
+        return;
+    sw = (struct preload_import_scan_work *)calloc(1, sizeof(*sw));
+    if (!sw)
+        return;
+    initial_count = ps->count;
+    room = preload_import_wave_room(ps);
+    for (i = 0; i < initial_count && room; i++) {
+        struct browser_preload_entry *e = &ps->entries[i];
+        unsigned int added;
+
+        if (e->kind != PRELOAD_KIND_CSS || !e->ready)
+            continue;
+        added = preload_scan_imports(p, ps, e->body.data, e->body.len,
+                                     e->body.url ? e->body.url : e->url,
+                                     0, room, sw);
+        if (added > room)
+            room = 0;
+        else
+            room -= added;
+    }
+    preload_expand_imports(p, ps, 1, sw);
+    free(sw);
+}
+
+/* Discover the independent render/blocking subresources in one DOM pass.
+ * Discovery deliberately stops at the API's batch width: eight requests is
+ * also the memory budget this page is willing to hold before the ordered
+ * pipeline consumes them. */
+static BROWSER_NOINLINE void preload_discover(struct browser_page *p)
+{
+    struct browser_preload_set *ps;
+    struct dom_node *n;
+    char *absolute;
+
+    if (!p || !p->doc || p->preloads)
+        return;
+    absolute = (char *)malloc(URL_MAX);
+    if (!absolute)
+        return;
+    ps = (struct browser_preload_set *)calloc(1, sizeof(*ps));
+    if (!ps) {
+        free(absolute);
+        return;
+    }
+    p->preloads = ps;
+    for (n = p->doc->root; n && ps->count < PRELOAD_MAX; n = dom_next(n)) {
+        const char *ref = 0;
+        int kind = PRELOAD_KIND_NONE;
+        char err[96];
+
+        if (n->type != DOM_ELEMENT)
+            continue;
+        if (n->tag_id == HTAG_LINK &&
+            rel_has_token(dom_get_attr(n, "rel"), "stylesheet") &&
+            !rel_has_token(dom_get_attr(n, "rel"), "alternate") &&
+            !dom_has_attr(n, "disabled")) {
+            ref = dom_get_attr(n, "href");
+            kind = PRELOAD_KIND_CSS;
+        } else if (n->tag_id == HTAG_SCRIPT &&
+                   script_type_supported(dom_get_attr(n, "type"))) {
+            ref = dom_get_attr(n, "src");
+            kind = PRELOAD_KIND_SCRIPT;
+        }
+        if (!ref || !*ref)
+            continue;
+        if (resource_url(p, p->base_url, ref, absolute, URL_MAX,
+                         err, sizeof(err)) == 0)
+            (void)preload_candidate(p, ps, absolute, kind);
+    }
+    free(absolute);
+    preload_fetch_batch(p, ps, 0);
+    preload_discover_imports(p, ps);
+}
+
+static int preload_image_displayed(struct dom_node *n)
+{
+    for (; n; n = n->parent) {
+        const struct computed_style *cs;
+
+        if (n->type != DOM_ELEMENT || !n->style)
+            continue;
+        cs = (const struct computed_style *)n->style;
+        if (cs->display == CSS_DISPLAY_NONE)
+            return 0;
+    }
+    return 1;
+}
+
+/* Images get a second, deliberately bounded wave after the cascade is known.
+ * Waiting for computed styles keeps display:none subtrees on their existing
+ * never-fetch path, while still issuing the first visible cache misses together
+ * before layout needs their intrinsic sizes.  The same pass picks up computed
+ * background-image url() values: the CSS engine only supports image-bearing
+ * url() on that property, so scanning the cascade (rather than raw stylesheet
+ * text) covers the consumable references without fetching URLs from rules that
+ * do not apply.  Individual images keep the ordinary RESOURCE_MAX cap, but the
+ * speculative wave is additionally capped at IMAGE_PRELOAD_TOTAL_MAX bytes
+ * because its bodies are held in memory at once; overflow simply falls through
+ * to the established serialized path. */
+static BROWSER_NOINLINE void preload_discover_images(struct browser_page *p)
+{
+    struct browser_preload_set *ps;
+    struct dom_node *n;
+    char *absolute;
+    unsigned int room;
+
+    if (!p || !p->doc || p->image_preloads)
+        return;
+    absolute = (char *)malloc(URL_MAX);
+    if (!absolute)
+        return;
+    ps = (struct browser_preload_set *)calloc(1, sizeof(*ps));
+    if (!ps) {
+        free(absolute);
+        return;
+    }
+    p->image_preloads = ps;
+    room = p->resources < RESOURCE_COUNT_MAX
+        ? RESOURCE_COUNT_MAX - p->resources : 0;
+    if (room > PRELOAD_MAX)
+        room = PRELOAD_MAX;
+    for (n = p->doc->root; n && ps->count < room; n = dom_next(n)) {
+        const struct computed_style *cs;
+        const char *ref;
+        char err[96];
+
+        if (n->type != DOM_ELEMENT || !preload_image_displayed(n))
+            continue;
+        if (n->tag_id == HTAG_IMG) {
+            ref = dom_get_attr(n, "src");
+            if (ref && *ref &&
+                resource_url(p, p->base_url, ref, absolute, URL_MAX,
+                             err, sizeof(err)) == 0)
+                (void)preload_candidate(p, ps, absolute, PRELOAD_KIND_IMAGE);
+        }
+        if (!n->style || ps->count >= room)
+            continue;
+        cs = (const struct computed_style *)n->style;
+        ref = cs->background_image;
+        if (!ref || !*ref || ref[0] == '#' || !strncmp(ref, "data:", 5))
+            continue;
+        if (resource_url(p, p->base_url, ref, absolute, URL_MAX,
+                         err, sizeof(err)) == 0)
+            (void)preload_candidate(p, ps, absolute, PRELOAD_KIND_IMAGE);
+    }
+    free(absolute);
+    preload_fetch_batch(p, ps, 0);
+}
+
 static BROWSER_NOINLINE int
 resource_fetch(struct browser_page *p, const char *base, const char *ref,
                unsigned long max, const char *accept,
                struct resource_body *out, char *err, unsigned long errsz)
 {
-    char absolute[URL_MAX];
+    char *absolute;
     const char *kind = accept_to_net_kind(accept);
+    struct browser_preload_entry *preloaded = 0;
     int net_status = 200;
 
     memset(out, 0, sizeof(*out));
@@ -1637,17 +2452,50 @@ resource_fetch(struct browser_page *p, const char *base, const char *ref,
         snprintf(err, errsz, "page resource-count limit reached");
         return -1;
     }
-    if (resource_url(p, base, ref, absolute, sizeof(absolute), err, errsz) != 0)
+    absolute = (char *)malloc(URL_MAX);
+    if (!absolute) {
+        snprintf(err, errsz, "out of memory resolving resource URL");
         return -1;
-    if (url_is_scheme(absolute, "file")) {
+    }
+    if (resource_url(p, base, ref, absolute, URL_MAX, err, errsz) != 0)
+        goto fail;
+    preloaded = preload_find(p, absolute, preload_kind_for_accept(accept));
+    if (preloaded && preloaded->ready) {
+        if (preloaded->body.len > max) {
+            snprintf(err, errsz, "resource is larger than %lu bytes", max);
+            goto fail;
+        }
+        net_status = preloaded->status;
+        /* Move, rather than copy, the byte stream: image preloads can be
+         * large and the entry is deliberately single-use either way.  A
+         * repeated reference falls back to the serialized path, which can
+         * reuse the HTTP-cache entry that the batch stored when the first
+         * response arrived. */
+        if (preloaded->css_import && p->preloads) {
+            if (p->preloads->css_import_bytes >= preloaded->body.len)
+                p->preloads->css_import_bytes -= preloaded->body.len;
+            else
+                p->preloads->css_import_bytes = 0;
+        }
+        *out = preloaded->body;
+        memset(&preloaded->body, 0, sizeof(preloaded->body));
+        preloaded->ready = 0;
+    } else if (url_is_scheme(absolute, "kestrel")) {
+        if (kestrel_proto_render(absolute, &out->data, &out->len,
+                                 err, errsz) != 0) {
+            tab_net_log(p->tab, -1, kind, 0, absolute);
+            goto fail;
+        }
+        out->url = str_dup(absolute);
+    } else if (url_is_scheme(absolute, "file")) {
         if (read_local_url(absolute, &out->data, &out->len, err, errsz) != 0) {
             tab_net_log(p->tab, -1, kind, 0, absolute);
-            return -1;
+            goto fail;
         }
         if (out->len > max) {
             snprintf(err, errsz, "resource is larger than %lu bytes", max);
             resource_body_free(out);
-            return -1;
+            goto fail;
         }
         out->url = str_dup(absolute);
     } else {
@@ -1664,7 +2512,7 @@ resource_fetch(struct browser_page *p, const char *base, const char *ref,
         if (rc != HTTP_OK) {
             snprintf(err, errsz, "%s", http_error_text(rc));
             tab_net_log(p->tab, rc, kind, 0, absolute);
-            return -1;
+            goto fail;
         }
         net_status = res.status;
         if (res.status < 200 || res.status >= 300) {
@@ -1672,7 +2520,7 @@ resource_fetch(struct browser_page *p, const char *base, const char *ref,
                         res.final_url ? res.final_url : absolute);
             snprintf(err, errsz, "HTTP %d for subresource", res.status);
             http_response_free(&res);
-            return -1;
+            goto fail;
         }
         out->data = (char *)malloc(res.body_len + 1);
         out->url = str_dup(res.final_url ? res.final_url : absolute);
@@ -1680,7 +2528,7 @@ resource_fetch(struct browser_page *p, const char *base, const char *ref,
             snprintf(err, errsz, "out of memory loading subresource");
             http_response_free(&res);
             resource_body_free(out);
-            return -1;
+            goto fail;
         }
         if (res.body_len)
             memcpy(out->data, res.body, res.body_len);
@@ -1691,26 +2539,30 @@ resource_fetch(struct browser_page *p, const char *base, const char *ref,
     if (!out->url) {
         snprintf(err, errsz, "out of memory storing resource URL");
         resource_body_free(out);
-        return -1;
+        goto fail;
     }
     if (out->len > RESOURCE_TOTAL_MAX - p->resource_bytes) {
         snprintf(err, errsz, "page subresource byte limit reached");
         resource_body_free(out);
-        return -1;
+        goto fail;
     }
     p->resource_bytes += out->len;
     p->resources++;
     tab_net_log(p->tab, net_status, kind, out->len, out->url);
+    free(absolute);
     return 0;
+
+fail:
+    free(absolute);
+    return -1;
 }
 
-static void choose_image_sources(struct browser_page *p)
+static BROWSER_NOINLINE void choose_image_sources(struct browser_page *p)
 {
     struct dom_node *n;
 
     for (n = p->doc->root; n; n = dom_next(n)) {
         const char *src, *candidate, *end;
-        char selected[URL_MAX];
         unsigned long len;
 
         if (n->type != DOM_ELEMENT || n->tag_id != HTAG_IMG)
@@ -1730,10 +2582,14 @@ static void choose_image_sources(struct browser_page *p)
         end = candidate;
         while (*end && *end != ',' && *end != ' ' && *end != '\t') end++;
         len = (unsigned long)(end - candidate);
-        if (len && len < sizeof(selected)) {
-            memcpy(selected, candidate, len);
-            selected[len] = 0;
-            dom_set_attr(n, "src", selected);
+        if (len && len < URL_MAX) {
+            char *selected = (char *)malloc(len + 1);
+            if (selected) {
+                memcpy(selected, candidate, len);
+                selected[len] = 0;
+                dom_set_attr(n, "src", selected);
+                free(selected);
+            }
         }
     }
 }
@@ -1818,12 +2674,13 @@ static int decode_data_image(const char *uri, unsigned char **out,
     return 0;
 }
 
-static struct browser_image *
+static BROWSER_NOINLINE struct browser_image *
 page_image_load(struct browser_page *p, const char *ref)
 {
     struct browser_image *it, *im;
     struct resource_body body;
-    char absolute[URL_MAX], err[160];
+    char *absolute;
+    char err[160];
     int rc;
 
     if (!ref || !*ref)
@@ -1858,16 +2715,26 @@ page_image_load(struct browser_page *p, const char *ref)
         p->resource_bytes += encoded_len;
         return im;
     }
-    if (resource_url(p, p->base_url, ref, absolute, sizeof(absolute),
-                     err, sizeof(err)) != 0)
+    absolute = (char *)malloc(URL_MAX);
+    if (!absolute)
         return 0;
+    if (resource_url(p, p->base_url, ref, absolute, URL_MAX,
+                     err, sizeof(err)) != 0) {
+        free(absolute);
+        return 0;
+    }
     for (it = p->images; it; it = it->next)
-        if (!strcmp(it->url, absolute))
+        if (!strcmp(it->url, absolute)) {
+            free(absolute);
             return it;
+        }
     im = (struct browser_image *)calloc(1, sizeof(*im));
-    if (!im)
+    if (!im) {
+        free(absolute);
         return 0;
+    }
     im->url = str_dup(absolute);
+    free(absolute);
     if (!im->url) {
         free(im);
         return 0;
@@ -1875,8 +2742,7 @@ page_image_load(struct browser_page *p, const char *ref)
     im->next = p->images;
     p->images = im;
     if (resource_fetch(p, p->base_url, ref, RESOURCE_MAX,
-                       "image/png,image/jpeg,image/gif,image/bmp,"
-                       "image/svg+xml,image/x-icon,*/*;q=0.5",
+                       IMAGE_ACCEPT_TYPES,
                        &body, err, sizeof(err)) != 0) {
         p->resource_errors++;
         im->state = -1;
@@ -1925,6 +2791,12 @@ static int css_word_at(const char *s, unsigned long n, unsigned long at,
     return 1;
 }
 
+struct css_rebase_work {
+    char ref[URL_MAX];
+    char absolute[URL_MAX];
+    char error[96];
+};
+
 /* CSS url() values are relative to the stylesheet, not the document.  The
  * style engine intentionally stores only the URL token, so absolutize it
  * while the response URL is still available. */
@@ -1933,6 +2805,8 @@ static int css_add_rebased(struct browser_page *p, struct bytebuf *out,
                            const char *source_url)
 {
     unsigned long i = 0, literal = 0;
+    struct css_rebase_work *rb = 0;
+    int rc;
 
     while (i < len) {
         if (i + 1 < len && source[i] == '/' && source[i + 1] == '*') {
@@ -1958,7 +2832,6 @@ static int css_add_rebased(struct browser_page *p, struct bytebuf *out,
         if (css_word_at(source, len, i, "url")) {
             unsigned long p0 = i + 3, start, end, close;
             int quote = 0;
-            char ref[URL_MAX], absolute[URL_MAX], error[96];
 
             while (p0 < len && (source[p0] == ' ' || source[p0] == '\t'))
                 p0++;
@@ -1991,20 +2864,28 @@ static int css_add_rebased(struct browser_page *p, struct bytebuf *out,
                 continue;
             }
             close = p0 + 1;
-            if (end - start >= sizeof(ref)) {
+            if (!rb) {
+                rb = (struct css_rebase_work *)malloc(sizeof(*rb));
+                if (!rb)
+                    return -1;
+            }
+            if (end - start >= sizeof(rb->ref)) {
                 i = close;
                 continue;
             }
-            memcpy(ref, source + start, end - start);
-            ref[end - start] = 0;
-            if (strncmp(ref, "data:", 5) != 0 && ref[0] != '#' &&
-                resource_url(p, source_url, ref, absolute, sizeof(absolute),
-                             error, sizeof(error)) == 0) {
+            memcpy(rb->ref, source + start, end - start);
+            rb->ref[end - start] = 0;
+            if (strncmp(rb->ref, "data:", 5) != 0 && rb->ref[0] != '#' &&
+                resource_url(p, source_url, rb->ref, rb->absolute,
+                             sizeof(rb->absolute), rb->error,
+                             sizeof(rb->error)) == 0) {
                 if (buf_add(out, source + literal, i - literal) != 0 ||
                     buf_add(out, "url(\"", 5) != 0 ||
-                    buf_add(out, absolute, strlen(absolute)) != 0 ||
-                    buf_add(out, "\")", 2) != 0)
+                    buf_add(out, rb->absolute, strlen(rb->absolute)) != 0 ||
+                    buf_add(out, "\")", 2) != 0) {
+                    free(rb);
                     return -1;
+                }
                 literal = close;
             }
             i = close;
@@ -2012,7 +2893,9 @@ static int css_add_rebased(struct browser_page *p, struct bytebuf *out,
         }
         i++;
     }
-    return buf_add(out, source + literal, len - literal);
+    rc = buf_add(out, source + literal, len - literal);
+    free(rb);
+    return rc;
 }
 
 static int collect_css_source(struct browser_page *p, struct bytebuf *css,
@@ -2035,6 +2918,7 @@ static int collect_css_source(struct browser_page *p, struct bytebuf *css,
     probe = css_parse(source, len, CSS_ORIGIN_AUTHOR, &env);
     if (!probe)
         return -1;
+    preload_imports_from_probe(p, probe, source_url, depth);
     for (i = 0; i < css_import_count(probe); i++) {
         const char *import_url = css_import_url(probe, i);
         struct resource_body imported;
@@ -2140,21 +3024,38 @@ static void script_print(void *user, const char *text)
     printf("[browser console] %s\n", text ? text : "");
 }
 
+static struct url *page_authority_url(const char *url)
+{
+    struct url *u = (struct url *)malloc(sizeof(*u));
+
+    if (!u)
+        return 0;
+    if (url_parse(url, u) != URL_OK || !u->has_authority) {
+        free(u);
+        return 0;
+    }
+    return u;
+}
+
 static const char *script_cookie_get(void *user)
 {
     struct browser_page *p = (struct browser_page *)user;
     struct cookie_jar *jar = http_client_jar(p->runtime->http);
-    struct url u;
+    struct url *u;
     long n;
 
     p->cookie_view[0] = 0;
-    if (!jar || url_parse(p->url, &u) != URL_OK || !u.has_authority)
+    if (!jar)
         return p->cookie_view;
-    n = cookie_header(jar, u.host, u.path[0] ? u.path : "/",
-                      str_ci_eq(u.scheme, "https"), 0,
+    u = page_authority_url(p->url);
+    if (!u)
+        return p->cookie_view;
+    n = cookie_header(jar, u->host, u->path[0] ? u->path : "/",
+                      str_ci_eq(u->scheme, "https"), 0,
                       COOKIE_CTX_SAME_SITE,
                       syscall(SYS_TIME, 0, 0, 0, 0),
                       p->cookie_view, sizeof(p->cookie_view));
+    free(u);
     if (n < 0)
         p->cookie_view[0] = 0;
     return p->cookie_view;
@@ -2164,16 +3065,20 @@ static int script_cookie_set(void *user, const char *value)
 {
     struct browser_page *p = (struct browser_page *)user;
     struct cookie_jar *jar = http_client_jar(p->runtime->http);
-    struct url u;
+    struct url *u;
+    int rc;
 
     /* document.cookie cannot manufacture an HttpOnly cookie. */
-    if (str_ci_contains(value, "httponly"))
+    if (str_ci_contains(value, "httponly") || !jar)
         return 0;
-    if (!jar || url_parse(p->url, &u) != URL_OK || !u.has_authority)
+    u = page_authority_url(p->url);
+    if (!u)
         return 0;
-    return cookie_set(jar, value, u.host, u.path[0] ? u.path : "/",
-                      str_ci_eq(u.scheme, "https"),
-                      syscall(SYS_TIME, 0, 0, 0, 0));
+    rc = cookie_set(jar, value, u->host, u->path[0] ? u->path : "/",
+                    str_ci_eq(u->scheme, "https"),
+                    syscall(SYS_TIME, 0, 0, 0, 0));
+    free(u);
+    return rc;
 }
 
 static void script_fetch_result_free(struct jsdom_fetch_response *out)
@@ -2277,7 +3182,26 @@ script_fetch(void *user, const char *url, const char *method,
         resource_url(p, p->base_url, url, fw->absolute, sizeof(fw->absolute),
                      err, errsz) != 0)
         goto fail;
-    if (url_is_scheme(fw->absolute, "file")) {
+    if (url_is_scheme(fw->absolute, "kestrel")) {
+        if (strcmp(method, "GET") && strcmp(method, "HEAD")) {
+            snprintf(err, errsz, "kestrel fetch supports GET and HEAD only");
+            goto fail;
+        }
+        if (kestrel_proto_render(fw->absolute, &out->body, &out->body_len,
+                                 err, errsz) != 0) {
+            tab_net_log(p->tab, -1, "fetch", 0, fw->absolute);
+            goto fail;
+        }
+        if (!strcmp(method, "HEAD")) {
+            free(out->body);
+            out->body = str_dup("");
+            out->body_len = 0;
+        }
+        out->status = 200;
+        out->status_text = str_dup("OK");
+        out->url = str_dup(fw->absolute);
+        out->content_type = str_dup("text/html");
+    } else if (url_is_scheme(fw->absolute, "file")) {
         if (strcmp(method, "GET") && strcmp(method, "HEAD")) {
             snprintf(err, errsz, "local fetch supports GET and HEAD only");
             goto fail;
@@ -2685,11 +3609,11 @@ static struct browser_module *module_add(struct module_loader *l,
     return m;
 }
 
-static struct browser_module *
+static BROWSER_NOINLINE struct browser_module *
 module_external(struct module_loader *l, const char *base, const char *ref,
                 char *err, unsigned long errsz)
 {
-    char absolute[URL_MAX];
+    char *absolute;
     struct browser_module *m;
     struct resource_body body;
     struct jsdom_fetch_response fetched;
@@ -2703,17 +3627,29 @@ module_external(struct module_loader *l, const char *base, const char *ref,
         "application/ecmascript"
     };
 
-    if (resource_url(l->page, base, ref, absolute, sizeof(absolute),
-                     err, errsz) != 0)
+    absolute = (char *)malloc(URL_MAX);
+    if (!absolute) {
+        snprintf(err, errsz, "out of memory resolving module URL");
         return 0;
+    }
+    if (resource_url(l->page, base, ref, absolute, URL_MAX,
+                     err, errsz) != 0) {
+        free(absolute);
+        return 0;
+    }
     m = module_find(l, absolute);
-    if (m)
+    if (m) {
+        free(absolute);
         return m;
+    }
     memset(&fetched, 0, sizeof(fetched));
     if (script_fetch(l->page, absolute, "GET", 0, 0, 0, 0, 0,
                      "cors", "same-origin", "follow", &fetched,
-                     err, errsz) != 0)
+                     err, errsz) != 0) {
+        free(absolute);
         return 0;
+    }
+    free(absolute);
     if (fetched.status < 200 || fetched.status >= 300) {
         snprintf(err, errsz, "HTTP %d loading module", fetched.status);
         script_fetch_result_free(&fetched);
@@ -2787,16 +3723,16 @@ module_external(struct module_loader *l, const char *base, const char *ref,
     return m;
 }
 
-static struct browser_module *
+static BROWSER_NOINLINE struct browser_module *
 module_inline(struct module_loader *l, const char *source, unsigned long len,
               unsigned int serial, char *err, unsigned long errsz)
 {
-    char name[URL_MAX];
+    unsigned long url_cap = strlen(l->page->url) + 32;
     char *url, *base, *copy;
 
-    snprintf(name, sizeof(name), "%s#inline-module-%u",
-             l->page->url, serial);
-    url = str_dup(name);
+    url = (char *)malloc(url_cap);
+    if (url)
+        snprintf(url, url_cap, "%s#inline-module-%u", l->page->url, serial);
     base = str_dup(l->page->base_url);
     copy = (char *)malloc(len + 1);
     if (copy) {
@@ -2823,8 +3759,10 @@ module_inline(struct module_loader *l, const char *source, unsigned long len,
 static int module_eval(struct module_loader *l, struct browser_module *m,
                        int depth, char *err, unsigned long errsz);
 
-static int module_emit_binding(struct bytebuf *out, const char *local,
-                               unsigned int dep, const char *exported)
+static BROWSER_NOINLINE int module_emit_binding(struct bytebuf *out,
+                                                const char *local,
+                                                unsigned int dep,
+                                                const char *exported)
 {
     char line[512];
 
@@ -2834,8 +3772,9 @@ static int module_emit_binding(struct bytebuf *out, const char *local,
     return buf_add(out, line, strlen(line));
 }
 
-static int module_emit_namespace(struct bytebuf *out, const char *local,
-                                 unsigned int dep)
+static BROWSER_NOINLINE int module_emit_namespace(struct bytebuf *out,
+                                                  const char *local,
+                                                  unsigned int dep)
 {
     char line[256];
 
@@ -2843,13 +3782,27 @@ static int module_emit_namespace(struct bytebuf *out, const char *local,
     return buf_add(out, line, strlen(line));
 }
 
-static int module_emit_export(struct bytebuf *out, const char *local,
-                              const char *exported)
+static BROWSER_NOINLINE int module_emit_export(struct bytebuf *out,
+                                               const char *local,
+                                               const char *exported)
 {
     char line[512];
 
     snprintf(line, sizeof(line), "__exports[\"%s\"]=%s;\n",
              exported, local);
+    return buf_add(out, line, strlen(line));
+}
+
+static BROWSER_NOINLINE int module_emit_reexport(struct bytebuf *out,
+                                                 const char *exported,
+                                                 unsigned int dep,
+                                                 const char *local)
+{
+    char line[512];
+
+    snprintf(line, sizeof(line),
+             "__exports[\"%s\"]=window.__kmod_%u[\"%s\"];\n",
+             exported, dep, local);
     return buf_add(out, line, strlen(line));
 }
 
@@ -2932,23 +3885,31 @@ static int module_named_imports(struct bytebuf *out, const char *p,
     return -1;
 }
 
-static int module_import_line(struct module_loader *l,
-                              struct browser_module *owner,
-                              const char *p, const char *end,
-                              struct bytebuf *out, int depth,
-                              char *err, unsigned long errsz)
+static BROWSER_NOINLINE int module_import_line(struct module_loader *l,
+                                               struct browser_module *owner,
+                                               const char *p, const char *end,
+                                               struct bytebuf *out, int depth,
+                                               char *err, unsigned long errsz)
 {
-    char spec[URL_MAX], local[128];
+    char local[128];
+    char *spec;
     const char *quote_at, *from, *clause, *clause_end, *q;
     struct browser_module *dep;
 
+    spec = (char *)malloc(URL_MAX);
+    if (!spec) {
+        snprintf(err, errsz, "out of memory parsing module import");
+        return -1;
+    }
     from = module_find_from(p + 6, end);
     if (module_specifier(from ? from + 4 : p + 6, end,
-                         spec, sizeof(spec), &quote_at) != 0) {
+                         spec, URL_MAX, &quote_at) != 0) {
+        free(spec);
         snprintf(err, errsz, "module import lacks a simple string specifier");
         return -1;
     }
     dep = module_external(l, owner->base_url, spec, err, errsz);
+    free(spec);
     if (!dep || module_eval(l, dep, depth + 1, err, errsz) != 0)
         return -1;
     clause = module_skip_decl(p + 6, quote_at);
@@ -2981,11 +3942,11 @@ static int module_import_line(struct module_loader *l,
                                 err, errsz);
 }
 
-static int module_export_list(struct module_loader *l,
-                              struct browser_module *owner,
-                              const char *p, const char *end,
-                              struct bytebuf *out, int depth,
-                              char *err, unsigned long errsz)
+static BROWSER_NOINLINE int module_export_list(struct module_loader *l,
+                                               struct browser_module *owner,
+                                               const char *p, const char *end,
+                                               struct bytebuf *out, int depth,
+                                               char *err, unsigned long errsz)
 {
     const char *close, *after;
     struct browser_module *dep = 0;
@@ -3009,12 +3970,17 @@ static int module_export_list(struct module_loader *l,
         return -1;
     after = module_skip_decl(close + 1, end);
     if (module_word(after, end, "from")) {
-        char spec[URL_MAX];
+        char *spec = (char *)malloc(URL_MAX);
+        int rc;
 
-        if (module_specifier(after + 4, end, spec, sizeof(spec), 0) != 0)
+        if (!spec)
             return -1;
-        dep = module_external(l, owner->base_url, spec, err, errsz);
-        if (!dep || module_eval(l, dep, depth + 1, err, errsz) != 0)
+        rc = module_specifier(after + 4, end, spec, URL_MAX, 0);
+        if (rc == 0)
+            dep = module_external(l, owner->base_url, spec, err, errsz);
+        free(spec);
+        if (rc != 0 || !dep ||
+            module_eval(l, dep, depth + 1, err, errsz) != 0)
             return -1;
     }
     p++;
@@ -3035,11 +4001,7 @@ static int module_export_list(struct module_loader *l,
                 return -1;
         }
         if (dep) {
-            char line[512];
-            snprintf(line, sizeof(line),
-                     "__exports[\"%s\"]=window.__kmod_%u[\"%s\"];\n",
-                     exported, dep->index, local);
-            if (buf_add(out, line, strlen(line)) != 0)
+            if (module_emit_reexport(out, exported, dep->index, local) != 0)
                 return -1;
         } else if (module_emit_export(out, local, exported) != 0) {
             return -1;
@@ -3086,12 +4048,13 @@ static int module_import_left(const char *line, const char *p)
  * observable result with Promise.resolve(namespace). This is intentionally
  * narrower than the specification: computed specifiers remain an error, and
  * dependencies still live inside the same bounded graph. */
-static int module_dynamic_line(struct module_loader *l,
-                               struct browser_module *owner,
-                               const char *line, const char *end,
-                               struct bytebuf *out, int depth,
-                               int *block_comment,
-                               char *err, unsigned long errsz)
+static BROWSER_NOINLINE int module_dynamic_line(struct module_loader *l,
+                                                struct browser_module *owner,
+                                                const char *line,
+                                                const char *end,
+                                                struct bytebuf *out, int depth,
+                                                int *block_comment,
+                                                char *err, unsigned long errsz)
 {
     const char *p = line, *literal = line;
     int quote = 0;
@@ -3160,7 +4123,7 @@ static int module_dynamic_line(struct module_loader *l,
             }
             if (q < end && *q == '(') {
                 const char *spec_at, *close, *after;
-                char spec[URL_MAX];
+                char *spec;
                 unsigned long n;
                 struct browser_module *dep;
                 char replacement[128];
@@ -3188,19 +4151,26 @@ static int module_dynamic_line(struct module_loader *l,
                     return -1;
                 }
                 n = (unsigned long)(close - spec_at);
-                if (!n || n >= sizeof(spec)) {
+                if (!n || n >= URL_MAX) {
                     snprintf(err, errsz, "dynamic import specifier is invalid");
                     return -1;
                 }
-                memcpy(spec, spec_at, n);
-                spec[n] = 0;
                 after = module_skip(close + 1, end);
                 if (after >= end || *after != ')') {
                     snprintf(err, errsz,
                              "dynamic import has unsupported arguments");
                     return -1;
                 }
+                spec = (char *)malloc(n + 1);
+                if (!spec) {
+                    snprintf(err, errsz,
+                             "out of memory resolving dynamic import");
+                    return -1;
+                }
+                memcpy(spec, spec_at, n);
+                spec[n] = 0;
                 dep = module_external(l, owner->base_url, spec, err, errsz);
+                free(spec);
                 if (!dep ||
                     module_eval(l, dep, depth + 1, err, errsz) != 0)
                     return -1;
@@ -3697,6 +4667,7 @@ static int execute_page_scripts(struct browser_page *p,
     cfg.cookie_get = script_cookie_get;
     cfg.cookie_set = script_cookie_set;
     cfg.fetch = script_fetch;
+    cfg.websocket = &p->runtime->websocket;
     cfg.local_storage = p->runtime->local_storage;
     cfg.session_storage = p->runtime->session_storage;
     cfg.user = p;
@@ -3827,14 +4798,17 @@ static int execute_page_scripts(struct browser_page *p,
     return 0;
 }
 
-static int establish_page_base(struct browser_page *p)
+static BROWSER_NOINLINE int establish_page_base(struct browser_page *p)
 {
     struct dom_node *n;
-    char resolved[URL_MAX];
+    char *resolved;
     char err[80];
 
     p->base_url = str_dup(p->url);
     if (!p->base_url)
+        return -1;
+    resolved = (char *)malloc(URL_MAX);
+    if (!resolved)
         return -1;
     for (n = p->doc->root; n; n = dom_next(n)) {
         const char *href;
@@ -3844,17 +4818,20 @@ static int establish_page_base(struct browser_page *p)
         href = dom_get_attr(n, "href");
         if (!href || !*href)
             continue;
-        if (resource_url(p, p->url, href, resolved, sizeof(resolved),
+        if (resource_url(p, p->url, href, resolved, URL_MAX,
                          err, sizeof(err)) == 0) {
             char *copy = str_dup(resolved);
 
-            if (!copy)
+            if (!copy) {
+                free(resolved);
                 return -1;
+            }
             free(p->base_url);
             p->base_url = copy;
         }
         break;
     }
+    free(resolved);
     return 0;
 }
 
@@ -3941,10 +4918,13 @@ static void page_content_destroy(struct browser_page *p)
         return;
     lay_free(p->layout);
     p->layout = 0;
-    if (p->doc)
-        css_style_dom_free(p->doc->root);
+    /* Do not pre-free node styles here: css_style_dom_sink() needs the old
+     * computed values alive beside the new ones to detect transitions. It
+     * frees each replaced style itself. */
     style_engine_free(p->styles);
     p->styles = 0;
+    css_anim_store_free(p->anim);
+    p->anim = 0;
     jsdom_free(p->js);
     p->js = 0;
     css_free(p->author);
@@ -3956,6 +4936,10 @@ static void page_content_destroy(struct browser_page *p)
         free(im);
     }
     p->images = 0;
+    preload_set_free(p->preloads);
+    p->preloads = 0;
+    preload_set_free(p->image_preloads);
+    p->image_preloads = 0;
     dom_document_free(p->doc);
     p->doc = 0;
     free(p->base_url);
@@ -4082,6 +5066,15 @@ static void page_zoom_viewport(int viewport_w, int viewport_h, int zoom_pct,
     *eff_h = vh;
 }
 
+static int64_t browser_mono_ms(void)
+{
+#ifdef JS_HOST
+    return 0;
+#else
+    return (int64_t)(unsigned long)syscall(SYS_UPTIME_MS, 0, 0, 0, 0);
+#endif
+}
+
 static BROWSER_NOINLINE int
 page_reflow(struct browser_runtime *rt, struct browser_page *p,
             int viewport_w, int viewport_h, char *err, unsigned long errsz)
@@ -4129,8 +5122,35 @@ page_reflow(struct browser_runtime *rt, struct browser_page *p,
         return -1;
     }
     style_engine_set_viewport(p->styles, eff_vw, eff_vh);
-    styled = style_compute_tree(p->styles, p->doc->root, 0,
-                                css_style_dom_sink, 0);
+    if (!p->anim)
+        p->anim = css_anim_store_new();
+    {
+        struct css_anim_style_ctx actx;
+        int use_anim = p->anim != 0;
+        int finalize = 0;
+#ifdef JS_HOST
+        finalize = 1;
+#else
+        finalize = !(rt && rt->is_gui);
+#endif
+        actx.store = p->anim;
+        actx.sheets = sheets;
+        actx.nsheets = 2;
+        actx.now_ms = browser_mono_ms();
+        actx.finalize = finalize;
+        if (use_anim)
+            css_anim_restyle_begin(p->anim);
+        styled = style_compute_tree(p->styles, p->doc->root, 0,
+                                    css_style_dom_sink,
+                                    use_anim ? &actx : 0);
+        if (use_anim) {
+            css_anim_restyle_end(p->anim);
+            if (finalize)
+                css_anim_store_finish(p->anim);
+            else
+                (void)css_anim_store_tick(p->anim, actx.now_ms);
+        }
+    }
     if (styled <= 0) {
         page_transition(p, PAGE_FAILED);
         snprintf(err, errsz, "out of memory computing page styles");
@@ -4138,6 +5158,7 @@ page_reflow(struct browser_runtime *rt, struct browser_page *p,
     }
     if (zoom_pct != 100)
         zoom_scale_dom_styles(p->doc->root, zoom_pct);
+    preload_discover_images(p);
 
     if (page_transition(p, PAGE_LAYOUT) != 0) {
         snprintf(err, errsz, "invalid page lifecycle transition to layout");
@@ -4204,6 +5225,7 @@ build_pipeline(struct browser_runtime *rt, struct browser_page *p,
         return -1;
     }
     choose_image_sources(p);
+    preload_discover(p);
     if (collect_author_css(p, &css) != 0) {
         snprintf(err, errsz, "out of memory collecting page stylesheets");
         return -1;
@@ -4495,6 +5517,17 @@ page_load_request_tab(struct browser_runtime *rt, struct browser_tab *tab,
             tab_net_log(tab, 200, "doc", w->body_len, fetch_target);
         } else {
             tab_net_log(tab, -1, "doc", 0, fetch_target);
+        }
+    } else if (kestrel_proto_is_url(fetch_target)) {
+        p->is_local = 1;
+        if (kestrel_proto_render(fetch_target, &w->local_body, &w->body_len,
+                                 w->primary_error,
+                                 sizeof(w->primary_error)) == 0) {
+            w->body = w->local_body;
+            w->is_html = 1;
+            tab_net_log(tab, 200, "sys", w->body_len, fetch_target);
+        } else {
+            tab_net_log(tab, -1, "sys", 0, fetch_target);
         }
     } else if (netinfo(&w->net) != 0 || !w->net.up) {
         snprintf(w->primary_error, sizeof(w->primary_error),
@@ -4952,47 +5985,64 @@ static unsigned long link_hash(const char *s)
 /* Keep the historical text-mode contract for local links: resolution still
  * happens as an absolute file: URL, but shell users see a path they can pass
  * directly to cat/edit/browser. */
-static const char *link_display(const char *absolute, char *out,
-                                unsigned long outsz)
+static BROWSER_NOINLINE const char *link_display(const char *absolute, char *out,
+                                                 unsigned long outsz)
 {
-    struct url u;
+    struct url *u;
     unsigned long used;
     int n;
 
-    if (url_parse(absolute, &u) != URL_OK || !u.has_scheme ||
-        !str_ci_eq(u.scheme, "file") ||
-        url_pct_decode(u.path, ~0UL, 0, out, outsz) < 0)
+    u = (struct url *)malloc(sizeof(*u));
+    if (!u)
         return absolute;
+    if (url_parse(absolute, u) != URL_OK || !u->has_scheme ||
+        !str_ci_eq(u->scheme, "file") ||
+        url_pct_decode(u->path, ~0UL, 0, out, outsz) < 0) {
+        free(u);
+        return absolute;
+    }
     used = strlen(out);
-    if (u.has_query) {
-        n = snprintf(out + used, outsz - used, "?%s", u.query);
-        if (n < 0 || (unsigned long)n >= outsz - used)
+    if (u->has_query) {
+        n = snprintf(out + used, outsz - used, "?%s", u->query);
+        if (n < 0 || (unsigned long)n >= outsz - used) {
+            free(u);
             return absolute;
+        }
         used += (unsigned long)n;
     }
-    if (u.has_fragment) {
-        n = snprintf(out + used, outsz - used, "#%s", u.fragment);
-        if (n < 0 || (unsigned long)n >= outsz - used)
+    if (u->has_fragment) {
+        n = snprintf(out + used, outsz - used, "#%s", u->fragment);
+        if (n < 0 || (unsigned long)n >= outsz - used) {
+            free(u);
             return absolute;
+        }
     }
+    free(u);
     return out;
 }
 
-static void render_links(const struct browser_page *p)
+struct render_links_work {
+    char absolute[URL_MAX];
+    char display[URL_MAX];
+};
+
+static BROWSER_NOINLINE void render_links(const struct browser_page *p)
 {
     char **seen;
+    struct render_links_work *w;
     struct dom_node *n;
     int count = 0, full = 0;
 
     seen = (char **)calloc(LINK_MAX, sizeof(*seen));
-    if (!seen) {
+    w = (struct render_links_work *)malloc(sizeof(*w));
+    if (!seen || !w) {
+        free(seen);
+        free(w);
         printf("\nLinks: [out of memory listing links]\n");
         return;
     }
     for (n = p->doc->root; n; n = dom_next(n)) {
         const char *href;
-        char absolute[URL_MAX];
-        char display[URL_MAX];
         const char *shown;
         unsigned long slot, start;
 
@@ -5001,13 +6051,13 @@ static void render_links(const struct browser_page *p)
         href = dom_get_attr(n, "href");
         if (!href || !*href)
             continue;
-        if (url_resolve_str(p->url, href, absolute, sizeof(absolute)) !=
+        if (url_resolve_str(p->url, href, w->absolute, sizeof(w->absolute)) !=
             URL_OK)
             continue;
 
-        slot = link_hash(absolute) % LINK_MAX;
+        slot = link_hash(w->absolute) % LINK_MAX;
         start = slot;
-        while (seen[slot] && strcmp(seen[slot], absolute) != 0) {
+        while (seen[slot] && strcmp(seen[slot], w->absolute) != 0) {
             slot = (slot + 1) % LINK_MAX;
             if (slot == start) {
                 full = 1;
@@ -5018,14 +6068,14 @@ static void render_links(const struct browser_page *p)
             break;
         if (seen[slot])
             continue;
-        seen[slot] = str_dup(absolute);
+        seen[slot] = str_dup(w->absolute);
         if (!seen[slot]) {
             full = 1;
             break;
         }
         if (count == 0)
             printf("\nLinks:\n");
-        shown = link_display(absolute, display, sizeof(display));
+        shown = link_display(w->absolute, w->display, sizeof(w->display));
         printf("  [%d] %s\n", ++count, shown);
     }
     if (full)
@@ -5033,6 +6083,7 @@ static void render_links(const struct browser_page *p)
     for (count = 0; count < LINK_MAX; count++)
         free(seen[count]);
     free(seen);
+    free(w);
 }
 
 /* Presentation runs only after page_load() has returned, so its printf and
@@ -5119,6 +6170,8 @@ enum ui_btn_id {
     BTN_ZOOM,
     BTN_FIND,
     BTN_DEV,
+    BTN_SPLIT,
+    BTN_HUD,
     BTN_COUNT
 };
 
@@ -5132,6 +6185,13 @@ struct bstate {
     struct browser_tab *tabs[MAX_TABS];
     int tab_count;
     int active_tab;
+    int split_open;
+    int split_tab;
+    int split_focus;
+    int split_input_tab;         /* 1-based while input is routed to a pane */
+    int split_drag;
+    int split_ratio;             /* per mille of the left pane; 0 = centered */
+    int slip_handle;
     int addr_focus;
 
     int view_w, view_h;
@@ -5166,11 +6226,29 @@ struct bstate {
     char draw_tmp[URL_MAX];
 };
 
-static struct browser_tab *active_tab(const struct bstate *b)
+static struct browser_tab *visual_active_tab(const struct bstate *b)
 {
     if (!b || b->active_tab < 0 || b->active_tab >= b->tab_count)
         return 0;
     return b->tabs[b->active_tab];
+}
+
+/* Normally this is the visually active (left) tab.  While a click is being
+ * routed into the right split pane, split_input_tab temporarily selects that
+ * pane's tab for the input/page operation without changing which tab is
+ * visually active or which tab occupies the left pane. */
+static struct browser_tab *active_tab(const struct bstate *b)
+{
+    int idx;
+
+    if (!b)
+        return 0;
+    idx = b->active_tab;
+    if (b->split_input_tab > 0)
+        idx = b->split_input_tab - 1;
+    if (idx < 0 || idx >= b->tab_count)
+        return 0;
+    return b->tabs[idx];
 }
 
 static struct browser_page *active_page(const struct bstate *b)
@@ -5180,13 +6258,16 @@ static struct browser_page *active_page(const struct bstate *b)
     return t ? t->page : 0;
 }
 
-static void sync_dom_pseudo_globals(struct bstate *b)
+static void sync_dom_pseudo_globals_for(struct browser_tab *t)
 {
-    struct browser_tab *t = active_tab(b);
-
     g_hover_node = t ? t->hover_node : 0;
     g_active_node = t ? t->active_node : 0;
     g_focus_node = t ? t->focus_node : 0;
+}
+
+static void sync_dom_pseudo_globals(struct bstate *b)
+{
+    sync_dom_pseudo_globals_for(active_tab(b));
 }
 
 static void recompute_layout_dims(struct bstate *b, int *out_dev_y,
@@ -5232,6 +6313,114 @@ static void recompute_layout_dims(struct bstate *b, int *out_dev_y,
         *out_stat_y = stat_y;
 }
 
+static int split_ratio_permille(const struct bstate *b)
+{
+    int ratio = b ? b->split_ratio : 0;
+
+    if (ratio <= 0)
+        ratio = 500;
+    if (ratio < 200)
+        ratio = 200;
+    if (ratio > 800)
+        ratio = 800;
+    return ratio;
+}
+
+static int split_visible(const struct bstate *b, int *left_w, int *right_w)
+{
+    int lw, rw, total;
+
+    if (!b->split_open || b->split_tab < 0 || b->split_tab >= b->tab_count ||
+        b->split_tab == b->active_tab || b->view_w < 400)
+        return 0;
+    total = b->view_w - 3;
+    lw = mul_div_i(total, split_ratio_permille(b), 1000);
+    rw = total - lw;
+    if (left_w) *left_w = lw;
+    if (right_w) *right_w = rw;
+    return 1;
+}
+
+static int tab_index_of(const struct bstate *b, const struct browser_tab *tab)
+{
+    int i;
+
+    if (!b || !tab)
+        return -1;
+    for (i = 0; i < b->tab_count; i++)
+        if (b->tabs[i] == tab)
+            return i;
+    return -1;
+}
+
+/* Layout width for a tab in its currently visible pane.  Hidden tabs use the
+ * full width as a harmless default; they are reflowed to their real pane width
+ * by tab_sync_active_view() before becoming visible. */
+static int tab_target_width(const struct bstate *b, const struct browser_tab *t)
+{
+    int left_w = 0, right_w = 0;
+    int idx = tab_index_of(b, t);
+
+    if (split_visible(b, &left_w, &right_w)) {
+        if (idx == b->split_tab)
+            return right_w;
+        if (idx == b->active_tab)
+            return left_w;
+    }
+    return b->view_w;
+}
+
+static int tab_pane_origin_x(const struct bstate *b, const struct browser_tab *t)
+{
+    int left_w = 0;
+
+    if (split_visible(b, &left_w, 0) &&
+        tab_index_of(b, t) == b->split_tab)
+        return left_w + 3;
+    return 0;
+}
+
+/* Returns 1 for the left pane, 2 for the right pane, 3 for the divider, and
+ * 0 outside the split page viewport.  Coordinates are window-relative. */
+static int split_pane_at(const struct bstate *b, int x, int y,
+                         struct browser_tab **out_tab, int *out_vx,
+                         int *out_w)
+{
+    int left_w = 0, right_w = 0;
+
+    if (out_tab)
+        *out_tab = 0;
+    if (out_vx)
+        *out_vx = x;
+    if (out_w)
+        *out_w = b ? b->view_w : 0;
+    if (!b || !split_visible(b, &left_w, &right_w) ||
+        y < b->top_chrome_h || y >= b->top_chrome_h + b->view_h ||
+        x < 0 || x >= b->view_w)
+        return 0;
+    if (x < left_w) {
+        if (out_tab)
+            *out_tab = visual_active_tab(b);
+        if (out_vx)
+            *out_vx = x;
+        if (out_w)
+            *out_w = left_w;
+        return 1;
+    }
+    if (x < left_w + 3)
+        return 3;
+    if (x < left_w + 3 + right_w) {
+        if (out_tab)
+            *out_tab = b->tabs[b->split_tab];
+        if (out_vx)
+            *out_vx = x - left_w - 3;
+        if (out_w)
+            *out_w = right_w;
+        return 2;
+    }
+    return 0;
+}
+
 static int tab_pill_width(int win_w, int tab_count)
 {
     int avail = win_w - 2 * PAD - 32;
@@ -5264,9 +6453,9 @@ static void tab_close_rect(const struct bstate *b, int idx,
     int px, py, pw, ph;
 
     tab_pill_rect(b, idx, &px, &py, &pw, &ph);
-    *ox = px + pw - 16;
+    *ow = GLYPH_W + 6;                 /* 14 px normally */
+    *ox = px + pw - *ow - 2;
     *oy = py + 2;
-    *ow = 14;
     *oh = ph - 4;
 }
 
@@ -5284,25 +6473,45 @@ static void tab_new_btn_rect(const struct bstate *b,
     *oh = TAB_H - 5;
 }
 
+static int chrome_button_w(const char *label, int normal_w)
+{
+    int normal_text = (int)strlen(label) * 8;
+    int text_w = gui_measure_text_aa(label, FONT_BODY, FONT_REGULAR,
+                                     FONT_ROMAN, 0);
+    int w = normal_w + text_w - normal_text;
+
+    return w > normal_w ? w : normal_w;
+}
+
 static void toolbar_layout(const struct bstate *b, struct ui_btn_rect out[BTN_COUNT])
 {
-    static const int rwidths[6] = { 38, 40, 44, 54, 34, 42 }; /* Dev, Find, Zoom, Reader, Pin, Star */
-    static const int rids[6] = { BTN_DEV, BTN_FIND, BTN_ZOOM, BTN_READER, BTN_PIN, BTN_STAR };
+    static const int rids[8] = { BTN_DEV, BTN_FIND, BTN_ZOOM, BTN_READER,
+                                 BTN_PIN, BTN_STAR, BTN_SPLIT, BTN_HUD };
+    static const char *const rlabels[8] = { "Dev", "Find", "100%", "Reader",
+                                            "Pin", "Star", "||", "HUD" };
+    static const int rnormal[8] = { 38, 40, 54, 54, 34, 42, 34, 38 };
     int y0 = TAB_H + 3;
     int bh = BAR_H - 6;
     int rx = b->win->w - PAD;
-    int i, addr_x, addr_w;
+    int x = PAD;
+    int i, addr_x, addr_w, scheme_x, scheme_w;
 
-    out[BTN_BACK]   = (struct ui_btn_rect){ PAD, y0, 42, bh };
-    out[BTN_FWD]    = (struct ui_btn_rect){ PAD + 46, y0, 38, bh };
-    out[BTN_RELOAD] = (struct ui_btn_rect){ PAD + 88, y0, 54, bh };
+    out[BTN_BACK]   = (struct ui_btn_rect){ x, y0, chrome_button_w("Back", 42), bh };
+    x += out[BTN_BACK].w + 4;
+    out[BTN_FWD]    = (struct ui_btn_rect){ x, y0, chrome_button_w("Fwd", 38), bh };
+    x += out[BTN_FWD].w + 4;
+    out[BTN_RELOAD] = (struct ui_btn_rect){ x, y0, chrome_button_w("Reload", 54), bh };
+    x += out[BTN_RELOAD].w + 4;
 
-    for (i = 0; i < 6; i++) {
-        rx -= rwidths[i];
-        out[rids[i]] = (struct ui_btn_rect){ rx, y0, rwidths[i], bh };
+    for (i = 0; i < 8; i++) {
+        int bw = chrome_button_w(rlabels[i], rnormal[i]);
+        rx -= bw;
+        out[rids[i]] = (struct ui_btn_rect){ rx, y0, bw, bh };
         rx -= 4;
     }
-    addr_x = PAD + 146;
+    scheme_x = x;
+    scheme_w = chrome_button_w("TLS", 26);
+    addr_x = scheme_x + scheme_w + 4;
     addr_w = rx - addr_x;
     if (addr_w < 40)
         addr_w = 40;
@@ -5318,7 +6527,8 @@ static int bmark_chip_rect(const struct bstate *b, int idx,
     int i;
 
     for (i = 0; i <= idx && i < b->bookmark_count; i++) {
-        int tw = gui_text_w(b->bookmarks[i].title);
+        int tw = gui_measure_text_aa(b->bookmarks[i].title, FONT_BODY,
+                                     FONT_REGULAR, FONT_ROMAN, 0);
         int cw = tw + 14;
 
         if (cw > 156)
@@ -5346,34 +6556,24 @@ static int pt_in_rect(int px, int py, int rx, int ry, int rw, int rh)
 
 static int ui_text_w(const char *s)
 {
-    return gui_text_w(s);
+    return gui_measure_text_aa(s, FONT_BODY, FONT_REGULAR, FONT_ROMAN, 0);
 }
 
 static void ui_text(gui_window *w, int x, int y, const char *s, unsigned c,
                     int bold)
 {
-    gui_text(w, x, y, s, c, GUI_TRANSPARENT);
-    if (bold)
-        gui_text(w, x + 1, y, s, c, GUI_TRANSPARENT);
+    gui_draw_text_aa(w, x, y, s, FONT_BODY, bold ? FONT_BOLD : FONT_REGULAR,
+                     FONT_ROMAN, c, GUI_TRANSPARENT);
 }
 
 static void ui_text_maxw(gui_window *w, int x, int y, const char *s,
                          int max_w, unsigned c, int bold)
 {
-    int maxch;
-    int len;
-
     if (!s || max_w <= 0)
         return;
-    maxch = max_w / GLYPH_W;
-    if (maxch <= 0)
-        return;
-    len = (int)strlen(s);
-    if (len > maxch)
-        len = maxch;
-    gui_text_n(w, x, y, s, len, c, GUI_TRANSPARENT);
-    if (bold)
-        gui_text_n(w, x + 1, y, s, len, c, GUI_TRANSPARENT);
+    gui_draw_text_aa_run(w, x, y, s, -1, FONT_BODY,
+                         bold ? FONT_BOLD : FONT_REGULAR, FONT_ROMAN, c,
+                         GUI_TRANSPARENT, max_w, 1);
 }
 
 static void ui_box(gui_window *w, int x, int y, int cw, int ch, unsigned fill,
@@ -5410,21 +6610,25 @@ static void set_status(struct bstate *b, int error, const char *head,
     }
 }
 
-static int content_h(const struct bstate *b)
+static int tab_content_h(const struct browser_tab *t)
 {
-    struct browser_page *p = active_page(b);
+    struct browser_page *p = t ? t->page : 0;
 
     return p && p->layout ? lay_height(p->layout) : 0;
 }
 
-static void clamp_scroll(struct bstate *b)
+static int content_h(const struct bstate *b)
 {
-    struct browser_tab *t = active_tab(b);
+    return tab_content_h(active_tab(b));
+}
+
+static void clamp_tab_scroll(struct bstate *b, struct browser_tab *t)
+{
     int max;
 
-    if (!t)
+    if (!b || !t)
         return;
-    max = content_h(b) - b->view_h;
+    max = tab_content_h(t) - b->view_h;
     if (max < 0)
         max = 0;
     if (t->scroll > max)
@@ -5433,6 +6637,11 @@ static void clamp_scroll(struct bstate *b)
         t->scroll = 0;
     if (t->page)
         t->page->scroll_y = t->scroll;
+}
+
+static void clamp_scroll(struct bstate *b)
+{
+    clamp_tab_scroll(b, active_tab(b));
 }
 
 static void scroll_box_into_view(struct bstate *b, const struct lay_box *box)
@@ -5580,20 +6789,31 @@ static BROWSER_NOINLINE void bookmarks_load(struct bstate *b)
         bookmarks_seed_defaults(b);
 }
 
+struct bookmark_match_work {
+    char target[URL_MAX];
+    char cand[URL_MAX];
+};
+
 static int bookmark_find_index(const struct bstate *b, const char *url)
 {
-    char target[URL_MAX], cand[URL_MAX];
-    int i;
+    struct bookmark_match_work *w;
+    int i, found = -1;
 
     if (!url || !*url)
         return -1;
-    canonicalize_match_url(url, target, sizeof(target));
+    w = (struct bookmark_match_work *)malloc(sizeof(*w));
+    if (!w)
+        return -1;
+    canonicalize_match_url(url, w->target, sizeof(w->target));
     for (i = 0; i < b->bookmark_count; i++) {
-        canonicalize_match_url(b->bookmarks[i].url, cand, sizeof(cand));
-        if (strcmp(target, cand) == 0)
-            return i;
+        canonicalize_match_url(b->bookmarks[i].url, w->cand, sizeof(w->cand));
+        if (strcmp(w->target, w->cand) == 0) {
+            found = i;
+            break;
+        }
     }
-    return -1;
+    free(w);
+    return found;
 }
 
 static void sanitize_bookmark_title(char *s)
@@ -5978,6 +7198,44 @@ static void find_refresh(struct bstate *b, int jump)
         find_select_idx(b, 0, jump);
 }
 
+/* Reflow one tab at the width of the pane in which it is visible.  Dynamic
+ * pseudo-class state is tab-local, so install that tab's state while the
+ * style engine runs and restore the input-active tab afterwards. */
+static int tab_reflow_specific(struct bstate *b, struct browser_tab *t,
+                               char *err, unsigned long errsz)
+{
+    struct browser_page *p = t ? t->page : 0;
+    gui_settings gs;
+    int width, rc, is_find_tab;
+
+    if (!b || !p)
+        return 0;
+    width = tab_target_width(b, t);
+    if (width < 1)
+        width = 1;
+    is_find_tab = tab_index_of(b, t) == b->active_tab;
+    if (is_find_tab)
+        b->find_box = 0;
+    sync_dom_pseudo_globals_for(t);
+    rc = page_reflow(b->rt, p, width, b->view_h, err, errsz);
+    sync_dom_pseudo_globals(b);
+    if (rc == 0) {
+        gui_settings_get(&gs);
+        t->last_vw = width;
+        t->last_vh = b->view_h;
+        t->last_prefers_dark = !gs.light;
+        clamp_tab_scroll(b, t);
+        if (is_find_tab && b->find_open)
+            find_refresh(b, 0);
+    }
+    return rc;
+}
+
+static int tab_reflow_active(struct bstate *b, char *err, unsigned long errsz)
+{
+    return tab_reflow_specific(b, active_tab(b), err, errsz);
+}
+
 static void find_step(struct bstate *b, int delta)
 {
     if (b->find_count <= 0) {
@@ -6018,10 +7276,11 @@ static struct dom_node *select_option_nth(struct dom_node *sel, int target)
     return 0;
 }
 
-static int select_dropdown_rect(const struct bstate *b, int *ox, int *oy,
-                                int *ow, int *oh, int *o_vis)
+static int select_dropdown_rect_tab(const struct bstate *b,
+                                    struct browser_tab *t,
+                                    int *ox, int *oy,
+                                    int *ow, int *oh, int *o_vis)
 {
-    struct browser_tab *t = active_tab(b);
     struct browser_page *p = t ? t->page : 0;
     const struct lay_box *box;
     lay_rect r;
@@ -6039,14 +7298,21 @@ static int select_dropdown_rect(const struct bstate *b, int *ox, int *oy,
     r = lay_border_rect(box);
     vis = n > 8 ? 8 : n;
     w = r.w < 140 ? 140 : r.w;
-    if (w > b->view_w - 8)
-        w = b->view_w - 8;
-    h = vis * row_h + 4;
-    x = r.x;
-    if (x + w > b->view_w)
-        x = b->view_w - w;
-    if (x < 0)
-        x = 0;
+    {
+        int pane_x = tab_pane_origin_x(b, t);
+        int pane_w = tab_target_width(b, t);
+
+        if (w > pane_w - 8)
+            w = pane_w - 8;
+        if (w < 24)
+            w = 24;
+        h = vis * row_h + 4;
+        x = pane_x + r.x;
+        if (x + w > pane_x + pane_w)
+            x = pane_x + pane_w - w;
+        if (x < pane_x)
+            x = pane_x;
+    }
     y = b->top_chrome_h + (r.y - t->scroll) + r.h;
     if (y + h > b->top_chrome_h + b->view_h) {
         int above = b->top_chrome_h + (r.y - t->scroll) - h;
@@ -6060,6 +7326,12 @@ static int select_dropdown_rect(const struct bstate *b, int *ox, int *oy,
     if (o_vis)
         *o_vis = vis;
     return 1;
+}
+
+static int select_dropdown_rect(const struct bstate *b, int *ox, int *oy,
+                                int *ow, int *oh, int *o_vis)
+{
+    return select_dropdown_rect_tab(b, active_tab(b), ox, oy, ow, oh, o_vis);
 }
 
 static int select_selected_index(struct dom_node *sel)
@@ -6116,18 +7388,23 @@ static void select_close(struct browser_tab *t)
 }
 
 /* Row under (x, y) as an option index, or -1 outside the option rows. */
-static int select_option_at(const struct bstate *b, int x, int y)
+static int select_option_at_tab(const struct bstate *b, struct browser_tab *t,
+                                int x, int y)
 {
-    struct browser_tab *t = active_tab(b);
     int dx, dy, dw, dh, vis, row;
 
-    if (!select_dropdown_rect(b, &dx, &dy, &dw, &dh, &vis) ||
+    if (!select_dropdown_rect_tab(b, t, &dx, &dy, &dw, &dh, &vis) ||
         !pt_in_rect(x, y, dx, dy, dw, dh))
         return -1;
     row = (y - dy - 2) / (GLYPH_H + 6);
     if (row < 0 || row >= vis)
         return -1;
     return t->select_top + row;
+}
+
+static int select_option_at(const struct bstate *b, int x, int y)
+{
+    return select_option_at_tab(b, active_tab(b), x, y);
 }
 
 static int dev_collect_elem_line(struct browser_page *p, int target_idx,
@@ -6178,37 +7455,48 @@ static int dev_collect_elem_line(struct browser_page *p, int target_idx,
     return 0;
 }
 
+struct dev_repl_work {
+    char echo[520];
+    char wrapped_buf[640];
+    char err[320];
+};
+
 static void dev_exec_repl(struct bstate *b)
 {
     struct browser_tab *t = active_tab(b);
     struct browser_page *p = t ? t->page : 0;
+    struct dev_repl_work *w;
     char *expr;
-    char echo[520];
-    char wrapped_buf[640];
-    char err[256];
     int rc;
 
     if (!t || b->repl_len <= 0)
         return;
-    b->repl[b->repl_len] = 0;
-    expr = b->repl;
-    snprintf(echo, sizeof(echo), "> %.*s", (int)(sizeof(echo) - 4), expr);
-    tab_console_log(t, echo);
-    if (!p || !p->js) {
-        tab_console_log(t, "error: no active JS context");
+    w = (struct dev_repl_work *)malloc(sizeof(*w));
+    if (!w) {
+        tab_console_log(t, "error: out of memory running REPL expression");
         return;
     }
-    err[0] = 0;
-    snprintf(wrapped_buf, sizeof(wrapped_buf),
-             "console.log(%.*s)", (int)(sizeof(wrapped_buf) - 16), expr);
-    rc = jsdom_eval(p->js, wrapped_buf, "repl", err, sizeof(err));
+    b->repl[b->repl_len] = 0;
+    expr = b->repl;
+    snprintf(w->echo, sizeof(w->echo), "> %.*s",
+             (int)(sizeof(w->echo) - 4), expr);
+    tab_console_log(t, w->echo);
+    if (!p || !p->js) {
+        tab_console_log(t, "error: no active JS context");
+        free(w);
+        return;
+    }
+    w->err[0] = 0;
+    snprintf(w->wrapped_buf, sizeof(w->wrapped_buf),
+             "console.log(%.*s)", (int)(sizeof(w->wrapped_buf) - 16), expr);
+    rc = jsdom_eval(p->js, w->wrapped_buf, "repl", w->err, 256);
     if (rc != 0) {
-        err[0] = 0;
-        rc = jsdom_eval(p->js, expr, "repl", err, sizeof(err));
+        w->err[0] = 0;
+        rc = jsdom_eval(p->js, expr, "repl", w->err, 256);
         if (rc != 0) {
-            snprintf(echo, sizeof(echo), "error: %s",
-                     err[0] ? err : "evaluation failed");
-            tab_console_log(t, echo);
+            snprintf(w->echo, sizeof(w->echo), "error: %s",
+                     w->err[0] ? w->err : "evaluation failed");
+            tab_console_log(t, w->echo);
         }
     }
     b->repl_len = 0;
@@ -6217,16 +7505,11 @@ static void dev_exec_repl(struct bstate *b)
     if (t->console_count > 6)
         t->con_scroll = t->console_count - 6;
     if (jsdom_dirty(p->js)) {
-        char rerr[320];
-
         sync_dom_pseudo_globals(b);
-        if (page_reflow(b->rt, p, b->view_w, b->view_h,
-                        rerr, sizeof(rerr)) == 0) {
-            find_refresh(b, 0);
-            clamp_scroll(b);
-        }
+        (void)tab_reflow_active(b, w->err, sizeof(w->err));
         jsdom_clear_dirty(p->js);
     }
+    free(w);
 }
 
 static struct favicon_entry *
@@ -6487,6 +7770,7 @@ static void draw_toolbar(struct bstate *b, const gui_theme *th)
 {
     struct browser_tab *t = active_tab(b);
     struct ui_btn_rect br[BTN_COUNT];
+    struct browser_page *p = t ? t->page : 0;
     char zoom_lbl[16];
     int starred, zoom_pct;
 
@@ -6505,6 +7789,37 @@ static void draw_toolbar(struct bstate *b, const gui_theme *th)
                  br[BTN_RELOAD].w, br[BTN_RELOAD].h,
                  "Reload", t && t->page != 0, 0);
 
+    {
+        const char *scheme = "NET";
+        unsigned pill = th->warn;
+        const char *url = (p && p->url) ? p->url : "";
+        if (kestrel_proto_is_url(url)) {
+            scheme = "SYS";
+            pill = th->accent;
+        } else if (url_is_scheme(url, "https")) {
+            scheme = "TLS";
+            pill = th->ok;
+        } else if (url_is_scheme(url, "file")) {
+            scheme = "LOC";
+            pill = th->text_dim;
+        }
+        int scheme_x = br[BTN_RELOAD].x + br[BTN_RELOAD].w + 4;
+        int scheme_w = chrome_button_w("TLS", 26);
+        int scheme_y = TAB_H + 5;
+        int scheme_h = BAR_H - 10;
+
+        gui_rect(b->win, scheme_x, scheme_y, scheme_w, scheme_h, pill);
+        ui_text(b->win, scheme_x + 3,
+                scheme_y + 4 + (GLYPH_H - 16) / 2, scheme,
+                th->text_inv, 1);
+    }
+    ui_button_th(b->win, th, br[BTN_SPLIT].x, br[BTN_SPLIT].y,
+                 br[BTN_SPLIT].w, br[BTN_SPLIT].h, "||", 1,
+                 b->split_open);
+    ui_button_th(b->win, th, br[BTN_HUD].x, br[BTN_HUD].y,
+                 br[BTN_HUD].w, br[BTN_HUD].h, "HUD", 1,
+                 kestrel_proto_is_url((p && p->url) ? p->url : ""));
+
     ui_box(b->win, br[BTN_ADDR].x, br[BTN_ADDR].y,
            br[BTN_ADDR].w, br[BTN_ADDR].h, th->sunken,
            b->addr_focus ? th->accent : th->border);
@@ -6516,9 +7831,10 @@ static void draw_toolbar(struct bstate *b, const gui_theme *th)
         if (len > maxch)
             len = maxch;
         if (len > 0)
-            gui_text_n(b->win, br[BTN_ADDR].x + 4,
-                       br[BTN_ADDR].y + (br[BTN_ADDR].h - GLYPH_H) / 2,
-                       t->addr + from, len, th->text, GUI_TRANSPARENT);
+            gui_draw_text_aa_n(b->win, br[BTN_ADDR].x + 4,
+                               br[BTN_ADDR].y + (br[BTN_ADDR].h - GLYPH_H) / 2,
+                               t->addr + from, len, FONT_BODY, FONT_REGULAR,
+                               FONT_ROMAN, th->text, GUI_TRANSPARENT);
         if (b->addr_focus) {
             int cx = br[BTN_ADDR].x + 4 + (t->addr_cur - from) * GLYPH_W;
 
@@ -6671,19 +7987,52 @@ static void draw_select_dropdown(struct bstate *b, const gui_theme *th)
     }
 }
 
+struct find_chrome_layout {
+    int box_x, box_w;
+    int count_x;
+    int prev_x, prev_w;
+    int next_x, next_w;
+    int close_x, close_w;
+};
+
+static void find_chrome_layout(const struct bstate *b,
+                               struct find_chrome_layout *l)
+{
+    int label_w = ui_text_w("Find:");
+    int gap = 100 + (GLYPH_W - 8) * 4;
+
+    l->box_x = PAD + label_w + 12;
+    l->box_w = 240 + (GLYPH_W - 8) * 8;
+    l->count_x = l->box_x + l->box_w + 8;
+    l->prev_w = chrome_button_w("Prev", 44);
+    l->next_w = chrome_button_w("Next", 44);
+    l->prev_x = l->count_x + gap;
+    l->next_x = l->prev_x + l->prev_w + 4;
+    l->close_w = GLYPH_W + 12;
+    if (l->close_w < 24)
+        l->close_w = 24;
+    l->close_x = b->win->w - PAD - l->close_w;
+}
+
 static void draw_find_bar(struct bstate *b, const gui_theme *th, int find_y)
 {
     char count_buf[48];
+    struct find_chrome_layout fl;
 
+    find_chrome_layout(b, &fl);
     gui_rect(b->win, 0, find_y, b->win->w, FIND_H, th->panel);
     gui_line(b->win, 0, find_y, b->win->w - 1, find_y, th->border);
     ui_text(b->win, PAD, find_y + (FIND_H - GLYPH_H) / 2, "Find:", th->text, 1);
 
-    ui_box(b->win, PAD + 44, find_y + 3, 240, FIND_H - 6, th->sunken, th->accent);
+    ui_box(b->win, fl.box_x, find_y + 3, fl.box_w, FIND_H - 6, th->sunken,
+           th->accent);
     if (b->find_len > 0)
-        gui_text_n(b->win, PAD + 48, find_y + (FIND_H - GLYPH_H) / 2,
-                   b->find_query, b->find_len, th->text, GUI_TRANSPARENT);
-    gui_rect(b->win, PAD + 48 + b->find_cur * GLYPH_W, find_y + 6,
+        gui_draw_text_aa_n(b->win, fl.box_x + 4,
+                           find_y + (FIND_H - GLYPH_H) / 2,
+                           b->find_query, b->find_len, FONT_BODY,
+                           FONT_REGULAR, FONT_ROMAN, th->text,
+                           GUI_TRANSPARENT);
+    gui_rect(b->win, fl.box_x + 4 + b->find_cur * GLYPH_W, find_y + 6,
              2, FIND_H - 12, th->accent);
 
     if (b->find_len == 0)
@@ -6693,14 +8042,32 @@ static void draw_find_bar(struct bstate *b, const gui_theme *th, int find_y)
     else
         snprintf(count_buf, sizeof(count_buf), "match %d/%d",
                  b->find_index + 1, b->find_count);
-    ui_text(b->win, PAD + 292, find_y + (FIND_H - GLYPH_H) / 2,
-            count_buf, th->text_dim, 0);
-    ui_button_th(b->win, th, PAD + 392, find_y + 3, 44, FIND_H - 6, "Prev",
-                 b->find_count > 0, 0);
-    ui_button_th(b->win, th, PAD + 440, find_y + 3, 44, FIND_H - 6, "Next",
-                 b->find_count > 0, 0);
-    ui_button_th(b->win, th, b->win->w - PAD - 24, find_y + 3, 24, FIND_H - 6,
+    ui_text_maxw(b->win, fl.count_x, find_y + (FIND_H - GLYPH_H) / 2,
+                 count_buf, fl.prev_x - fl.count_x - 8, th->text_dim, 0);
+    ui_button_th(b->win, th, fl.prev_x, find_y + 3, fl.prev_w, FIND_H - 6,
+                 "Prev", b->find_count > 0, 0);
+    ui_button_th(b->win, th, fl.next_x, find_y + 3, fl.next_w, FIND_H - 6,
+                 "Next", b->find_count > 0, 0);
+    ui_button_th(b->win, th, fl.close_x, find_y + 3, fl.close_w, FIND_H - 6,
                  "x", 1, 0);
+}
+
+static gui_rc dev_tab_rect(int index)
+{
+    static const char *const names[3] = { "Elements", "Console", "Network" };
+    int x = PAD;
+    int i;
+
+    for (i = 0; i < index; i++)
+        x += chrome_button_w(names[i], 78) + 4;
+    return gui_mkrc(x, 0, chrome_button_w(names[index], 78), 0);
+}
+
+static int chrome_close_w(void)
+{
+    int w = GLYPH_W + 12;
+
+    return w > 24 ? w : 24;
 }
 
 static void draw_dev_drawer(struct bstate *b, const gui_theme *th,
@@ -6718,11 +8085,13 @@ static void draw_dev_drawer(struct bstate *b, const gui_theme *th,
     gui_line(b->win, 0, dev_y, b->win->w - 1, dev_y, th->accent);
     gui_line(b->win, 0, dev_y + DEV_HDR_H - 1, b->win->w - 1,
              dev_y + DEV_HDR_H - 1, th->border);
-    for (i = 0; i < 3; i++)
-        ui_button_th(b->win, th, PAD + i * 82, dev_y + 2, 78, DEV_HDR_H - 4,
+    for (i = 0; i < 3; i++) {
+        gui_rc tr = dev_tab_rect(i);
+        ui_button_th(b->win, th, tr.x, dev_y + 2, tr.w, DEV_HDR_H - 4,
                      names[i], 1, b->dev_tab == i);
-    ui_button_th(b->win, th, b->win->w - PAD - 24, dev_y + 2, 24,
-                 DEV_HDR_H - 4, "x", 1, 0);
+    }
+    ui_button_th(b->win, th, b->win->w - PAD - chrome_close_w(), dev_y + 2,
+                 chrome_close_w(), DEV_HDR_H - 4, "x", 1, 0);
 
     body_y = dev_y + DEV_HDR_H + 2;
     body_h = dev_h - DEV_HDR_H - 4;
@@ -6773,8 +8142,9 @@ static void draw_dev_drawer(struct bstate *b, const gui_theme *th,
             if (len > maxch)
                 len = maxch;
             if (len > 0)
-                gui_text_n(b->win, rx + 16, ry + 2, b->repl + from, len,
-                           th->text, GUI_TRANSPARENT);
+                gui_draw_text_aa_n(b->win, rx + 16, ry + 2, b->repl + from,
+                                   len, FONT_BODY, FONT_REGULAR, FONT_ROMAN,
+                                   th->text, GUI_TRANSPARENT);
             if (b->repl_focus) {
                 int cx = rx + 16 + (b->repl_cur - from) * GLYPH_W;
                 gui_rect(b->win, cx, ry + 2, 2, REPL_H - 8, th->accent);
@@ -6805,43 +8175,81 @@ static void draw_dev_drawer(struct bstate *b, const gui_theme *th,
     }
 }
 
+static void paint_page_pane(struct bstate *b, struct browser_tab *t,
+                            int origin_x, int width)
+{
+    struct browser_page *p = t ? t->page : 0;
+    struct paint_target target;
+    struct paint_opts opts;
+
+    if (!p || !p->layout)
+        return;
+    target.px = b->win->px;
+    target.w = b->win->w;
+    target.h = b->win->h;
+    target.stride = b->win->w;
+    paint_opts_init(&opts);
+    opts.origin_x = origin_x;
+    opts.origin_y = b->top_chrome_h;
+    opts.scroll_x = 0;
+    opts.scroll_y = t->scroll;
+    opts.canvas = lay_canvas_color(p->layout);
+    opts.image = page_paint_image;
+    opts.image_ctx = p;
+    lay_paint(p->layout, &target,
+              lay_mkrect(origin_x, b->top_chrome_h, width, b->view_h),
+              &opts, 0);
+}
+
 static BROWSER_NOINLINE void draw(struct bstate *b)
 {
     const gui_theme *th = gui_theme_current();
-    struct browser_tab *t = active_tab(b);
+    struct browser_tab *t = visual_active_tab(b);
     struct browser_page *p = t ? t->page : 0;
     int dev_y, dev_h, find_y, stat_y;
 
     recompute_layout_dims(b, &dev_y, &dev_h, &find_y, &stat_y);
     gui_clear(b->win, C_BG);
 
-    if (p && p->layout) {
-        struct paint_target target;
-        struct paint_opts opts;
+    {
+        int left_w = 0, right_w = 0;
+        if (split_visible(b, &left_w, &right_w)) {
+            struct browser_tab *rtab = b->tabs[b->split_tab];
+            paint_page_pane(b, t, 0, left_w);
+            paint_page_pane(b, rtab, left_w + 3, right_w);
+            gui_rect(b->win, left_w, b->top_chrome_h, 3, b->view_h,
+                     th->border);
+            gui_rect(b->win, b->split_focus ? left_w + 3 : 0,
+                     b->top_chrome_h, b->split_focus ? right_w : left_w,
+                     2, th->accent);
+        } else if (p && p->layout) {
+            struct paint_target target;
+            struct paint_opts opts;
 
-        target.px = b->win->px;
-        target.w = b->win->w;
-        target.h = b->win->h;
-        target.stride = b->win->w;
-        paint_opts_init(&opts);
-        opts.origin_x = 0;
-        opts.origin_y = b->top_chrome_h;
-        opts.scroll_x = 0;
-        opts.scroll_y = t->scroll;
-        opts.canvas = lay_canvas_color(p->layout);
-        opts.image = page_paint_image;
-        opts.image_ctx = p;
-        if (b->find_open && b->find_box) {
-            opts.highlight_box = b->find_box;
-            opts.highlight_color = th->warn;
-        } else if (t->focus_node) {
-            opts.highlight_box = lay_box_for_node(p->layout, t->focus_node);
-            opts.highlight_color = th->accent;
+            target.px = b->win->px;
+            target.w = b->win->w;
+            target.h = b->win->h;
+            target.stride = b->win->w;
+            paint_opts_init(&opts);
+            opts.origin_x = 0;
+            opts.origin_y = b->top_chrome_h;
+            opts.scroll_x = 0;
+            opts.scroll_y = t->scroll;
+            opts.canvas = lay_canvas_color(p->layout);
+            opts.image = page_paint_image;
+            opts.image_ctx = p;
+            if (b->find_open && b->find_box) {
+                opts.highlight_box = b->find_box;
+                opts.highlight_color = th->warn;
+            } else if (t->focus_node) {
+                opts.highlight_box = lay_box_for_node(p->layout, t->focus_node);
+                opts.highlight_color = th->accent;
+            }
+            lay_paint(p->layout, &target,
+                      lay_mkrect(0, b->top_chrome_h, b->view_w, b->view_h),
+                      &opts, 0);
+            draw_form_caret(b, th);
         }
-        lay_paint(p->layout, &target,
-                  lay_mkrect(0, b->top_chrome_h, b->view_w, b->view_h),
-                  &opts, 0);
-        draw_form_caret(b, th);
     }
 
     draw_tabs(b, th);
@@ -7032,18 +8440,25 @@ static BROWSER_NOINLINE void session_save(const struct bstate *b)
 static BROWSER_NOINLINE void set_fragment_scroll(struct bstate *b)
 {
     struct browser_tab *t = active_tab(b);
-    struct url u;
+    struct url *u;
     char id[URL_FRAG_MAX];
     int32_t y;
 
     if (!t)
         return;
     t->scroll = 0;
-    if (!t->page || url_parse(t->page->url, &u) != URL_OK ||
-        !u.has_fragment || !u.fragment[0])
+    if (!t->page)
         return;
-    if (url_pct_decode(u.fragment, ~0UL, 0, id, sizeof(id)) < 0)
+    u = (struct url *)malloc(sizeof(*u));
+    if (!u)
         return;
+    if (url_parse(t->page->url, u) != URL_OK ||
+        !u->has_fragment || !u->fragment[0] ||
+        url_pct_decode(u->fragment, ~0UL, 0, id, sizeof(id)) < 0) {
+        free(u);
+        return;
+    }
+    free(u);
     if (lay_scroll_to_id(t->page->layout, id, &y))
         t->scroll = y;
     clamp_scroll(b);
@@ -7063,8 +8478,8 @@ page_apply_to_tab(struct bstate *b, struct browser_tab *t,
     t->hover_node = 0;
     t->active_node = 0;
     t->select_open_node = 0;
-    t->last_vw = b->view_w;
-    t->last_vh = b->view_h;
+    t->last_vw = next->viewport_w;
+    t->last_vh = next->viewport_h;
     t->last_prefers_dark = !gs.light;
     b->hover_url[0] = 0;
 
@@ -7106,10 +8521,12 @@ load_gui_request(struct bstate *b, const char *url, int push,
     struct download_info dl;
     char *history_copy;
     int script_hops = 0;
+    int viewport_w;
 
     if (!t)
         return -1;
     recompute_layout_dims(b, 0, 0, 0, 0);
+    viewport_w = tab_target_width(b, t);
     t->reader_mode = 0;
     t->hover_node = 0;
     t->active_node = 0;
@@ -7118,7 +8535,7 @@ load_gui_request(struct bstate *b, const char *url, int push,
     set_status(b, 0, "loading", url);
     draw(b);
     next = page_load_request_tab(b->rt, t, url, method, body, body_len,
-                                 content_type, b->view_w, b->view_h, &dl,
+                                 content_type, viewport_w, b->view_h, &dl,
                                  b->load_error, sizeof(b->load_error));
     if (!next && dl.triggered) {
         snprintf(t->addr, sizeof(t->addr), "%s",
@@ -7148,7 +8565,7 @@ load_gui_request(struct bstate *b, const char *url, int push,
             break;
         }
         redirected = page_load_request_tab(b->rt, t, target, 0, 0, 0, 0,
-                                           b->view_w, b->view_h, &dl,
+                                           viewport_w, b->view_h, &dl,
                                            b->load_error,
                                            sizeof(b->load_error));
         free(target);
@@ -7452,11 +8869,12 @@ static BROWSER_NOINLINE void toggle_reader_mode(struct bstate *b)
     gui_settings gs;
     char *html = 0;
     unsigned long hlen = 0;
-    int is_dark;
+    int is_dark, viewport_w;
 
     if (!t || !p)
         return;
     recompute_layout_dims(b, 0, 0, 0, 0);
+    viewport_w = tab_target_width(b, t);
     gui_settings_get(&gs);
     is_dark = !gs.light;
 
@@ -7469,7 +8887,7 @@ static BROWSER_NOINLINE void toggle_reader_mode(struct bstate *b)
             return;
         }
         next = page_from_memory(b->rt, t, p->url, html, hlen, 1, p->is_local,
-                                p->status, b->view_w, b->view_h,
+                                p->status, viewport_w, b->view_h,
                                 b->load_error, sizeof(b->load_error));
         free(html);
         if (!next) {
@@ -7495,13 +8913,13 @@ static BROWSER_NOINLINE void toggle_reader_mode(struct bstate *b)
             }
             next = page_from_memory(b->rt, t, p->url, html, hlen, 1,
                                     p->is_local, p->status,
-                                    b->view_w, b->view_h,
+                                    viewport_w, b->view_h,
                                     b->load_error, sizeof(b->load_error));
             free(html);
         } else {
             next = page_from_memory(b->rt, t, p->url, t->raw_source,
                                     t->raw_len, p->is_html, p->is_local,
-                                    p->status, b->view_w, b->view_h,
+                                    p->status, viewport_w, b->view_h,
                                     b->load_error, sizeof(b->load_error));
         }
         if (!next) {
@@ -7513,73 +8931,97 @@ static BROWSER_NOINLINE void toggle_reader_mode(struct bstate *b)
     }
 }
 
+/* Bring one visible tab's layout dimensions (and, for the input-active tab,
+ * theme-generated reader/Markdown source) up to date.  Width is deliberately
+ * per-pane: the left and right split tabs normally differ from view_w. */
+static void tab_sync_view(struct bstate *b, struct browser_tab *t,
+                          int is_dark, int rebuild_themed)
+{
+    char err[256];
+    int target_w, target_h, resized;
+
+    if (!t || !t->page)
+        return;
+    target_w = tab_target_width(b, t);
+    target_h = b->view_h;
+    if (t->last_vw == target_w && t->last_vh == target_h &&
+        t->last_prefers_dark == is_dark)
+        return;
+
+    resized = t->last_vw != target_w || t->last_vh != target_h;
+    if (resized && t->page->js)
+        jsdom_notify_resize(t->page->js, target_w, target_h,
+                            err, sizeof(err));
+
+    if (rebuild_themed && t->raw_is_md &&
+        t->last_prefers_dark != is_dark &&
+        !t->reader_mode && t->raw_source) {
+        unsigned long hlen = 0;
+        char *html = make_markdown_source(t->raw_source, t->raw_len,
+                                          is_dark, &hlen);
+        if (html) {
+            struct browser_page *next = page_from_memory(
+                b->rt, t, t->page->url, html, hlen, 1,
+                t->page->is_local, t->page->status,
+                target_w, target_h, b->load_error,
+                sizeof(b->load_error));
+            free(html);
+            if (next) {
+                page_apply_to_tab(b, t, next, 0, 0);
+                return;
+            }
+        }
+    }
+    if (rebuild_themed && t->reader_mode &&
+        t->last_prefers_dark != is_dark && t->page->doc) {
+        unsigned long hlen = 0;
+        char *html = make_reader_source(t->page->doc, t->page->url,
+                                        is_dark, &hlen);
+        if (html) {
+            struct browser_page *next = page_from_memory(
+                b->rt, t, t->page->url, html, hlen, 1,
+                t->page->is_local, t->page->status,
+                target_w, target_h, b->load_error,
+                sizeof(b->load_error));
+            free(html);
+            if (next) {
+                page_apply_to_tab(b, t, next, 0, 0);
+                return;
+            }
+        }
+    }
+    (void)tab_reflow_specific(b, t, err, sizeof(err));
+}
+
 static BROWSER_NOINLINE void tab_sync_active_view(struct bstate *b)
 {
-    struct browser_tab *t = active_tab(b);
+    struct browser_tab *input_t = active_tab(b);
+    struct browser_tab *left_t = visual_active_tab(b);
     gui_settings gs;
     int is_dark;
 
-    if (!t)
+    if (!input_t)
+        input_t = left_t;
+    if (!input_t)
         return;
     recompute_layout_dims(b, 0, 0, 0, 0);
     sync_dom_pseudo_globals(b);
     b->hover_url[0] = 0;
-    snprintf(b->status, sizeof(b->status), "%s", t->page_status);
-    b->status_err = t->page_status_err;
+    snprintf(b->status, sizeof(b->status), "%s", input_t->page_status);
+    b->status_err = input_t->page_status_err;
 
     gui_settings_get(&gs);
     is_dark = !gs.light;
-    if (t->page &&
-        (t->last_vw != b->view_w || t->last_vh != b->view_h ||
-         t->last_prefers_dark != is_dark)) {
-        char err[256];
+    if (left_t)
+        tab_sync_view(b, left_t, is_dark, left_t == input_t);
+    {
+        int left_w = 0, right_w = 0;
 
-        if (t->last_vw != b->view_w || t->last_vh != b->view_h) {
-            if (t->page->js)
-                jsdom_notify_resize(t->page->js, b->view_w, b->view_h,
-                                    err, sizeof(err));
-        }
-        if (t->raw_is_md && t->last_prefers_dark != is_dark &&
-            !t->reader_mode && t->raw_source) {
-            unsigned long hlen = 0;
-            char *html = make_markdown_source(t->raw_source, t->raw_len,
-                                              is_dark, &hlen);
-            if (html) {
-                struct browser_page *next = page_from_memory(
-                    b->rt, t, t->page->url, html, hlen, 1,
-                    t->page->is_local, t->page->status,
-                    b->view_w, b->view_h, b->load_error,
-                    sizeof(b->load_error));
-                free(html);
-                if (next) {
-                    page_apply_to_tab(b, t, next, 0, 0);
-                    return;
-                }
-            }
-        }
-        if (t->reader_mode && t->last_prefers_dark != is_dark && t->page->doc) {
-            unsigned long hlen = 0;
-            char *html = make_reader_source(t->page->doc, t->page->url,
-                                            is_dark, &hlen);
-            if (html) {
-                struct browser_page *next = page_from_memory(
-                    b->rt, t, t->page->url, html, hlen, 1,
-                    t->page->is_local, t->page->status,
-                    b->view_w, b->view_h, b->load_error,
-                    sizeof(b->load_error));
-                free(html);
-                if (next) {
-                    page_apply_to_tab(b, t, next, 0, 0);
-                    return;
-                }
-            }
-        }
-        if (page_reflow(b->rt, t->page, b->view_w, b->view_h,
-                        err, sizeof(err)) == 0) {
-            t->last_vw = b->view_w;
-            t->last_vh = b->view_h;
-            t->last_prefers_dark = is_dark;
-            clamp_scroll(b);
+        if (split_visible(b, &left_w, &right_w)) {
+            struct browser_tab *right_t = b->tabs[b->split_tab];
+
+            if (right_t && right_t != left_t)
+                tab_sync_view(b, right_t, is_dark, right_t == input_t);
         }
     }
     find_refresh(b, 0);
@@ -7625,6 +9067,30 @@ static BROWSER_NOINLINE int tab_new(struct bstate *b, const char *url)
     return tab_new_zoom(b, url, 100);
 }
 
+static BROWSER_NOINLINE void split_toggle(struct bstate *b)
+{
+    int current = b->active_tab;
+    if (b->split_open) {
+        b->split_open = 0;
+        b->split_focus = 0;
+        b->split_drag = 0;
+        b->split_input_tab = 0;
+        tab_sync_active_view(b);
+        return;
+    }
+    if (b->tab_count < 2) {
+        if (tab_new(b, "kestrel://cockpit") != 0)
+            return;
+        b->split_tab = b->active_tab;
+        b->active_tab = current >= 0 && current < b->tab_count ? current : 0;
+    } else {
+        b->split_tab = (b->active_tab + 1) % b->tab_count;
+    }
+    b->split_open = 1;
+    b->split_focus = 0;
+    tab_sync_active_view(b);
+}
+
 static void tab_switch(struct bstate *b, int idx)
 {
     if (idx < 0 || idx >= b->tab_count || idx == b->active_tab)
@@ -7656,6 +9122,19 @@ static BROWSER_NOINLINE void tab_close(struct bstate *b, int idx)
         b->active_tab = b->tab_count - 1;
     else if (idx < b->active_tab)
         b->active_tab--;
+    if (idx == b->split_tab)
+        b->split_open = 0;
+    else if (idx < b->split_tab)
+        b->split_tab--;
+    if (b->split_tab >= b->tab_count)
+        b->split_tab = b->tab_count - 1;
+    if (b->split_tab == b->active_tab)
+        b->split_open = 0;
+    if (!b->split_open) {
+        b->split_focus = 0;
+        b->split_drag = 0;
+    }
+    b->split_input_tab = 0;
     b->addr_focus = 0;
     b->repl_focus = 0;
     tab_sync_active_view(b);
@@ -7775,8 +9254,6 @@ static BROWSER_NOINLINE int session_restore(struct bstate *b)
     free(sw);
     return b->tab_count > 0;
 }
-
-static int tab_reflow_active(struct bstate *b, char *err, unsigned long errsz);
 
 static BROWSER_NOINLINE void set_tab_zoom(struct bstate *b, int zoom_pct)
 {
@@ -8032,25 +9509,6 @@ fail:
     return -1;
 }
 
-static int tab_reflow_active(struct bstate *b, char *err, unsigned long errsz)
-{
-    struct browser_tab *t = active_tab(b);
-    struct browser_page *p = t ? t->page : 0;
-    int rc;
-
-    if (!p)
-        return 0;
-    b->find_box = 0;
-    sync_dom_pseudo_globals(b);
-    rc = page_reflow(b->rt, p, b->view_w, b->view_h, err, errsz);
-    if (rc == 0) {
-        if (b->find_open)
-            find_refresh(b, 0);
-        clamp_scroll(b);
-    }
-    return rc;
-}
-
 static int sync_script_page(struct bstate *b)
 {
     struct browser_tab *t = active_tab(b);
@@ -8103,7 +9561,7 @@ static void submit_form(struct bstate *b, struct dom_node *form,
     struct browser_page *p = active_page(b);
     struct bytebuf data;
     const char *action, *method;
-    char target[URL_MAX];
+    char *target;
     char err[192];
     int allow;
 
@@ -8120,12 +9578,19 @@ static void submit_form(struct bstate *b, struct dom_node *form,
         set_status(b, 1, "cannot encode form data", "");
         return;
     }
+    target = (char *)malloc(URL_MAX);
+    if (!target) {
+        free(data.p);
+        set_status(b, 1, "out of memory resolving form action", "");
+        return;
+    }
     action = dom_get_attr(form, "action");
     if (!action || !*action)
         action = p->url;
     if (url_resolve_str(p->base_url ? p->base_url : p->url,
-                        action, target, sizeof(target)) !=
+                        action, target, URL_MAX) !=
         URL_OK || !url_supported(target)) {
+        free(target);
         free(data.p);
         set_status(b, 1, "invalid form action", action);
         return;
@@ -8144,6 +9609,7 @@ static void submit_form(struct bstate *b, struct dom_node *form,
 
         full = (char *)malloc(need);
         if (!full) {
+            free(target);
             free(data.p);
             set_status(b, 1, "out of memory opening form result", "");
             return;
@@ -8155,6 +9621,7 @@ static void submit_form(struct bstate *b, struct dom_node *form,
         load_gui(b, full, 1);
         free(full);
     }
+    free(target);
     free(data.p);
 }
 
@@ -8163,11 +9630,10 @@ static int edit_focused_control(struct bstate *b, unsigned int key)
     struct browser_tab *t = active_tab(b);
     struct browser_page *p = t ? t->page : 0;
     struct dom_node *n = t ? t->focus_node : 0;
-    char *old, *value;
+    char *old, *value, *clip = 0;
     unsigned long len, pos, extra = 2;
     int changed = 0;
     char err[160];
-    char clip[512];
     int clip_n = 0;
 
     if (!p || !n || (n->tag_id != HTAG_INPUT && n->tag_id != HTAG_TEXTAREA))
@@ -8203,12 +9669,16 @@ static int edit_focused_control(struct bstate *b, unsigned int key)
         t->focus_cursor = (int)len;
     pos = (unsigned long)t->focus_cursor;
     if (key == 22) {
-        clip_n = gui_clipboard_paste(clip, sizeof(clip) - 1);
-        if (clip_n > 0)
-            extra = (unsigned long)clip_n + 2;
+        clip = (char *)malloc(512);
+        if (clip) {
+            clip_n = gui_clipboard_paste(clip, 511);
+            if (clip_n > 0)
+                extra = (unsigned long)clip_n + 2;
+        }
     }
     value = (char *)malloc(len + extra);
     if (!value) {
+        free(clip);
         free(old);
         return 1;
     }
@@ -8230,7 +9700,7 @@ static int edit_focused_control(struct bstate *b, unsigned int key)
     } else if (key == KEY_DELETE && pos < len) {
         memmove(value + pos, value + pos + 1, len - pos);
         changed = 1;
-    } else if (key == 22 && clip_n > 0) {
+    } else if (key == 22 && clip && clip_n > 0) {
         int i;
         unsigned long ins = 0;
 
@@ -8260,6 +9730,7 @@ static int edit_focused_control(struct bstate *b, unsigned int key)
         changed = 1;
     } else if ((key == '\n' || key == '\r') && n->tag_id == HTAG_INPUT) {
         struct dom_node *form = element_ancestor(n, HTAG_FORM);
+        free(clip);
         free(value);
         free(old);
         if (form)
@@ -8271,6 +9742,7 @@ static int edit_focused_control(struct bstate *b, unsigned int key)
         t->focus_cursor++;
         changed = 1;
     }
+    free(clip);
     if (changed) {
         dom_set_attr(n, "value", value);
         if (p->js)
@@ -8386,6 +9858,21 @@ static BROWSER_NOINLINE void on_key(struct bstate *b, unsigned int key)
         return;
     case 20:                                  /* ctrl-T */
         tab_new(b, BROWSER_HOME);
+        return;
+    case 25:                                  /* ctrl-Y: Talon web capture */
+#ifndef JS_HOST
+        if (p && p->url && *p->url) {
+            const char *title = (p->doc && p->doc->title) ? p->doc->title : "Browser URL";
+            if (parcel_put(K_PARCEL_URL, "text/uri-list", title,
+                           p->url, (uint32_t)strlen(p->url)) >= 0)
+                set_status(b, 0, "Copied URL to Talon", p->url);
+            else
+                set_status(b, 1, "Could not copy URL to Talon", "");
+        }
+#endif
+        return;
+    case 28:                                  /* ctrl-\: split cockpit */
+        split_toggle(b);
         return;
     case 23:                                  /* ctrl-W */
         tab_close(b, b->active_tab);
@@ -8689,6 +10176,12 @@ static BROWSER_NOINLINE void on_click(struct bstate *b, int x, int y)
             b->dev_open = !b->dev_open;
             b->repl_focus = (b->dev_open && b->dev_tab == 1);
             tab_sync_active_view(b);
+        } else if (pt_in_rect(x, y, br[BTN_SPLIT].x, br[BTN_SPLIT].y,
+                              br[BTN_SPLIT].w, br[BTN_SPLIT].h)) {
+            split_toggle(b);
+        } else if (pt_in_rect(x, y, br[BTN_HUD].x, br[BTN_HUD].y,
+                              br[BTN_HUD].w, br[BTN_HUD].h)) {
+            load_gui(b, "kestrel://cockpit", 1);
         } else if (t && pt_in_rect(x, y, br[BTN_ADDR].x, br[BTN_ADDR].y,
                                    br[BTN_ADDR].w, br[BTN_ADDR].h)) {
             int maxch = (br[BTN_ADDR].w - 8) / GLYPH_W;
@@ -8726,24 +10219,48 @@ static BROWSER_NOINLINE void on_click(struct bstate *b, int x, int y)
     }
 
     recompute_layout_dims(b, &dev_y, &dev_h, &find_y, &stat_y);
+    if (!b->split_input_tab) {
+        int pane_area = split_pane_at(b, x, y, 0, 0, 0);
+
+        if (pane_area == 3) {
+            b->split_drag = 1;
+            return;
+        }
+        if (pane_area == 2) {
+            b->split_focus = 1;
+            b->split_input_tab = b->split_tab + 1;
+            on_click(b, x, y);
+            b->split_input_tab = 0;
+            b->split_focus = 1;
+            return;
+        }
+        if (pane_area == 1)
+            b->split_focus = 0;
+    }
     if (y >= stat_y)
         return;
     b->addr_focus = 0;
 
     if (b->find_open && y >= find_y) {
+        struct find_chrome_layout fl;
+
+        find_chrome_layout(b, &fl);
         b->repl_focus = 0;
         if (t)
             t->focus_node = 0;
-        if (x >= b->win->w - PAD - 24) {
+        if (pt_in_rect(x, y, fl.close_x, find_y + 3, fl.close_w,
+                       FIND_H - 6)) {
             b->find_open = 0;
             find_clear(b);
             tab_sync_active_view(b);
-        } else if (pt_in_rect(x, y, PAD + 392, find_y + 3, 44, FIND_H - 6)) {
+        } else if (pt_in_rect(x, y, fl.prev_x, find_y + 3, fl.prev_w,
+                              FIND_H - 6)) {
             find_step(b, -1);
-        } else if (pt_in_rect(x, y, PAD + 440, find_y + 3, 44, FIND_H - 6)) {
+        } else if (pt_in_rect(x, y, fl.next_x, find_y + 3, fl.next_w,
+                              FIND_H - 6)) {
             find_step(b, 1);
         } else {
-            b->find_cur = (x - (PAD + 48)) / GLYPH_W;
+            b->find_cur = (x - (fl.box_x + 4)) / GLYPH_W;
             if (b->find_cur < 0)
                 b->find_cur = 0;
             if (b->find_cur > b->find_len)
@@ -8756,14 +10273,16 @@ static BROWSER_NOINLINE void on_click(struct bstate *b, int x, int y)
         if (y < dev_y + DEV_HDR_H) {
             int i;
 
-            if (x >= b->win->w - PAD - 24) {
+            if (x >= b->win->w - PAD - chrome_close_w()) {
                 b->dev_open = 0;
                 b->repl_focus = 0;
                 tab_sync_active_view(b);
                 return;
             }
             for (i = 0; i < 3; i++) {
-                if (pt_in_rect(x, y, PAD + i * 82, dev_y + 2, 78,
+                gui_rc tr = dev_tab_rect(i);
+
+                if (pt_in_rect(x, y, tr.x, dev_y + 2, tr.w,
                                DEV_HDR_H - 4)) {
                     b->dev_tab = i;
                     b->repl_focus = (i == 1);
@@ -8808,10 +10327,15 @@ static BROWSER_NOINLINE void on_click(struct bstate *b, int x, int y)
         struct dom_node *node, *action = 0, *link = 0, *form = 0;
         char event_error[192];
         int allow = 1;
-        int vx = x;
+        int pane_x = tab_pane_origin_x(b, t);
+        int pane_w = tab_target_width(b, t);
+        int vx = x - pane_x;
         int vy = y - b->top_chrome_h;
         int doc_x = vx;
         int doc_y = vy + t->scroll;
+
+        if (vx < 0 || vx >= pane_w)
+            return;
 
         hbox = lay_hit_test_view(p->layout, vx, vy, 0, t->scroll);
         node = hbox ? hbox->node : lay_node_at(p->layout, doc_x, doc_y);
@@ -8917,33 +10441,77 @@ static BROWSER_NOINLINE void on_click(struct bstate *b, int x, int y)
     }
 }
 
+static int tab_clear_hover(struct bstate *b, struct browser_tab *t)
+{
+    struct browser_page *p = t ? t->page : 0;
+    struct dom_node *old_link;
+    char err[192];
+
+    if (!t || !t->hover_node)
+        return 0;
+    old_link = element_ancestor(t->hover_node, HTAG_A);
+    t->hover_node = 0;
+    if (p && (p->has_hover_css || old_link))
+        (void)tab_reflow_specific(b, t, err, sizeof(err));
+    return 1;
+}
+
 static BROWSER_NOINLINE int gui_update_hover(struct bstate *b, int x, int y)
 {
     struct browser_tab *t = active_tab(b);
-    struct browser_page *p = t ? t->page : 0;
+    struct browser_tab *pane_t = 0;
+    struct browser_page *p;
     struct dom_node *next_hover = 0, *old_link, *new_link = 0;
     const char *href = 0;
     int need_draw = 0;
+    int pane_area = 0, vx = x, pane_w = b->view_w;
+    int in_split, point_in_page;
     char err[192];
 
+    recompute_layout_dims(b, 0, 0, 0, 0);
+    in_split = split_visible(b, 0, 0);
+    if (in_split) {
+        pane_area = split_pane_at(b, x, y, &pane_t, &vx, &pane_w);
+        if ((pane_area == 1 || pane_area == 2) && pane_t)
+            t = pane_t;
+    }
     if (!t)
         return 0;
+
+    /* Hover state is stored per tab.  Clear the other visible pane too;
+     * otherwise its :hover style would remain stuck after the pointer crosses
+     * the divider or leaves the page viewport. */
+    if (in_split) {
+        struct browser_tab *left_t = visual_active_tab(b);
+        struct browser_tab *right_t = b->tabs[b->split_tab];
+
+        if (left_t && left_t != t)
+            need_draw |= tab_clear_hover(b, left_t);
+        if (right_t && right_t != t)
+            need_draw |= tab_clear_hover(b, right_t);
+    }
+    p = t->page;
+
     if (t->select_open_node) {
-        int hover_idx = select_option_at(b, x, y);
+        int hover_idx = select_option_at_tab(b, t, x, y);
 
         if (hover_idx != t->select_hover) {
             t->select_hover = hover_idx;
             return 1;
         }
-        return 0;
+        return need_draw;
     }
 
+    point_in_page = x >= 0 && x < b->view_w &&
+        y >= b->top_chrome_h && y < b->top_chrome_h + b->view_h &&
+        vx >= 0 && vx < pane_w;
+    if (in_split && pane_area != 1 && pane_area != 2)
+        point_in_page = 0;
+
     b->draw_tmp[0] = 0;
-    if (p && p->layout &&
-        x >= 0 && x < b->view_w &&
-        y >= b->top_chrome_h && y < b->top_chrome_h + b->view_h) {
+    if (p && p->layout && point_in_page) {
         struct lay_box *hbox =
-            lay_hit_test_view(p->layout, x, y - b->top_chrome_h, 0, t->scroll);
+            lay_hit_test_view(p->layout, vx, y - b->top_chrome_h, 0, t->scroll);
 
         next_hover = hbox ? hbox->node : 0;
         if (next_hover && next_hover->type == DOM_TEXT && next_hover->parent)
@@ -8966,12 +10534,136 @@ static BROWSER_NOINLINE int gui_update_hover(struct bstate *b, int x, int y)
         old_link = element_ancestor(t->hover_node, HTAG_A);
         t->hover_node = next_hover;
         if (p && (p->has_hover_css || old_link != new_link)) {
-            tab_reflow_active(b, err, sizeof(err));
+            (void)tab_reflow_specific(b, t, err, sizeof(err));
             need_draw = 1;
         }
     }
     return need_draw;
 }
+
+#ifndef JS_HOST
+struct poll_slip_work {
+    struct k_slip_msg meta;
+    char payload[K_SLIP_MAX_PAYLOAD + 1];
+    char reply[640];
+};
+
+static char *service_resolve_url(const char *url)
+{
+    char *full = (char *)malloc(URL_MAX);
+    char err[192];
+
+    if (!full)
+        return 0;
+    if (canonicalize_input(url, full, URL_MAX, err, sizeof(err)) != 0 ||
+        !url_supported(full)) {
+        free(full);
+        return 0;
+    }
+    return full;
+}
+
+static BROWSER_NOINLINE void browser_service_open(struct bstate *b,
+                                                  const char *url, int split)
+{
+    char *full = service_resolve_url(url);
+
+    if (!full) {
+        set_status(b, 1, "svc open rejected", url);
+        return;
+    }
+    if (split) {
+        if (!b->split_open)
+            split_toggle(b);
+        if (b->split_tab >= 0 && b->split_tab < b->tab_count) {
+            b->split_input_tab = b->split_tab + 1;
+            load_gui(b, full, 1);
+            b->split_input_tab = 0;
+            b->split_open = 1;
+        } else {
+            load_gui(b, full, 1);
+        }
+    } else {
+        if (b->tab_count >= MAX_TABS) {
+            load_gui(b, full, 1);
+        } else {
+            tab_new(b, full);
+        }
+    }
+    free(full);
+    draw(b);
+}
+
+static BROWSER_NOINLINE void poll_browser_service(struct bstate* b)
+{
+    struct poll_slip_work *sw;
+
+    if (!b || b->slip_handle < 0)
+        return;
+    sw = (struct poll_slip_work *)malloc(sizeof(*sw));
+    if (!sw)
+        return;
+    for (;;) {
+        long n = slip_recv(b->slip_handle, sw->payload, K_SLIP_MAX_PAYLOAD, 0,
+                           &sw->meta);
+        if (n < 0)
+            break;
+        sw->payload[n] = '\0';
+        if (!strcmp(sw->meta.verb, "open")) {
+            browser_service_open(b, sw->payload, 0);
+        } else if (!strcmp(sw->meta.verb, "navigate")) {
+            char *full = service_resolve_url(sw->payload);
+            if (full) {
+                load_gui(b, full, 1);
+                free(full);
+            }
+        } else if (!strcmp(sw->meta.verb, "split")) {
+            browser_service_open(b, sw->payload, 1);
+        } else if (!strcmp(sw->meta.verb, "status") ||
+                   !strcmp(sw->meta.verb, "tabs")) {
+            if (sw->meta.reply_handle) {
+                struct browser_tab* t = active_tab(b);
+                const char* url = (t && t->page) ? t->page->url : "";
+                snprintf(sw->reply, sizeof(sw->reply),
+                         "tabs:%d active:%d url:%s",
+                         b->tab_count, b->active_tab, url);
+                slip_send((int)sw->meta.reply_handle, K_SLIP_REPLY, "ok",
+                          sw->reply, (uint32_t)strlen(sw->reply));
+            }
+        }
+    }
+    free(sw);
+}
+#else
+static void poll_browser_service(struct bstate* b)
+{
+    (void)b;
+}
+#endif
+
+/* Advance bounded CSS animations at the GUI event loop's existing 40 ms
+ * checkpoint. gui_next_event() blocks rather than busy-spinning, so active
+ * animations cost at most about 25 repaints per second; there is no timer
+ * thread and no unconditional animation work when a page has none. */
+static void pump_css_animations(struct bstate *b)
+{
+    int i;
+    int64_t now = browser_mono_ms();
+
+    if (!b)
+        return;
+    for (i = 0; i < b->tab_count; i++) {
+        struct browser_tab *t = b->tabs[i];
+        struct browser_page *p = t ? t->page : 0;
+        char err[160];
+        if (!p || !p->anim || !css_anim_store_active(p->anim))
+            continue;
+        (void)css_anim_store_tick(p->anim, now);
+        if (css_anim_store_needs_layout(p->anim))
+            (void)tab_reflow_specific(b, t, err, sizeof(err));
+    }
+}
+
 
 static BROWSER_NOINLINE int
 gui_mode(struct browser_runtime *rt, const char *start_url, int allow_restore)
@@ -8991,6 +10683,11 @@ gui_mode(struct browser_runtime *rt, const char *start_url, int allow_restore)
         return 1;
     }
     b->rt = rt;
+    b->slip_handle = -1;
+#ifndef JS_HOST
+    b->slip_handle = slip_bind("svc://browser", "@krec verb:str arg:str",
+                               K_SLIP_FLAG_PUBLIC);
+#endif
     b->win = gui_open("Kestrel Browser", 40, 40, WIN_W, WIN_H, 0);
     if (!b->win) {
         printf("browser: cannot open a window (is the desktop running?)\n");
@@ -9020,14 +10717,16 @@ gui_mode(struct browser_runtime *rt, const char *start_url, int allow_restore)
     draw(b);
 
     while (!b->quit) {
-        int r = gui_next_event(b->win, &ev, 200);
+        int r = gui_next_event(b->win, &ev, 40);
         struct browser_tab *t;
 
         if (r < 0)
             break;
         if (r == 0) {
+            poll_browser_service(b);
             if (sync_script_page(b) != 0)
                 result = 1;
+            pump_css_animations(b);
             if (++idle_ticks >= 25) {
                 idle_ticks = 0;
                 runtime_persist_state(b->rt, 1);
@@ -9048,15 +10747,36 @@ gui_mode(struct browser_runtime *rt, const char *start_url, int allow_restore)
             break;
         case KEV_MOUSE_UP:
             b->sb_drag = 0;
-            if (t && t->active_node) {
-                char err[128];
-                t->active_node = 0;
-                if (t->page && t->page->has_hover_css)
-                    tab_reflow_active(b, err, sizeof(err));
+            b->split_drag = 0;
+            for (i = 0; i < b->tab_count; i++) {
+                struct browser_tab *ct = b->tabs[i];
+
+                if (ct && ct->active_node) {
+                    char err[128];
+
+                    ct->active_node = 0;
+                    if (ct->page && ct->page->has_hover_css)
+                        (void)tab_reflow_specific(b, ct, err, sizeof(err));
+                }
             }
             break;
         case KEV_MOUSE_MOVE:
-            if (b->sb_drag && (ev.buttons & K_MOUSE_LEFT) && t) {
+            if (b->split_drag && (ev.buttons & K_MOUSE_LEFT)) {
+                int total = b->view_w - 3;
+                int ratio;
+
+                if (total <= 0)
+                    break;
+                ratio = mul_div_i(ev.x, 1000, total);
+                if (ratio < 200)
+                    ratio = 200;
+                if (ratio > 800)
+                    ratio = 800;
+                if (ratio == split_ratio_permille(b))
+                    continue;
+                b->split_ratio = ratio;
+                tab_sync_active_view(b);
+            } else if (b->sb_drag && (ev.buttons & K_MOUSE_LEFT) && t) {
                 int ch = content_h(b);
 
                 if (ch > b->view_h) {
@@ -9075,14 +10795,25 @@ gui_mode(struct browser_runtime *rt, const char *start_url, int allow_restore)
             break;
         case KEV_MOUSE_WHEEL:
             if (t) {
+                struct browser_tab *wt = t;
+                struct browser_tab *pane_t = 0;
                 int dev_y, dev_h, find_y, stat_y;
                 int delta = (int32_t)ev.key;
                 int dx, dy, dw, dh, vis;
+                int pane_area;
 
                 recompute_layout_dims(b, &dev_y, &dev_h, &find_y, &stat_y);
-                if (select_dropdown_rect(b, &dx, &dy, &dw, &dh, &vis)) {
-                    select_set_top(t, t->select_top - delta * 3, vis);
-                    t->select_hover = select_option_at(b, ev.x, ev.y);
+                pane_area = split_pane_at(b, ev.x, ev.y, &pane_t, 0, 0);
+                if (pane_area == 2 && pane_t) {
+                    wt = pane_t;
+                    b->split_focus = 1;
+                } else if (pane_area == 1) {
+                    b->split_focus = 0;
+                }
+                if (wt && select_dropdown_rect_tab(b, wt, &dx, &dy,
+                                                   &dw, &dh, &vis)) {
+                    select_set_top(wt, wt->select_top - delta * 3, vis);
+                    wt->select_hover = select_option_at_tab(b, wt, ev.x, ev.y);
                 } else if (b->dev_open && ev.y >= dev_y + DEV_HDR_H &&
                     ev.y < dev_y + dev_h) {
                     if (b->dev_tab == 0)
@@ -9094,11 +10825,11 @@ gui_mode(struct browser_runtime *rt, const char *start_url, int allow_restore)
                     if (t->elem_scroll < 0) t->elem_scroll = 0;
                     if (t->con_scroll < 0) t->con_scroll = 0;
                     if (t->net_scroll < 0) t->net_scroll = 0;
-                } else {
-                    t->scroll -= delta * GLYPH_H * 3;
-                    clamp_scroll(b);
-                    if (t->page && t->page->js)
-                        jsdom_set_scroll(t->page->js, 0, t->scroll);
+                } else if (wt) {
+                    wt->scroll -= delta * GLYPH_H * 3;
+                    clamp_tab_scroll(b, wt);
+                    if (wt->page && wt->page->js)
+                        jsdom_set_scroll(wt->page->js, 0, wt->scroll);
                 }
             }
             break;
@@ -9123,6 +10854,10 @@ gui_mode(struct browser_runtime *rt, const char *start_url, int allow_restore)
         b->tabs[i] = 0;
     }
     favicon_cache_free_all(b);
+#ifndef JS_HOST
+    if (b->slip_handle >= 0)
+        slip_close(b->slip_handle);
+#endif
     gui_close(b->win);
     free(b);
     return result;

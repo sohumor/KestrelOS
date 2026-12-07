@@ -334,3 +334,8 @@ char *strndup(const char *s, unsigned long n)
     }
     return p;
 }
+
+int bcmp(const void *a, const void *b, unsigned long n)
+{
+    return memcmp(a, b, n);
+}

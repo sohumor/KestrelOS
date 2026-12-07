@@ -1,5 +1,9 @@
 #pragma once
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* KestrelOS `@krec` typed structured record stream format and helpers.
  *
  * Wire format:
@@ -92,3 +96,7 @@ int krec_strip_cwd(int argc, char **argv, const char **cwd_out);
 int krec_strcasecmp(const char *a, const char *b);
 const char *krec_strcasestr(const char *hay, const char *needle);
 void krec_err(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+#ifdef __cplusplus
+}
+#endif

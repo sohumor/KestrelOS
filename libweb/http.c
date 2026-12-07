@@ -17,12 +17,26 @@
 #include "http.h"
 #include "cookie.h"
 
+#if !defined(HTTP_HOST) || defined(HTTP_HOST_H2)
+#include "kestrel_h2.h"
+#define HTTP_HAVE_H2 1
+/* libtls keeps this factory-scoped result beside tls_last_transport_error().
+ * Declaring it here avoids making the portable HTTP host harness depend on
+ * the TLS headers or library. */
+extern const char *tls_last_transport_alpn(void);
+extern void tls_transport_force_next_alpn(const char *alpn);
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #ifdef HTTP_HOST
 #include <time.h>
+#if defined(_WIN32)
+#include <windows.h>
+static unsigned long now_ms(void) { return (unsigned long)GetTickCount64(); }
+#else
 static unsigned long now_ms(void)
 {
     struct timespec ts;
@@ -30,6 +44,7 @@ static unsigned long now_ms(void)
     return (unsigned long)ts.tv_sec * 1000UL +
            (unsigned long)(ts.tv_nsec / 1000000L);
 }
+#endif
 static long now_sec(void) { return (long)time(0); }
 #else
 #include <kestrel.h>
@@ -138,13 +153,13 @@ static unsigned long parse_hex(const char *s, int *ok)
 
 static unsigned long fnv1a(const char *s)
 {
-    unsigned long h = 1469598103934665603UL;
+    unsigned long long h = 1469598103934665603ULL;
 
     while (*s) {
         h ^= (unsigned char)*s++;
-        h *= 1099511628211UL;
+        h *= 1099511628211ULL;
     }
-    return h;
+    return (unsigned long)h;
 }
 
 /* ---- growable byte buffer -------------------------------------------- */
@@ -386,6 +401,10 @@ struct hconn {
     http_transport_fn factory;
     void *factory_user;
     struct http_transport t;
+#ifdef HTTP_HAVE_H2
+    int h2;
+    struct Kh2Conn *h2c;
+#endif
     unsigned char buf[HTTP_RXBUF];
     int pos, len;
     int eof;
@@ -405,6 +424,13 @@ struct http_client {
 
 static void hc_shutdown(struct hconn *c)
 {
+#ifdef HTTP_HAVE_H2
+    if (c->h2c) {
+        kh2_conn_free(c->h2c);
+        c->h2c = 0;
+    }
+    c->h2 = 0;
+#endif
     if (c->open && c->t.close)
         c->t.close(c->t.ctx);
     c->open = 0;
@@ -544,10 +570,21 @@ static int hc_send(struct hconn *c, const void *buf, unsigned long len,
 
 /* ---- connection pool -------------------------------------------------- */
 
+static int hc_reusable(const struct hconn *c)
+{
+#ifdef HTTP_HAVE_H2
+    if (c->h2)
+        return c->h2c != 0 && kh2_conn_can_reuse(c->h2c) != 0;
+#else
+    (void)c;
+#endif
+    return 1;
+}
+
 static struct hconn *pool_take(struct http_client *c, const char *origin,
                                const char *scheme, const char *host, int port,
                                int is_tls, http_transport_fn factory,
-                               void *factory_user)
+                               void *factory_user, int allow_h2)
 {
     int i;
     unsigned long now = now_ms();
@@ -561,11 +598,17 @@ static struct hconn *pool_take(struct http_client *c, const char *origin,
     for (i = 0; i < HTTP_POOL_MAX; i++) {
         struct hconn *e = &c->pool[i];
         if (e->open && e->pooled && !e->broken && !e->eof &&
-            e->pos == e->len &&
+            e->pos == e->len && hc_reusable(e) &&
             e->is_tls == is_tls && e->port == port &&
             e->factory == factory && e->factory_user == factory_user &&
             ci_eq(e->scheme, scheme) && ci_eq(e->host, host) &&
             strcmp(e->origin, origin) == 0) {
+#ifdef HTTP_HAVE_H2
+            if (!allow_h2 && e->h2)
+                continue;
+#else
+            (void)allow_h2;
+#endif
             e->pooled = 0;
             return e;
         }
@@ -1082,6 +1125,7 @@ struct exch {
     const char *cond_etag;
     const char *cond_lm;
     int want_body;                 /* 0 for HEAD */
+    int headers_cb_done;           /* response headers crossed the API boundary */
     struct hbuf raw;               /* unfolded header block */
     struct body_out *out;
 };
@@ -1389,9 +1433,871 @@ static int should_keep_alive(struct http_response *res, struct framing *f,
     return res->http_minor >= 1;
 }
 
+#ifdef HTTP_HAVE_H2
+/* ---- HTTP/2 exchange ----------------------------------------------------
+ * The Rust crate owns the wire state machine.  This layer is deliberately
+ * serialized: at most one stream is active on a pooled connection at a time.
+ * That is less parallel than HTTP/2 permits, but it exactly matches the
+ * client architecture above while still interoperating with multiplexed
+ * servers; the crate itself implements the stream state for all legal frame
+ * interleavings. */
+
+#define H2_REQ_HEADER_MAX 48
+
+struct h2_req {
+    struct Kh2Header v[H2_REQ_HEADER_MAX];
+    int n;
+    char *cookies;
+    char *extra;
+    char content_len[32];
+};
+
+static int h2_add_header(struct h2_req *r, const char *name, const char *value)
+{
+    struct Kh2Header *h;
+
+    if (r->n >= H2_REQ_HEADER_MAX || name == 0 || value == 0)
+        return HTTP_E_TOOBIG;
+    h = &r->v[r->n++];
+    h->name = (const uint8_t *)name;
+    h->name_len = strlen(name);
+    h->value = (const uint8_t *)value;
+    h->value_len = strlen(value);
+    return HTTP_OK;
+}
+
+static void h2_trim_value(char *v)
+{
+    unsigned long n;
+
+    while (*v && h_space((unsigned char)*v))
+        memmove(v, v + 1, strlen(v));
+    n = strlen(v);
+    while (n > 0 && (h_space((unsigned char)v[n - 1]) || v[n - 1] == '\r'))
+        v[--n] = '\0';
+}
+
+static int h2_add_extra_headers(struct h2_req *r, const char *extra)
+{
+    char *p;
+
+    r->extra = malloc(strlen(extra) + 1);
+    if (r->extra == 0)
+        return HTTP_E_NOMEM;
+    strcpy(r->extra, extra);
+    p = r->extra;
+    while (*p) {
+        char *end = strchr(p, '\n');
+        char *colon, *v;
+        int i;
+        if (end)
+            *end = '\0';
+        colon = strchr(p, ':');
+        if (colon) {
+            *colon = '\0';
+            v = colon + 1;
+            if (*p && p[strlen(p) - 1] == '\r')
+                p[strlen(p) - 1] = '\0';
+            h2_trim_value(v);
+            for (i = 0; p[i]; i++)
+                p[i] = (char)h_lower((unsigned char)p[i]);
+            if (*p && h2_add_header(r, p, v) != HTTP_OK)
+                return HTTP_E_TOOBIG;
+        }
+        if (end == 0)
+            break;
+        p = end + 1;
+    }
+    return HTTP_OK;
+}
+
+static int h2_build_headers(struct http_client *c, struct exch *e,
+                            struct h2_req *r)
+{
+    int rc;
+
+    memset(r, 0, sizeof(*r));
+    if ((rc = h2_add_header(r, "user-agent", c->agent)) != HTTP_OK)
+        return rc;
+    if ((rc = h2_add_header(r, "accept",
+                            e->req->accept ? e->req->accept
+                                           : "text/html,application/xhtml+xml,"
+                                             "text/plain;q=0.9,image/png,image/jpeg,"
+                                             "image/gif,*/*;q=0.5")) != HTTP_OK)
+        return rc;
+    if (g_inflate && !(e->req->flags & HTTP_F_NO_DECODE))
+        rc = h2_add_header(r, "accept-encoding", "gzip, deflate");
+    else
+        rc = h2_add_header(r, "accept-encoding", "identity");
+    if (rc != HTTP_OK)
+        return rc;
+
+    if (c->jar && !(e->req->flags & HTTP_F_NO_COOKIES)) {
+        long n;
+        r->cookies = malloc(COOKIE_HEADER_MAX);
+        if (r->cookies == 0)
+            return HTTP_E_NOMEM;
+        n = cookie_header(c->jar, e->u->host, e->u->path,
+                          ci_eq(e->u->scheme, "https"), 1,
+                          COOKIE_CTX_SAME_SITE, now_sec(),
+                          r->cookies, COOKIE_HEADER_MAX);
+        if (n > 0) {
+            rc = h2_add_header(r, "cookie", r->cookies);
+            if (rc != HTTP_OK)
+                return rc;
+        }
+    }
+    if (e->cond_etag && *e->cond_etag &&
+        (rc = h2_add_header(r, "if-none-match", e->cond_etag)) != HTTP_OK)
+        return rc;
+    if (e->cond_lm && *e->cond_lm &&
+        (rc = h2_add_header(r, "if-modified-since", e->cond_lm)) != HTTP_OK)
+        return rc;
+    if (e->req->body && e->req->body_len > 0) {
+        if (e->req->content_type &&
+            (rc = h2_add_header(r, "content-type", e->req->content_type)) != HTTP_OK)
+            return rc;
+        snprintf(r->content_len, sizeof(r->content_len), "%lu", e->req->body_len);
+        if ((rc = h2_add_header(r, "content-length", r->content_len)) != HTTP_OK)
+            return rc;
+    } else if (ci_eq(e->method, "POST")) {
+        if ((rc = h2_add_header(r, "content-length", "0")) != HTTP_OK)
+            return rc;
+    }
+    if (e->req->extra_headers && *e->req->extra_headers)
+        return h2_add_extra_headers(r, e->req->extra_headers);
+    return HTTP_OK;
+}
+
+static int h2_flush(struct hconn *conn, struct http_client *cl)
+{
+    for (;;) {
+        int n = kh2_conn_output(conn->h2c, conn->buf, sizeof(conn->buf));
+        if (n < 0) {
+            conn->broken = 1;
+            return HTTP_E_SEND;
+        }
+        if (n == 0)
+            return HTTP_OK;
+        if (hc_send(conn, conn->buf, (unsigned long)n, cl) != HTTP_OK)
+            return HTTP_E_SEND;
+    }
+}
+
+/* Read and feed one transport record, then flush any frames it caused. */
+static int h2_input_once(struct hconn *conn, unsigned long deadline,
+                         struct http_client *cl)
+{
+    int n, rc;
+
+    rc = hc_arm(conn, deadline);
+    if (rc != HTTP_OK) {
+        conn->broken = 1;
+        return rc;
+    }
+    n = conn->t.read(conn->t.ctx, conn->buf, (int)sizeof(conn->buf));
+    if (n == 0) {
+        conn->eof = 1;
+        return HTTP_E_RECV;
+    }
+    if (n < 0) {
+        conn->broken = 1;
+        return n == HTTP_E_TIMEOUT ? HTTP_E_TIMEOUT : HTTP_E_RECV;
+    }
+    cl->st.bytes_in += (unsigned long)n;
+    rc = kh2_conn_input(conn->h2c, conn->buf, (size_t)n, 0, 0);
+    if (rc == KH2_E_NOMEM)
+        return HTTP_E_NOMEM;
+    if (rc != KH2_OK) {
+        conn->broken = 1;
+        return HTTP_E_PROTO;
+    }
+    return h2_flush(conn, cl);
+}
+
+static int h2_copy_response_headers(struct hconn *conn, uint32_t stream,
+                                    struct exch *e, struct http_response *res)
+{
+    int len = kh2_conn_stream_headers_len(conn->h2c, stream);
+    char *tmp;
+    int rc;
+
+    if (len < 0)
+        return HTTP_E_PROTO;
+    tmp = malloc((unsigned long)len + 1);
+    if (tmp == 0)
+        return HTTP_E_NOMEM;
+    if (kh2_conn_stream_headers_copy(conn->h2c, stream, (uint8_t *)tmp, (size_t)len) != len) {
+        free(tmp);
+        return HTTP_E_PROTO;
+    }
+    hb_free(&e->raw);
+    hb_init(&e->raw, HTTP_HEADERS_MAX);
+    rc = hb_add(&e->raw, tmp, (unsigned long)len);
+    free(tmp);
+    if (rc != HTTP_OK)
+        return rc;
+    return headers_build(res, &e->raw);
+}
+
+static int h2_stream_failure_rc(struct hconn *conn, uint32_t stream)
+{
+    uint32_t code = kh2_conn_stream_error_code(conn->h2c, stream);
+
+    /* PROTOCOL/FLOW_CONTROL/FRAME_SIZE/COMPRESSION mean a malformed peer;
+     * REFUSED/CANCEL/GOAWAY-style failure means the response simply did not
+     * complete. */
+    if (code == 1 || code == 3 || code == 6 || code == 9)
+        return HTTP_E_PROTO;
+    return HTTP_E_RECV;
+}
+
+static int h2_exchange_conn(struct http_client *c, struct hconn *conn,
+                            struct exch *e, struct http_response *res,
+                            int head_ms, int body_ms)
+{
+    char target[URL_MAX];
+    char authority[URL_HOST_MAX + 16];
+    char errbuf[96];
+    struct h2_req hr;
+    struct hbuf coded;
+    uint32_t stream = 0, flags;
+    unsigned long deadline;
+    int rc, ncod = 0, got_head = 0;
+    int codings[3] = { 0, 0, 0 };
+
+    if (url_request_target(e->u, target, sizeof(target)) != URL_OK ||
+        url_host_header(e->u, authority, sizeof(authority)) != URL_OK)
+        return HTTP_E_URL;
+    rc = h2_build_headers(c, e, &hr);
+    if (rc != HTTP_OK)
+        goto req_done;
+
+    errbuf[0] = '\0';
+    rc = kh2_conn_start_request(conn->h2c, e->method, e->u->scheme, authority,
+                                target, hr.v, (size_t)hr.n,
+                                e->req->body_len ? e->req->body : 0,
+                                (size_t)e->req->body_len,
+                                &stream, errbuf, sizeof(errbuf));
+    if (rc != KH2_OK) {
+        rc = rc == KH2_E_NOMEM ? HTTP_E_NOMEM :
+             rc == KH2_E_CAPACITY ? HTTP_E_TOOBIG : HTTP_E_PROTO;
+        goto req_done;
+    }
+    rc = h2_flush(conn, c);
+    if (rc != HTTP_OK)
+        goto req_done;
+
+    deadline = now_ms() + (unsigned long)head_ms;
+    while (!got_head) {
+        rc = h2_input_once(conn, deadline, c);
+        if (rc != HTTP_OK)
+            goto req_done;
+        flags = kh2_conn_stream_flags(conn->h2c, stream);
+        if (flags & KH2_STREAM_F_FAILED) {
+            rc = h2_stream_failure_rc(conn, stream);
+            goto req_done;
+        }
+        if (flags & KH2_STREAM_F_HEADERS) {
+            res->status = kh2_conn_stream_status(conn->h2c, stream);
+            res->http_minor = 2;
+            free(res->reason);
+            res->reason = malloc(strlen(http_reason_phrase(res->status)) + 1);
+            if (res->reason == 0) {
+                rc = HTTP_E_NOMEM;
+                goto req_done;
+            }
+            strcpy(res->reason, http_reason_phrase(res->status));
+            rc = h2_copy_response_headers(conn, stream, e, res);
+            if (rc != HTTP_OK)
+                goto req_done;
+            got_head = 1;
+        } else if (flags & KH2_STREAM_F_COMPLETE) {
+            rc = HTTP_E_PROTO;
+            goto req_done;
+        }
+    }
+
+    if (e->req->on_headers &&
+        !(is_redirect(res->status) && !(e->req->flags & HTTP_F_NO_REDIRECT) &&
+          http_header_get(res, "Location"))) {
+        e->headers_cb_done = 1;
+        if (e->req->on_headers(e->req->headers_user, res) != 0) {
+            rc = HTTP_E_ABORT;
+            goto req_done;
+        }
+    }
+
+    hb_init(&coded, CODED_MAX);
+    if (!(e->req->flags & HTTP_F_NO_DECODE)) {
+        const char *ce = http_header_get(res, "Content-Encoding");
+        if (ce && *ce) {
+            ncod = coding_list(ce, codings, 3);
+            if (ncod < 0 || (ncod > 0 && g_inflate == 0)) {
+                rc = HTTP_E_DECODE;
+                goto coded_done;
+            }
+        }
+    }
+
+    deadline = now_ms() + (unsigned long)body_ms;
+    for (;;) {
+        wire_sink fn = ncod > 0 ? sink_to_buf : sink_to_out;
+        void *u = ncod > 0 ? (void *)&coded : (void *)e->out;
+
+        flags = kh2_conn_stream_flags(conn->h2c, stream);
+        if (flags & KH2_STREAM_F_FAILED) {
+            rc = h2_stream_failure_rc(conn, stream);
+            goto coded_done;
+        }
+        for (;;) {
+            unsigned char tmp[4096];
+            int n = kh2_conn_stream_body_read(conn->h2c, stream, tmp, sizeof(tmp));
+            if (n < 0) {
+                rc = HTTP_E_PROTO;
+                goto coded_done;
+            }
+            if (n == 0)
+                break;
+            rc = fn(u, tmp, (unsigned long)n);
+            if (rc != HTTP_OK)
+                goto coded_done;
+        }
+        if (flags & KH2_STREAM_F_COMPLETE)
+            break;
+        rc = h2_input_once(conn, deadline, c);
+        if (rc != HTTP_OK)
+            goto coded_done;
+    }
+
+    if (ncod > 0)
+        rc = decode_body(&coded, codings, ncod, e->out);
+    /* HTTP/2 trailers are part of the final serialized field block. */
+    if (rc == HTTP_OK)
+        rc = h2_copy_response_headers(conn, stream, e, res);
+
+coded_done:
+    hb_free(&coded);
+req_done:
+    if (stream != 0)
+        kh2_conn_stream_release(conn->h2c, stream);
+    free(hr.cookies);
+    free(hr.extra);
+    return rc;
+}
+#endif /* HTTP_HAVE_H2 */
+
+#ifdef HTTP_HAVE_H2
+static void absorb_cookies(struct http_client *c, const struct url *u,
+                           struct http_response *res, int flags);
+
+/* ---- bounded HTTP/2 multiplexed simple exchanges -------------------------
+ * This scheduler is deliberately separate from the full redirect/cache state
+ * machine in http_fetch().  It runs up to eight independent simple GET/HEAD
+ * exchanges whose caller opted out of redirects and the cache.  The Rust core
+ * owns stream-id allocation, HPACK, and stream reassembly; this loop fairly
+ * drains every active stream, which is also what returns flow-control credit. */
+
+enum h2m_state {
+    H2M_IDLE,
+    H2M_HEAD,
+    H2M_BODY,
+    H2M_DONE
+};
+
+struct h2m_item {
+    const struct http_request *req;
+    struct http_response *res;
+    int *errp;
+    struct url u;
+    struct exch ex;
+    struct body_out out;
+    struct hbuf coded;
+    int codings[3];
+    int ncod;
+    char method[8];
+    uint32_t stream;
+    int state;
+    int started;
+    unsigned long deadline;
+};
+
+static void h2m_release(struct hconn *conn, struct h2m_item *it)
+{
+    if (it->started && it->stream) {
+        kh2_conn_stream_release(conn->h2c, it->stream);
+        it->stream = 0;
+    }
+}
+
+static void h2m_fail(struct hconn *conn, struct h2m_item *it, int rc)
+{
+    if (it->state == H2M_DONE)
+        return;
+    h2m_release(conn, it);
+    http_response_free(it->res);
+    it->state = H2M_DONE;
+    *it->errp = rc;
+}
+
+static void h2m_succeed(struct http_client *c, struct hconn *conn,
+                        struct h2m_item *it)
+{
+    char urlbuf[URL_MAX];
+    char *final;
+    int rc = HTTP_OK;
+
+    if (it->ncod > 0)
+        rc = decode_body(&it->coded, it->codings, it->ncod, &it->out);
+    if (rc == HTTP_OK) {
+        it->res->status = kh2_conn_stream_status(conn->h2c, it->stream);
+        it->res->http_minor = 2;
+        free(it->res->reason);
+        it->res->reason = malloc(strlen(http_reason_phrase(it->res->status)) + 1);
+        if (!it->res->reason)
+            rc = HTTP_E_NOMEM;
+        else
+            strcpy(it->res->reason, http_reason_phrase(it->res->status));
+    }
+    if (rc == HTTP_OK)
+        rc = h2_copy_response_headers(conn, it->stream, &it->ex, it->res);
+    if (rc != HTTP_OK) {
+        h2m_fail(conn, it, rc);
+        return;
+    }
+
+    if (!it->out.sink) {
+        it->res->body = it->out.mem.p;
+        it->res->body_len = it->out.mem.len;
+        it->out.mem.p = 0;
+        if (!it->res->body) {
+            it->res->body = malloc(1);
+            if (it->res->body)
+                it->res->body[0] = '\0';
+            it->res->body_len = 0;
+        }
+        if (!it->res->body) {
+            h2m_fail(conn, it, HTTP_E_NOMEM);
+            return;
+        }
+    }
+    if (url_serialize(&it->u, urlbuf, sizeof(urlbuf)) != URL_OK) {
+        h2m_fail(conn, it, HTTP_E_URL);
+        return;
+    }
+    final = malloc(strlen(urlbuf) + 1);
+    if (!final) {
+        h2m_fail(conn, it, HTTP_E_NOMEM);
+        return;
+    }
+    strcpy(final, urlbuf);
+    free(it->res->final_url);
+    it->res->final_url = final;
+    absorb_cookies(c, &it->u, it->res, it->req->flags);
+    h2m_release(conn, it);
+    it->state = H2M_DONE;
+    *it->errp = HTTP_OK;
+}
+
+/* Peek at the serialized response header block without consuming it (the
+ * Rust API is non-consuming) solely to choose the body decoding pipeline.
+ * The authoritative parse into the caller's response still happens once,
+ * after trailers have arrived. */
+static int h2m_peek_codings(struct hconn *conn, uint32_t stream,
+                            const struct http_request *req,
+                            int codings[3], int *ncod)
+{
+    struct exch te;
+    struct http_response tr;
+    const char *ce;
+    int rc;
+
+    memset(&te, 0, sizeof(te));
+    memset(&tr, 0, sizeof(tr));
+    hb_init(&te.raw, HTTP_HEADERS_MAX);
+    tr.status = kh2_conn_stream_status(conn->h2c, stream);
+    tr.http_minor = 2;
+    tr.reason = malloc(strlen(http_reason_phrase(tr.status)) + 1);
+    if (!tr.reason) {
+        hb_free(&te.raw);
+        return HTTP_E_NOMEM;
+    }
+    strcpy(tr.reason, http_reason_phrase(tr.status));
+    rc = h2_copy_response_headers(conn, stream, &te, &tr);
+    if (rc == HTTP_OK) {
+        *ncod = 0;
+        ce = http_header_get(&tr, "Content-Encoding");
+        if (ce && *ce) {
+            *ncod = coding_list(ce, codings, 3);
+            if (*ncod < 0 || (*ncod > 0 && !g_inflate))
+                rc = HTTP_E_DECODE;
+        }
+        if (rc == HTTP_OK && req->on_headers &&
+            req->on_headers(req->headers_user, &tr) != 0)
+            rc = HTTP_E_ABORT;
+    }
+    http_response_free(&tr);
+    hb_free(&te.raw);
+    return rc;
+}
+
+static void h2m_process(struct http_client *c, struct hconn *conn,
+                        struct h2m_item *it, int body_ms)
+{
+    uint32_t flags;
+
+    if (it->state != H2M_HEAD && it->state != H2M_BODY)
+        return;
+    flags = kh2_conn_stream_flags(conn->h2c, it->stream);
+    if (flags & KH2_STREAM_F_FAILED) {
+        h2m_fail(conn, it, h2_stream_failure_rc(conn, it->stream));
+        return;
+    }
+
+    if (it->state == H2M_HEAD) {
+        if ((flags & KH2_STREAM_F_COMPLETE) &&
+            !(flags & KH2_STREAM_F_HEADERS)) {
+            h2m_fail(conn, it, HTTP_E_PROTO);
+            return;
+        }
+        if (flags & KH2_STREAM_F_HEADERS) {
+            int rc;
+            it->ncod = 0;
+            if (it->req->flags & HTTP_F_NO_DECODE) {
+                int ignored[3], nignored = 0;
+                rc = h2m_peek_codings(conn, it->stream, it->req,
+                                      ignored, &nignored);
+            } else {
+                rc = h2m_peek_codings(conn, it->stream, it->req,
+                                      it->codings, &it->ncod);
+            }
+            if (rc != HTTP_OK) {
+                h2m_fail(conn, it, rc);
+                return;
+            }
+            it->state = H2M_BODY;
+            it->deadline = now_ms() + (unsigned long)body_ms;
+        }
+    }
+
+    if (it->state == H2M_BODY) {
+        for (;;) {
+            unsigned char tmp[4096];
+            wire_sink fn = it->ncod > 0 ? sink_to_buf : sink_to_out;
+            void *u = it->ncod > 0 ? (void *)&it->coded : (void *)&it->out;
+            int n = kh2_conn_stream_body_read(conn->h2c, it->stream,
+                                              tmp, sizeof(tmp));
+            int rc;
+            if (n < 0) {
+                h2m_fail(conn, it, HTTP_E_PROTO);
+                return;
+            }
+            if (n == 0)
+                break;
+            rc = fn(u, tmp, (unsigned long)n);
+            if (rc != HTTP_OK) {
+                h2m_fail(conn, it, rc);
+                return;
+            }
+        }
+        flags = kh2_conn_stream_flags(conn->h2c, it->stream);
+        if (flags & KH2_STREAM_F_FAILED) {
+            h2m_fail(conn, it, h2_stream_failure_rc(conn, it->stream));
+            return;
+        }
+        if (flags & KH2_STREAM_F_COMPLETE)
+            h2m_succeed(c, conn, it);
+    }
+}
+
+/* Return HTTP_OK when the stream was started, 1 when the peer's concurrency
+ * capacity is full, or a negative HTTP_E* error. */
+static int h2m_start_one(struct http_client *c, struct hconn *conn,
+                         struct h2m_item *it, int head_ms)
+{
+    char target[URL_MAX];
+    char authority[URL_HOST_MAX + 16];
+    char errbuf[96];
+    struct h2_req hr;
+    int rc;
+
+    if (url_request_target(&it->u, target, sizeof(target)) != URL_OK ||
+        url_host_header(&it->u, authority, sizeof(authority)) != URL_OK)
+        return HTTP_E_URL;
+    rc = h2_build_headers(c, &it->ex, &hr);
+    if (rc != HTTP_OK)
+        return rc;
+    errbuf[0] = '\0';
+    rc = kh2_conn_start_request(conn->h2c, it->ex.method, it->u.scheme,
+                                authority, target, hr.v, (size_t)hr.n,
+                                it->req->body_len ? it->req->body : 0,
+                                (size_t)it->req->body_len,
+                                &it->stream, errbuf, sizeof(errbuf));
+    free(hr.cookies);
+    free(hr.extra);
+    if (rc != KH2_OK) {
+        it->stream = 0;
+        if (rc == KH2_E_CAPACITY)
+            return 1;
+        return rc == KH2_E_NOMEM ? HTTP_E_NOMEM : HTTP_E_PROTO;
+    }
+    it->started = 1;
+    it->state = H2M_HEAD;
+    it->deadline = now_ms() + (unsigned long)head_ms;
+    return HTTP_OK;
+}
+
+static int h2m_item_init(struct h2m_item *it, const struct http_request *req,
+                         struct http_response *res, int *errp)
+{
+    memset(it, 0, sizeof(*it));
+    it->req = req;
+    it->res = res;
+    it->errp = errp;
+    *errp = HTTP_E_INVAL;
+    memset(res, 0, sizeof(*res));
+    if (!req->url || url_parse(req->url, &it->u) != URL_OK)
+        return HTTP_E_URL;
+    url_normalize(&it->u, URL_N_PORT | URL_N_DOTS | URL_N_EMPTY_PATH);
+    memset(&it->ex, 0, sizeof(it->ex));
+    snprintf(it->method, sizeof(it->method), "%s",
+             req->method ? req->method : "GET");
+    {
+        char *mp = it->method;
+        while (*mp) {
+            if (*mp >= 'a' && *mp <= 'z')
+                *mp = (char)(*mp - 32);
+            mp++;
+        }
+    }
+    it->ex.method = it->method;
+    it->ex.u = &it->u;
+    it->ex.req = req;
+    it->ex.want_body = !ci_eq(it->ex.method, "HEAD");
+    it->ex.out = &it->out;
+    hb_init(&it->ex.raw, HTTP_HEADERS_MAX);
+    it->out.sink = req->sink;
+    it->out.sink_user = req->sink_user;
+    it->out.max = req->max_body ? req->max_body : HTTP_BODY_MAX;
+    hb_init(&it->out.mem, it->out.max);
+    hb_init(&it->out.tee, HTTP_CACHE_ENTRY_MAX);
+    hb_init(&it->coded, CODED_MAX);
+
+    return HTTP_OK;
+}
+
+static void h2m_item_free(struct h2m_item *it)
+{
+    hb_free(&it->ex.raw);
+    hb_free(&it->out.mem);
+    hb_free(&it->out.tee);
+    hb_free(&it->coded);
+}
+
+/* Return 1 when ALPN did not select h2 (caller should use the ordinary
+ * serialized path), 0 when every item reached a terminal state, or a negative
+ * connection-acquisition error. */
+static int h2_multi_run(struct http_client *c, struct h2m_item *items, int n)
+{
+    char origin[URL_HOST_MAX + 32];
+    struct scheme_ent *se;
+    struct hconn *conn = 0;
+    int port, is_tls, reused = 0, rc = HTTP_OK;
+    int i, done, active, no_keepalive = 0;
+    int connect_ms, head_ms, body_ms;
+
+    if (n <= 0)
+        return HTTP_E_INVAL;
+    connect_ms = items[0].req->connect_timeout_ms > 0
+                     ? items[0].req->connect_timeout_ms : HTTP_T_CONNECT;
+    head_ms = items[0].req->header_timeout_ms > 0
+                  ? items[0].req->header_timeout_ms : HTTP_T_HEADERS;
+    body_ms = items[0].req->body_timeout_ms > 0
+                  ? items[0].req->body_timeout_ms : HTTP_T_BODY;
+    if (url_origin(&items[0].u, origin, sizeof(origin)) != URL_OK)
+        return HTTP_E_URL;
+    se = scheme_find(items[0].u.scheme);
+    if (!se)
+        return HTTP_E_SCHEME;
+    port = url_effective_port(&items[0].u);
+    is_tls = ci_eq(items[0].u.scheme, "https");
+
+    conn = pool_take(c, origin, items[0].u.scheme, items[0].u.host, port,
+                     is_tls, se->fn, se->user, 1);
+    if (conn)
+        reused = 1;
+    else {
+        conn = pool_slot(c);
+        if (!conn)
+            return HTTP_E_CONNECT;
+        memset(conn, 0, sizeof(*conn));
+        rc = se->fn(items[0].u.host, port, connect_ms, se->user, &conn->t);
+        if (rc != HTTP_OK)
+            return rc;
+        conn->open = 1;
+        snprintf(conn->origin, sizeof(conn->origin), "%s", origin);
+        snprintf(conn->scheme, sizeof(conn->scheme), "%s", items[0].u.scheme);
+        snprintf(conn->host, sizeof(conn->host), "%s", items[0].u.host);
+        conn->port = port;
+        conn->is_tls = is_tls;
+        conn->factory = se->fn;
+        conn->factory_user = se->user;
+        if (is_tls && strcmp(tls_last_transport_alpn(), "h2") == 0) {
+            conn->h2 = 1;
+            conn->h2c = kh2_conn_new();
+            if (!conn->h2c) {
+                hc_shutdown(conn);
+                return HTTP_E_NOMEM;
+            }
+        }
+        c->st.connections++;
+    }
+    if (reused)
+        c->st.reused++;
+
+    if (!conn->h2 || !conn->h2c) {
+        /* No byte was exchanged.  Leave a fresh HTTP/1.1 connection pooled so
+         * the serialized fallback below can use exactly the normal path. */
+        conn->pooled = 1;
+        conn->idle_at = now_ms();
+        if (reused)
+            c->st.reused--;
+        return 1;
+    }
+
+    for (i = 0; i < n; i++) {
+        c->st.requests++;
+        if (items[i].req->flags & HTTP_F_NO_KEEPALIVE)
+            no_keepalive = 1;
+    }
+
+    for (;;) {
+        done = active = 0;
+        for (i = 0; i < n; i++) {
+            if (items[i].state == H2M_DONE)
+                done++;
+            else if (items[i].state == H2M_HEAD || items[i].state == H2M_BODY)
+                active++;
+        }
+        if (done == n)
+            break;
+
+        /* Fill every available stream slot before waiting for input.  A
+         * positive capacity result means the peer advertised lower
+         * concurrency; those items remain queued until a stream completes. */
+        for (i = 0; i < n; i++) {
+            if (items[i].state != H2M_IDLE)
+                continue;
+            rc = h2m_start_one(c, conn, &items[i], head_ms);
+            if (rc == HTTP_OK) {
+                active++;
+                continue;
+            }
+            if (rc > 0)
+                continue;
+            h2m_fail(conn, &items[i], rc);
+        }
+        rc = h2_flush(conn, c);
+        if (rc != HTTP_OK)
+            break;
+
+        {
+            int done_before = 0, idle_now = 0, done_after = 0;
+            for (i = 0; i < n; i++)
+                if (items[i].state == H2M_DONE)
+                    done_before++;
+            for (i = 0; i < n; i++)
+                h2m_process(c, conn, &items[i], body_ms);
+            rc = h2_flush(conn, c);   /* return flow-control credit promptly */
+            if (rc != HTTP_OK)
+                break;
+            for (i = 0; i < n; i++) {
+                if (items[i].state == H2M_DONE)
+                    done_after++;
+                else if (items[i].state == H2M_IDLE)
+                    idle_now = 1;
+            }
+            if (idle_now && done_after > done_before)
+                continue;             /* a concurrency slot just became free */
+        }
+
+        done = active = 0;
+        {
+            unsigned long deadline = 0;
+            int queued = 0;
+            for (i = 0; i < n; i++) {
+                if (items[i].state == H2M_DONE) {
+                    done++;
+                    continue;
+                }
+                if (items[i].state == H2M_IDLE) {
+                    queued = 1;
+                    continue;
+                }
+                if (items[i].state == H2M_HEAD || items[i].state == H2M_BODY) {
+                    active++;
+                    if (!deadline || items[i].deadline < deadline)
+                        deadline = items[i].deadline;
+                }
+            }
+            if (done == n)
+                break;
+            if (!active) {
+                if (!queued) {
+                    rc = HTTP_E_PROTO;
+                    break;
+                }
+                /* The peer may advertise max-concurrent-streams=0 and raise it
+                 * in a later SETTINGS frame.  Wait for that frame rather than
+                 * spinning or failing otherwise independent requests. */
+                deadline = now_ms() + (unsigned long)head_ms;
+            }
+            rc = h2_input_once(conn, deadline, c);
+            if (rc != HTTP_OK)
+                break;
+        }
+    }
+
+    if (rc != HTTP_OK) {
+        for (i = 0; i < n; i++)
+            if (items[i].state != H2M_DONE)
+                h2m_fail(conn, &items[i], rc);
+    }
+    if (!no_keepalive && !conn->broken && kh2_conn_can_reuse(conn->h2c)) {
+        conn->pooled = 1;
+        conn->idle_at = now_ms();
+    } else {
+        hc_shutdown(conn);
+    }
+    return HTTP_OK;
+}
+#endif /* HTTP_HAVE_H2 multiplex scheduler */
+
 static int is_idempotent_retryable(const char *method)
 {
     return ci_eq(method, "GET") || ci_eq(method, "HEAD");
+}
+
+#ifdef HTTP_HAVE_H2
+static int h2_failure_retryable(int rc)
+{
+    return rc == HTTP_E_SEND || rc == HTTP_E_RECV ||
+           rc == HTTP_E_PROTO || rc == HTTP_E_TIMEOUT;
+}
+#endif
+
+/* Reset the caller-visible body accumulation before a bounded idempotent
+ * retry.  A streaming sink is only retried when no byte was emitted to it;
+ * otherwise a retry would duplicate application data. */
+static void body_out_reset(struct body_out *o)
+{
+    o->total = 0;
+    o->mem.len = 0;
+    if (o->mem.p)
+        o->mem.p[0] = '\0';
+    o->tee.len = 0;
+    if (o->tee.p)
+        o->tee.p[0] = '\0';
 }
 
 /* ---- the exchange ----------------------------------------------------- */
@@ -1407,6 +2313,10 @@ static int exchange(struct http_client *c, struct exch *e,
     struct framing f;
     char *line = 0;
     int rc = HTTP_OK, attempt, ncod = 0, port, is_tls;
+    int h1_fallback = 0;
+#ifdef HTTP_HAVE_H2
+    int used_h2 = 0;
+#endif
     int codings[3] = { 0, 0, 0 };
     unsigned long deadline;
     int connect_ms = e->req->connect_timeout_ms > 0
@@ -1436,16 +2346,18 @@ static int exchange(struct http_client *c, struct exch *e,
         return HTTP_E_NOMEM;
     }
 
-    /* Two attempts: a pooled connection the server closed while idle is a
-     * normal race, so an idempotent request that fails on send or sees
-     * EOF before any response bytes on a reused socket is retried once on
-     * a fresh one. A fresh connection is never retried. */
-    for (attempt = 0; attempt < 2; attempt++) {
+    /* Bounded retries cover two independent races without looping forever:
+     * a pooled HTTP/1.1 socket that died while idle, and one HTTP/2 failure
+     * that is retried as HTTP/1.1 for an idempotent request.  At most three
+     * transport attempts are made, and a fresh HTTP/1.1 connection is never
+     * retried just because the server dislikes the request itself. */
+    for (attempt = 0; attempt < 3; attempt++) {
         int reused = 0;
+        int h2_attempt = 0;
         unsigned long rx_before;
 
         conn = pool_take(c, origin, e->u->scheme, e->u->host, port, is_tls,
-                         se->fn, se->user);
+                         se->fn, se->user, !h1_fallback);
         if (conn) {
             reused = 1;
         } else {
@@ -1455,6 +2367,10 @@ static int exchange(struct http_client *c, struct exch *e,
                 goto done;
             }
             memset(conn, 0, sizeof(*conn));
+#ifdef HTTP_HAVE_H2
+            if (h1_fallback && is_tls)
+                tls_transport_force_next_alpn("http/1.1");
+#endif
             rc = se->fn(e->u->host, port, connect_ms, se->user, &conn->t);
             if (rc != HTTP_OK) {
                 conn = 0;
@@ -1468,6 +2384,19 @@ static int exchange(struct http_client *c, struct exch *e,
             conn->is_tls = is_tls;
             conn->factory = se->fn;
             conn->factory_user = se->user;
+#ifdef HTTP_HAVE_H2
+            if (!h1_fallback && is_tls &&
+                strcmp(tls_last_transport_alpn(), "h2") == 0) {
+                conn->h2 = 1;
+                conn->h2c = kh2_conn_new();
+                if (conn->h2c == 0) {
+                    hc_shutdown(conn);
+                    conn = 0;
+                    rc = HTTP_E_NOMEM;
+                    goto done;
+                }
+            }
+#endif
             c->st.connections++;
         }
         if (reused)
@@ -1475,16 +2404,43 @@ static int exchange(struct http_client *c, struct exch *e,
 
         rx_before = c->st.bytes_in;
         deadline = now_ms() + (unsigned long)head_ms;
-        rc = hc_send(conn, head.p, head.len, c);
-        if (rc == HTTP_OK && e->req->body && e->req->body_len > 0)
-            rc = hc_send(conn, e->req->body, e->req->body_len, c);
-        if (rc == HTTP_OK)
-            rc = read_head(conn, e, res, line, HTTP_LINE_MAX, deadline, c);
+#ifdef HTTP_HAVE_H2
+        if (conn->h2) {
+            h2_attempt = 1;
+            rc = h2_exchange_conn(c, conn, e, res, head_ms, body_ms);
+            if (rc == HTTP_OK)
+                used_h2 = 1;
+        } else
+#endif
+        {
+            rc = hc_send(conn, head.p, head.len, c);
+            if (rc == HTTP_OK && e->req->body && e->req->body_len > 0)
+                rc = hc_send(conn, e->req->body, e->req->body_len, c);
+            if (rc == HTTP_OK)
+                rc = read_head(conn, e, res, line, HTTP_LINE_MAX, deadline, c);
+        }
 
         if (rc == HTTP_OK)
             break;
         hc_shutdown(conn);
         conn = 0;
+
+#ifdef HTTP_HAVE_H2
+        if (h2_attempt && !h1_fallback &&
+            is_idempotent_retryable(e->method) &&
+            h2_failure_retryable(rc) && !e->headers_cb_done &&
+            (!e->out->sink || e->out->total == 0)) {
+            h1_fallback = 1;
+            http_response_free(res);
+            hb_free(&e->raw);
+            hb_init(&e->raw, HTTP_HEADERS_MAX);
+            body_out_reset(e->out);
+            continue;                  /* one bounded HTTP/1.1 fallback */
+        }
+#else
+        (void)h2_attempt;
+#endif
+
         if (!reused)
             goto done;
         c->st.reused--;
@@ -1495,10 +2451,25 @@ static int exchange(struct http_client *c, struct exch *e,
         http_response_free(res);
         hb_free(&e->raw);
         hb_init(&e->raw, HTTP_HEADERS_MAX);
+        body_out_reset(e->out);
         /* retry once on a fresh connection */
     }
     if (rc != HTTP_OK)
         goto done;
+
+#ifdef HTTP_HAVE_H2
+    if (used_h2) {
+        /* The helper already consumed and decoded the complete response.
+         * HTTP/2 has no close-delimited framing, so a live non-GOAWAY
+         * connection is always reusable unless the caller opted out. */
+        if (!(e->req->flags & HTTP_F_NO_KEEPALIVE) && !conn->broken &&
+            kh2_conn_can_reuse(conn->h2c)) {
+            conn->pooled = 1;
+            conn->idle_at = now_ms();
+        }
+        goto done;
+    }
+#endif
 
     rc = decide_framing(res, e, &f);
     if (rc != HTTP_OK)
@@ -1929,6 +2900,124 @@ fail:
     hb_free(&out.tee);
     http_response_free(res);
     return rc;
+}
+
+#ifdef HTTP_HAVE_H2
+static int h2m_candidate(const struct http_request *req)
+{
+    struct url u;
+    const char *m;
+
+    if (!req || !req->url || req->body || req->body_len ||
+        (req->flags & (HTTP_F_NO_CACHE | HTTP_F_NO_REDIRECT)) !=
+            (HTTP_F_NO_CACHE | HTTP_F_NO_REDIRECT))
+        return 0;
+    m = req->method ? req->method : "GET";
+    if (!ci_eq(m, "GET") && !ci_eq(m, "HEAD"))
+        return 0;
+    if (url_parse(req->url, &u) != URL_OK)
+        return 0;
+    return ci_eq(u.scheme, "https");
+}
+
+static int h2m_req_origin(const struct http_request *req, char *out,
+                          unsigned long outsz)
+{
+    struct url u;
+
+    if (url_parse(req->url, &u) != URL_OK)
+        return HTTP_E_URL;
+    url_normalize(&u, URL_N_PORT | URL_N_DOTS | URL_N_EMPTY_PATH);
+    return url_origin(&u, out, outsz) == URL_OK ? HTTP_OK : HTTP_E_URL;
+}
+#endif
+
+int http_fetch_many(struct http_client *c, const struct http_request *reqs,
+                    struct http_response *responses, int *errors,
+                    unsigned long count)
+{
+    unsigned long i;
+    int first = HTTP_OK;
+
+    if (!c)
+        return HTTP_E_INVAL;
+    if (count > HTTP_FETCH_MANY_MAX)
+        return HTTP_E_INVAL;
+    if (count && (!reqs || !responses || !errors))
+        return HTTP_E_INVAL;
+    for (i = 0; i < count; i++) {
+        memset(&responses[i], 0, sizeof(responses[i]));
+        errors[i] = HTTP_E_INVAL;
+    }
+
+    i = 0;
+    while (i < count) {
+#ifdef HTTP_HAVE_H2
+        char origin[URL_HOST_MAX + 32];
+        unsigned long j, n, k;
+        struct h2m_item *items;
+        int rc;
+
+        if (!h2m_candidate(&reqs[i]) ||
+            h2m_req_origin(&reqs[i], origin, sizeof(origin)) != HTTP_OK) {
+            errors[i] = http_fetch(c, &reqs[i], &responses[i]);
+            if (first == HTTP_OK && errors[i] != HTTP_OK)
+                first = errors[i];
+            i++;
+            continue;
+        }
+        j = i + 1;
+        while (j < count && h2m_candidate(&reqs[j])) {
+            char next[URL_HOST_MAX + 32];
+            if (h2m_req_origin(&reqs[j], next, sizeof(next)) != HTTP_OK ||
+                strcmp(next, origin) != 0)
+                break;
+            j++;
+        }
+        n = j - i;
+        items = calloc(n, sizeof(*items));
+        if (!items) {
+            for (k = i; k < j; k++) {
+                errors[k] = HTTP_E_NOMEM;
+                if (first == HTTP_OK)
+                    first = errors[k];
+            }
+            i = j;
+            continue;
+        }
+        for (k = 0; k < n; k++) {
+            rc = h2m_item_init(&items[k], &reqs[i + k],
+                               &responses[i + k], &errors[i + k]);
+            if (rc != HTTP_OK) {
+                errors[i + k] = rc;
+                items[k].state = H2M_DONE;
+            }
+        }
+        rc = h2_multi_run(c, items, (int)n);
+        if (rc == 1) {
+            for (k = 0; k < n; k++)
+                errors[i + k] = http_fetch(c, &reqs[i + k],
+                                           &responses[i + k]);
+        } else if (rc != HTTP_OK) {
+            for (k = 0; k < n; k++)
+                if (errors[i + k] == HTTP_E_INVAL)
+                    errors[i + k] = rc;
+        }
+        for (k = 0; k < n; k++) {
+            h2m_item_free(&items[k]);
+            if (first == HTTP_OK && errors[i + k] != HTTP_OK)
+                first = errors[i + k];
+        }
+        free(items);
+        i = j;
+#else
+        errors[i] = http_fetch(c, &reqs[i], &responses[i]);
+        if (first == HTTP_OK && errors[i] != HTTP_OK)
+            first = errors[i];
+        i++;
+#endif
+    }
+    return first;
 }
 
 int http_get_url(struct http_client *c, const char *url,

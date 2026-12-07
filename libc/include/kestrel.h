@@ -1,5 +1,9 @@
 #pragma once
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* KestrelOS libc: system call wrappers and OS-specific helpers.
  * Ground truth for numbers/structs/flags: abi/kestrel_abi.h.
  */
@@ -49,6 +53,9 @@ int waitpid(int pid);                                /* blocks; -> exit code */
 int waitany(int *pid_out);                           /* blocks; -> exit code */
 int getpid(void);
 uint32_t getuid_(void);
+/* Resolve the calling user's home directory from /etc/passwd
+   (root -> "/").  Returns 0 on success, -1 if not determinable. */
+int kestrel_user_home(char home[64]);
 uint32_t getgid_(void);
 int setuid_(uint32_t uid);
 int chmod_(const char *path, uint32_t mode);
@@ -126,7 +133,27 @@ int  parcel_put(uint32_t type, const char *mime, const char *label,
 long parcel_get(uint32_t slot_or_id, struct k_parcel_info *info,
                 void *buf, uint32_t bufsz);
 int  parcel_list(int index, struct k_parcel_info *info);
+
+/* Slipstream typed capability message bus. slip_send_ex is the explicit
+ * reply-handle form; slip_send passes reply_handle zero. */
+int  slip_bind(const char *name, const char *schema, uint32_t flags);
+int  slip_connect(const char *name);
+long slip_send(int handle, uint32_t kind, const char *verb,
+               const void *data, uint32_t size);
+long slip_send_ex(int handle, uint32_t kind, const char *verb,
+                  const void *data, uint32_t size, uint32_t reply_handle);
+long slip_recv(int handle, void *buf, uint32_t bufsz, uint32_t timeout_ms,
+               struct k_slip_msg *meta);
+long slip_call(int handle, uint32_t kind, const char *verb,
+               const void *data, uint32_t size, void *reply, uint32_t repliesz,
+               uint32_t timeout_ms, struct k_slip_msg *meta);
+int  slip_close(int handle);
+int  slip_list(int index, struct k_slip_port_info *info);
 int  wm_theme(const struct k_wm_theme *theme);
+int  wm_config_get(struct k_wm_config *out);
+int  wm_config_set(const struct k_wm_config *cfg);
+int  wm_bindings_get(struct k_wm_bind_table *out);
+int  wm_bindings_set(const struct k_wm_bind_table *table);
 int  win_resize(uint32_t wid, int w, int h);
 
 /* ---- Hangar: park running apps to disk, resume them later ---- */
@@ -153,3 +180,7 @@ int  hangar_discard(int bay);
 #define term_reset()       printf("\033[0m")
 #define term_hide_cursor() printf("\033[?25l")
 #define term_show_cursor() printf("\033[?25h")
+
+#ifdef __cplusplus
+}
+#endif

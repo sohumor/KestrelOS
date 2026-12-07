@@ -173,6 +173,23 @@ int http_fetch(struct http_client *c, const struct http_request *req,
     return HTTP_E_CONNECT;
 }
 
+int http_fetch_many(struct http_client *c, const struct http_request *reqs,
+                    struct http_response *responses, int *errors,
+                    unsigned long count)
+{
+    unsigned long i;
+
+    (void)c;
+    (void)reqs;
+    for (i = 0; i < count; i++) {
+        if (responses)
+            memset(&responses[i], 0, sizeof(responses[i]));
+        if (errors)
+            errors[i] = HTTP_E_CONNECT;
+    }
+    return count ? HTTP_E_CONNECT : HTTP_OK;
+}
+
 void http_response_free(struct http_response *r)
 {
     (void)r;

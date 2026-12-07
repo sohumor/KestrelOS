@@ -18,6 +18,7 @@
 #include "css.h"
 #include "storage.h"
 #include "url.h"
+#include "ws.h"
 
 #define JSDOM_TAG 0x4a444f4dU
 #define JSDOM_CLASS_MAX 4096
@@ -86,7 +87,8 @@ enum host_kind {
     HOST_CANVAS_GRADIENT,
     HOST_DOM_PARSER,
     HOST_RESIZE_OBSERVER,
-    HOST_INTERSECTION_OBSERVER
+    HOST_INTERSECTION_OBSERVER,
+    HOST_WEBSOCKET
 };
 
 enum response_kind {
@@ -340,6 +342,7 @@ struct jsdom {
     js_object *dom_parser_proto;
     js_object *resize_observer_proto;
     js_object *intersection_observer_proto;
+    js_object *websocket_proto;
     js_object *response_proto;
     js_object *headers_proto;
     js_object *storage_proto;
@@ -426,6 +429,12 @@ struct jsdom {
         unsigned int generation;
         unsigned char state;
     } file_readers[16];
+    struct websocket_task {
+        js_value object;
+        unsigned int generation;
+        unsigned char state;
+    } websockets[8];
+    struct ws_open_config websocket;
     struct object_url_entry {
         char *url;
         char *data;
@@ -466,6 +475,18 @@ struct hostref {
     void *data;
 };
 
+struct websocket_state {
+    struct ws_client *client;
+    char *url;
+    char *protocols;
+    unsigned int generation;
+    int hot;
+    int binary_blob;
+    int ready_state;
+    int close_before_open;
+};
+
+
 static int ci(int c)
 {
     return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c;
@@ -505,6 +526,12 @@ static struct hostref *host(js_value v, int kind)
     struct hostref *h = (struct hostref *)js_host_ptr(v, JSDOM_TAG);
 
     return h && (!kind || h->kind == kind) ? h : 0;
+}
+
+static struct websocket_state *websocket_state(js_value v)
+{
+    struct hostref *h = host(v, HOST_WEBSOCKET);
+    return h ? (struct websocket_state *)h->data : 0;
 }
 
 static struct jsdom *binding(js_ctx *c)
@@ -695,6 +722,15 @@ static void host_free(void *user, void *ptr)
         file_release((struct file_state *)h->data);
     else if (h && h->kind == HOST_FILE_READER)
         free(h->data);
+    else if (h && h->kind == HOST_WEBSOCKET) {
+        struct websocket_state *st = (struct websocket_state *)h->data;
+        if (st) {
+            ws_client_free(st->client);
+            free(st->url);
+            free(st->protocols);
+        }
+        free(st);
+    }
     else if (h && h->kind == HOST_WEB_ITERATOR)
         free(h->data);
     else if (h && h->kind == HOST_HISTORY)
@@ -5936,6 +5972,7 @@ static int node_add_listener(js_ctx *c, js_value t, int ac, js_value *av,
     if (!h || (h->kind != HOST_NODE && h->kind != HOST_DOCUMENT &&
                h->kind != HOST_EVENT_TARGET &&
                h->kind != HOST_FILE_READER &&
+               h->kind != HOST_WEBSOCKET &&
                h->kind != HOST_MEDIA_QUERY))
         return js_throw_error(c, JS_ERR_TYPE, "illegal EventTarget");
     return event_listener_add(c, t, ac, av, r);
@@ -5949,6 +5986,7 @@ static int event_remove_listener(js_ctx *c, js_value t,
     if (!h || (h->kind != HOST_NODE && h->kind != HOST_DOCUMENT &&
                h->kind != HOST_EVENT_TARGET &&
                h->kind != HOST_FILE_READER &&
+               h->kind != HOST_WEBSOCKET &&
                h->kind != HOST_MEDIA_QUERY))
         return js_throw_error(c, JS_ERR_TYPE, "illegal EventTarget");
     return event_listener_remove(c, t, ac, av, r);
@@ -5964,6 +6002,7 @@ static int event_target_dispatch(js_ctx *c, js_value t,
     if (!h || (h->kind != HOST_NODE && h->kind != HOST_DOCUMENT &&
                h->kind != HOST_EVENT_TARGET &&
                h->kind != HOST_FILE_READER &&
+               h->kind != HOST_WEBSOCKET &&
                h->kind != HOST_MEDIA_QUERY))
         return js_throw_error(c, JS_ERR_TYPE, "illegal EventTarget");
     if (ac < 1 || !js_is_object(av[0]))
@@ -18472,6 +18511,17 @@ static int character_data_insert(js_ctx *c, js_value t,
     return character_data_edit(c, t, 3, arguments, r, 2);
 }
 
+static int websocket_constructor(js_ctx *c, js_value t, int ac, js_value *av, js_value *r);
+static int websocket_send_method(js_ctx *c, js_value t, int ac, js_value *av, js_value *r);
+static int websocket_close_method(js_ctx *c, js_value t, int ac, js_value *av, js_value *r);
+static int websocket_ready_get(js_ctx *c, js_value t, int ac, js_value *av, js_value *r);
+static int websocket_buffered_get(js_ctx *c, js_value t, int ac, js_value *av, js_value *r);
+static int websocket_url_get(js_ctx *c, js_value t, int ac, js_value *av, js_value *r);
+static int websocket_protocol_get(js_ctx *c, js_value t, int ac, js_value *av, js_value *r);
+static int websocket_extensions_get(js_ctx *c, js_value t, int ac, js_value *av, js_value *r);
+static int websocket_binary_get(js_ctx *c, js_value t, int ac, js_value *av, js_value *r);
+static int websocket_binary_set(js_ctx *c, js_value t, int ac, js_value *av, js_value *r);
+
 static int define_other_protos(struct jsdom *j)
 {
     js_ctx *c = j->ctx;
@@ -18907,6 +18957,15 @@ static int define_other_protos(struct jsdom *j)
     FUN(j->headers_proto, "values", headers_values, 0);
     FUN(j->web_iterator_proto, "next", web_iterator_next, 0);
 
+    ACC(j->websocket_proto, "readyState", websocket_ready_get, 0);
+    ACC(j->websocket_proto, "bufferedAmount", websocket_buffered_get, 0);
+    ACC(j->websocket_proto, "url", websocket_url_get, 0);
+    ACC(j->websocket_proto, "protocol", websocket_protocol_get, 0);
+    ACC(j->websocket_proto, "extensions", websocket_extensions_get, 0);
+    ACC(j->websocket_proto, "binaryType", websocket_binary_get, websocket_binary_set);
+    FUN(j->websocket_proto, "send", websocket_send_method, 1);
+    FUN(j->websocket_proto, "close", websocket_close_method, 2);
+
     ACC(j->storage_proto, "length", storage_length_get, 0);
     FUN(j->storage_proto, "key", storage_key_method, 1);
     FUN(j->storage_proto, "getItem", storage_get_item, 1);
@@ -18924,7 +18983,7 @@ struct jsdom *jsdom_new(struct dom_document *doc,
     struct jsdom *j;
     js_config jc;
     js_object *docobj, *locobj, *navobj, *clipboardobj, *screenobj, *perfobj;
-    js_object *url_ctor;
+    js_object *url_ctor, *websocket_ctor;
     js_object *event_target_ctor, *event_ctor, *custom_event_ctor;
     js_object *ui_event_ctor, *mouse_event_ctor, *keyboard_event_ctor;
     js_object *focus_event_ctor, *input_event_ctor, *pointer_event_ctor;
@@ -18974,6 +19033,10 @@ struct jsdom *jsdom_new(struct dom_document *doc,
     j->scroll_cb = cfg ? cfg->scroll_cb : 0;
     j->clipboard_write = cfg ? cfg->clipboard_write : 0;
     j->clipboard_read = cfg ? cfg->clipboard_read : 0;
+    if (cfg && cfg->websocket)
+        j->websocket = *cfg->websocket;
+    else
+        ws_open_config_default(&j->websocket);
     j->print_user = cfg ? cfg->user : 0;
     j->local_storage = cfg ? cfg->local_storage : 0;
     j->session_storage = cfg ? cfg->session_storage : 0;
@@ -19052,6 +19115,7 @@ struct jsdom *jsdom_new(struct dom_document *doc,
     j->dom_parser_proto = js_new_object(j->ctx);
     j->resize_observer_proto = js_new_object(j->ctx);
     j->intersection_observer_proto = js_new_object(j->ctx);
+    j->websocket_proto = js_new_object_proto(j->ctx, j->event_target_proto);
     j->response_proto = js_new_object(j->ctx);
     j->request_proto = js_new_object(j->ctx);
     j->file_proto = js_new_object_proto(j->ctx, js_blob_proto(j->ctx));
@@ -19097,6 +19161,7 @@ struct jsdom *jsdom_new(struct dom_document *doc,
         !j->canvas_2d_proto || !j->image_data_proto ||
         !j->canvas_gradient_proto || !j->dom_parser_proto ||
         !j->resize_observer_proto || !j->intersection_observer_proto ||
+        !j->websocket_proto ||
         !j->response_proto ||
         !j->request_proto || !j->file_proto ||
         !j->file_reader_proto ||
@@ -19267,8 +19332,11 @@ struct jsdom *jsdom_new(struct dom_document *doc,
     file_reader_ctor = js_new_native_constructor(
         j->ctx, file_reader_constructor, "FileReader", 0,
         j->file_reader_proto);
+    websocket_ctor = js_new_native_constructor(
+        j->ctx, websocket_constructor, "WebSocket", 1,
+        j->websocket_proto);
     if (!headers_ctor || !response_ctor || !request_ctor ||
-        !file_ctor || !file_reader_ctor ||
+        !file_ctor || !file_reader_ctor || !websocket_ctor ||
         js_define_native(j->ctx, response_ctor, "json",
                          response_json_static, 1) != JS_OK ||
         js_define_native(j->ctx, response_ctor, "redirect",
@@ -19287,6 +19355,16 @@ struct jsdom *jsdom_new(struct dom_document *doc,
                js_number(1)) != JS_OK ||
         js_set(j->ctx, js_object_value(j->file_reader_proto), "DONE",
                js_number(2)) != JS_OK)
+        goto fail;
+
+    if (js_set(j->ctx, js_object_value(websocket_ctor), "CONNECTING", js_number(0)) != JS_OK ||
+        js_set(j->ctx, js_object_value(websocket_ctor), "OPEN", js_number(1)) != JS_OK ||
+        js_set(j->ctx, js_object_value(websocket_ctor), "CLOSING", js_number(2)) != JS_OK ||
+        js_set(j->ctx, js_object_value(websocket_ctor), "CLOSED", js_number(3)) != JS_OK ||
+        js_set(j->ctx, js_object_value(j->websocket_proto), "CONNECTING", js_number(0)) != JS_OK ||
+        js_set(j->ctx, js_object_value(j->websocket_proto), "OPEN", js_number(1)) != JS_OK ||
+        js_set(j->ctx, js_object_value(j->websocket_proto), "CLOSING", js_number(2)) != JS_OK ||
+        js_set(j->ctx, js_object_value(j->websocket_proto), "CLOSED", js_number(3)) != JS_OK)
         goto fail;
 
     docobj = new_host(j, 0, HOST_DOCUMENT, j->html_document_proto);
@@ -19497,6 +19575,8 @@ struct jsdom *jsdom_new(struct dom_document *doc,
                js_object_value(sessionobj)) != JS_OK ||
         js_set(j->ctx, global, "URL",
                js_object_value(url_ctor)) != JS_OK ||
+        js_set(j->ctx, global, "WebSocket",
+               js_object_value(websocket_ctor)) != JS_OK ||
         js_set(j->ctx, global, "EventTarget",
                js_object_value(event_target_ctor)) != JS_OK ||
         js_set(j->ctx, global, "Node",
@@ -20243,12 +20323,203 @@ static int observer_has_pending(const struct jsdom *j)
     return 0;
 }
 
+
+static int websocket_fire(struct jsdom *j, js_value target, const char *type,
+                          const uint8_t *data, unsigned long len,
+                          int binary, int blob, unsigned short code,
+                          const char *reason, int clean)
+{
+    js_value ev, extra;
+    char err[160];
+    if (event_make(j, j->event_proto, type, js_undefined(), js_undefined(), 0, &ev) != JS_OK)
+        return -1;
+    if (js_set(j->ctx, ev, "isTrusted", js_bool(1)) != JS_OK) return -1;
+    if (!strcmp(type, "message")) {
+        extra = binary ? (blob ? js_blob_new(j->ctx, data, len, "") : js_arraybuffer_new(j->ctx, data, len))
+                       : js_mkstring(j->ctx, data ? (const char *)data : "", len);
+        if (js_set(j->ctx, ev, "data", extra) != JS_OK) return -1;
+    } else if (!strcmp(type, "close")) {
+        if (js_set(j->ctx, ev, "code", js_number(code)) != JS_OK ||
+            js_set(j->ctx, ev, "reason", js_mkcstring(j->ctx, reason ? reason : "")) != JS_OK ||
+            js_set(j->ctx, ev, "wasClean", js_bool(clean)) != JS_OK) return -1;
+    }
+    err[0] = 0;
+    return dispatch_event_value(j, target, ev, 0, err, sizeof(err)) < 0 ? -1 : 0;
+}
+
+
+static int websocket_url_allowed(const char *text)
+{
+    struct url u;
+
+    return text && url_parse(text, &u) == URL_OK && u.has_scheme &&
+           u.has_authority && u.host[0] && !u.has_fragment &&
+           !u.has_userinfo &&
+           (!strcmp(u.scheme, "ws") || !strcmp(u.scheme, "wss"));
+}
+
+static int websocket_constructor(js_ctx *c, js_value t, int ac, js_value *av, js_value *r)
+{
+    struct jsdom *j = binding(c); struct websocket_state *st; js_object *object;
+    js_value urlv, protv; const char *urltext, *prottext = 0; unsigned long urllen, protlen = 0;
+    char resolved[URL_MAX]; int slot; (void)t;
+    if (!j || ac < 1) return js_throw_error(c, JS_ERR_TYPE, "WebSocket requires a URL");
+    if (js_to_string(c, av[0], &urlv) != JS_OK) return JS_THROW;
+    urltext = js_string_bytes(urlv, &urllen);
+    if (!urltext || !urllen || urllen >= sizeof(resolved) ||
+        url_resolve_str(j->base_url, urltext, resolved, sizeof(resolved)) != URL_OK ||
+        !websocket_url_allowed(resolved))
+        return js_throw_error(c, JS_ERR_TYPE, "invalid WebSocket URL");
+    if (ac > 1 && !js_is_undefined(av[1])) {
+        if (js_to_string(c, av[1], &protv) != JS_OK) return JS_THROW;
+        prottext = js_string_bytes(protv, &protlen);
+        if (protlen > 512) return js_throw_error(c, JS_ERR_RANGE, "WebSocket protocol list is too long");
+    }
+    for (slot = 0; slot < 8; slot++) if (j->websockets[slot].state == TASK_FREE) break;
+    if (slot == 8) return js_throw_error(c, JS_ERR_RANGE, "too many active WebSocket connections");
+    st = (struct websocket_state *)calloc(1, sizeof(*st));
+    if (!st) return js_throw_error(c, JS_ERR_ERROR, "out of memory");
+    st->url = dup_z(resolved); st->protocols = prottext && protlen ? dup_z(prottext) : 0;
+    if (!st->url || (prottext && protlen && !st->protocols)) {
+        free(st->url); free(st->protocols); free(st);
+        return js_throw_error(c, JS_ERR_ERROR, "out of memory");
+    }
+    object = new_host_data(j, 0, HOST_WEBSOCKET, st, j->websocket_proto);
+    if (!object) { free(st->url); free(st->protocols); free(st); return js_throw_error(c, JS_ERR_ERROR, "out of memory"); }
+    st->generation = 1; st->hot = 8; st->binary_blob = 1; st->ready_state = 0;
+    j->websockets[slot].object = js_object_value(object); j->websockets[slot].generation = st->generation; j->websockets[slot].state = TASK_QUEUED;
+    *r = js_object_value(object); return JS_OK;
+}
+
+static int websocket_send_method(js_ctx *c, js_value t, int ac, js_value *av, js_value *r)
+{
+    struct websocket_state *st = websocket_state(t); const void *data = 0; unsigned long len = 0; int binary = 0; js_value sv;
+    if (!st) return js_throw_error(c, JS_ERR_TYPE, "invalid WebSocket receiver");
+    if (!st->client || ws_state(st->client) != WS_STATE_OPEN) return js_throw_error(c, JS_ERR_TYPE, "WebSocket is not open");
+    if (ac < 1) { *r = js_undefined(); return JS_OK; }
+    if (js_is_arraybuffer(av[0])) { data = js_arraybuffer_data(av[0], &len); binary = 1; }
+    else if (js_is_blob(av[0])) { data = js_blob_data(av[0], &len, 0); binary = 1; }
+    else { if (js_to_string(c, av[0], &sv) != JS_OK) return JS_THROW; data = js_string_bytes(sv, &len); }
+    if (ws_send(st->client, binary ? WS_OP_BINARY : WS_OP_TEXT, data, len) != WS_OK)
+        return js_throw_error(c, JS_ERR_ERROR, "WebSocket send failed");
+    st->hot = 8; *r = js_undefined(); return JS_OK;
+}
+
+static int websocket_close_method(js_ctx *c, js_value t, int ac, js_value *av, js_value *r)
+{
+    struct websocket_state *st = websocket_state(t); unsigned short code = 0; const char *reason = ""; js_value rv;
+    if (!st) return js_throw_error(c, JS_ERR_TYPE, "invalid WebSocket receiver");
+    if (ac > 0 && !js_is_undefined(av[0])) {
+        double n = 0;
+        if (js_to_number(c, av[0], &n) != JS_OK) return JS_THROW;
+        if (!(n == 1000 || (n >= 3000 && n <= 4999))) return js_throw_error(c, JS_ERR_RANGE, "invalid WebSocket close code");
+        code = (unsigned short)n;
+    }
+    if (ac > 1 && !js_is_undefined(av[1])) {
+        unsigned long n; if (js_to_string(c, av[1], &rv) != JS_OK) return JS_THROW;
+        reason = js_string_bytes(rv, &n);
+        if (n > 123) return js_throw_error(c, JS_ERR_RANGE, "WebSocket close reason is too long");
+    }
+    if (st->ready_state >= 2) {
+        *r = js_undefined();
+        return JS_OK;
+    }
+    if (!st->client) {
+        /* The standard requires close() during CONNECTING to fail the
+         * connection attempt, asynchronously firing error then close. */
+        st->close_before_open = 1;
+        st->ready_state = 2;
+        st->hot = 8;
+    } else {
+        if (!code && ac > 1 && !js_is_undefined(av[1]))
+            code = 1000;
+        (void)ws_close(st->client, code, reason);
+        st->ready_state = 2;
+        st->hot = 8;
+    }
+    *r = js_undefined(); return JS_OK;
+}
+#define WSGET(name,expr) static int name(js_ctx *c, js_value t, int ac, js_value *av, js_value *r){ struct websocket_state *st=websocket_state(t); (void)c;(void)ac;(void)av;(void)st; *r=(expr); return JS_OK; }
+WSGET(websocket_ready_get, js_number(!st ? 3 : st->ready_state))
+WSGET(websocket_buffered_get, js_number(st && st->client ? (double)ws_buffered_amount(st->client) : 0))
+WSGET(websocket_url_get, js_mkcstring(c, st && st->url ? st->url : ""))
+WSGET(websocket_protocol_get, js_mkcstring(c, st && st->client ? ws_selected_protocol(st->client) : ""))
+WSGET(websocket_extensions_get, js_mkcstring(c, ""))
+WSGET(websocket_binary_get, js_mkcstring(c, st && st->binary_blob ? "blob" : "arraybuffer"))
+#undef WSGET
+static int websocket_binary_set(js_ctx *c, js_value t, int ac, js_value *av, js_value *r)
+{
+ struct websocket_state *st=websocket_state(t); js_value sv; const char *s; unsigned long n;
+ (void)ac; if(!st||!av||js_to_string(c,av[0],&sv)!=JS_OK)return JS_THROW;
+ s=js_string_bytes(sv,&n);
+ if(!strcmp(s,"blob"))st->binary_blob=1;
+ else if(!strcmp(s,"arraybuffer"))st->binary_blob=0;
+ else return js_throw_error(c,JS_ERR_TYPE,"binaryType must be blob or arraybuffer");
+ *r=js_undefined(); return JS_OK;
+}
+static int deliver_websockets(struct jsdom *j)
+{
+ int i,delivered=0;
+ for(i=0;i<8;i++){
+  struct websocket_task *task=&j->websockets[i]; struct hostref *h; struct websocket_state *st; struct ws_event ev; int rc;
+  if(task->state==TASK_FREE||!js_is_object(task->object))continue;
+  h=host(task->object,HOST_WEBSOCKET); st=h?(struct websocket_state *)h->data:0;
+  if(!st||st->generation!=task->generation){memset(task,0,sizeof(*task));task->object=js_undefined();continue;}
+  if(st->close_before_open){
+   if(websocket_fire(j,task->object,"error",0,0,0,0,0,"",0)<0)return -1;
+   st->ready_state=3;
+   if(websocket_fire(j,task->object,"close",0,0,0,0,1006,"",0)<0)return -1;
+   memset(task,0,sizeof(*task));task->object=js_undefined();delivered+=2;continue;
+  }
+  if(!st->client){
+   char werr[256]; struct ws_open_config cfg=j->websocket; cfg.origin=j->origin;
+   st->client=ws_connect(st->url,st->protocols,&cfg,werr,sizeof(werr));
+   if(!st->client){
+    st->ready_state=3;
+    if(websocket_fire(j,task->object,"error",0,0,0,0,0,"",0)<0||websocket_fire(j,task->object,"close",0,0,0,0,1006,werr,0)<0)return -1;
+    memset(task,0,sizeof(*task));task->object=js_undefined();delivered+=2;continue;
+   }
+   st->ready_state=1;
+   if(websocket_fire(j,task->object,"open",0,0,0,0,0,"",1)<0)return -1; task->state=TASK_RUNNING; delivered++;
+  }
+  memset(&ev,0,sizeof(ev)); rc=ws_poll_wait(st->client,&ev,st->hot>0?25:0);
+  if(rc<0){
+   st->ready_state=3;
+   if(websocket_fire(j,task->object,"error",0,0,0,0,0,"",0)<0||websocket_fire(j,task->object,"close",0,0,0,0,1006,ws_error_text(rc),0)<0)return -1;
+   memset(task,0,sizeof(*task));task->object=js_undefined();delivered+=2;continue;
+  }
+  if(rc>0&&ev.type==WS_EVENT_MESSAGE){
+   rc=websocket_fire(j,task->object,"message",ev.data,ev.len,ev.opcode==WS_OP_BINARY,st->binary_blob,0,"",0);
+   ws_event_clear(&ev); if(rc<0)return -1; delivered++;
+  }else if(rc>0&&ev.type==WS_EVENT_CLOSE){
+   st->ready_state=3;
+   rc=websocket_fire(j,task->object,"close",0,0,0,0,ev.code,ev.reason,ev.was_clean);
+   ws_event_clear(&ev); if(rc<0)return -1; memset(task,0,sizeof(*task));task->object=js_undefined();delivered++;
+  }else ws_event_clear(&ev);
+  if(st->hot>0)st->hot--;
+ }
+ return delivered;
+}
+
 static int jsdom_needs_immediate_turn(struct jsdom *j, int jobs)
 {
     int i;
 
     if (jobs >= 256)
         return 1;
+    for (i = 0; i < 8; i++) {
+        struct hostref *wh;
+        struct websocket_state *ws;
+        if (j->websockets[i].state == TASK_QUEUED)
+            return 1;
+        if (j->websockets[i].state != TASK_RUNNING ||
+            !js_is_object(j->websockets[i].object))
+            continue;
+        wh = host(j->websockets[i].object, HOST_WEBSOCKET);
+        ws = wh ? (struct websocket_state *)wh->data : 0;
+        if (ws && ws->hot)
+            return 1;
+    }
     for (i = 0; i < JSDOM_FETCH_MAX; i++)
         if (j->fetches[i].state == TASK_QUEUED)
             return 1;
@@ -20584,6 +20855,9 @@ int jsdom_pump(struct jsdom *j, char *err, unsigned long errsz)
     if (obs < 0) goto fail;
     ran += obs;
     obs = deliver_intersection_observers(j);
+    if (obs < 0) goto fail;
+    ran += obs;
+    obs = deliver_websockets(j);
     if (obs < 0) goto fail;
     ran += obs;
     jobs = js_run_jobs(j->ctx, 256);

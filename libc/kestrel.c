@@ -21,6 +21,41 @@ int mission_spawn_id(const char *path, char *const argv[], const struct k_missio
     return (int)syscall(SYS_MISSION_SPAWN, (long)path, (long)argv, (long)grant, (long)id);
 }
 
+int mission_spawn_cwd(const char *path, char *const argv[],
+                      const struct k_mission_grant *grant, const char *cwd)
+{
+    enum {
+        KERNEL_SPAWN_MAX_ARGS = 16,
+        KERNEL_CWD_MAX = 128
+    };
+    char *child_argv[KERNEL_SPAWN_MAX_ARGS + 1];
+    char cwdarg[6 + KERNEL_CWD_MAX + 1];
+    int argc = 0;
+    int nsrc;
+    int out = 0;
+    int replaces_trailing;
+
+    if (!path || !argv || !argv[0] || !grant || !cwd || cwd[0] != '/' ||
+        strlen(cwd) >= KERNEL_CWD_MAX)
+        return -1;
+    while (argv[argc]) {
+        if (argc == KERNEL_SPAWN_MAX_ARGS)
+            return -1;
+        argc++;
+    }
+
+    replaces_trailing = strncmp(argv[argc - 1], "--cwd=", 6) == 0;
+    if (!replaces_trailing && argc == KERNEL_SPAWN_MAX_ARGS)
+        return -1;
+    nsrc = argc - (replaces_trailing ? 1 : 0);
+    for (int i = 0; i < nsrc; i++)
+        child_argv[out++] = argv[i];
+    snprintf(cwdarg, sizeof(cwdarg), "--cwd=%s", cwd);
+    child_argv[out++] = cwdarg;
+    child_argv[out] = 0;
+    return mission_spawn(path, child_argv, grant);
+}
+
 int mission_ctl(uint32_t id, unsigned op, unsigned arg)
 {
     return (int)syscall(SYS_MISSION_CTL, id, op, arg, 0);
@@ -219,9 +254,125 @@ int parcel_list(int index, struct k_parcel_info *info)
     return (int)syscall(SYS_PARCEL_LIST, (long)index, (long)info, 0, 0);
 }
 
+
+static void slip_copy_field(char *dst, unsigned long cap, const char *src)
+{
+    unsigned long i = 0;
+
+    if (!src)
+        src = "";
+    while (i + 1 < cap && src[i]) {
+        dst[i] = src[i];
+        i++;
+    }
+    dst[i] = 0;
+}
+
+int slip_bind(const char *name, const char *schema, uint32_t flags)
+{
+    struct k_slip_open req;
+
+    memset(&req, 0, sizeof(req));
+    req.op = K_SLIP_OP_BIND;
+    req.flags = flags;
+    slip_copy_field(req.name, sizeof(req.name), name);
+    slip_copy_field(req.schema, sizeof(req.schema), schema);
+    return (int)syscall(SYS_SLIP_OPEN, (long)&req, 0, 0, 0);
+}
+
+int slip_connect(const char *name)
+{
+    struct k_slip_open req;
+
+    memset(&req, 0, sizeof(req));
+    req.op = K_SLIP_OP_CONNECT;
+    slip_copy_field(req.name, sizeof(req.name), name);
+    return (int)syscall(SYS_SLIP_OPEN, (long)&req, 0, 0, 0);
+}
+
+long slip_send_ex(int handle, uint32_t kind, const char *verb,
+                  const void *data, uint32_t size, uint32_t reply_handle)
+{
+    struct k_slip_send req;
+
+    memset(&req, 0, sizeof(req));
+    req.kind = kind;
+    req.reply_handle = reply_handle;
+    req.size = size;
+    req.data = (uint64_t)(unsigned long)data;
+    slip_copy_field(req.verb, sizeof(req.verb), verb);
+    return syscall(SYS_SLIP_SEND, handle, (long)&req, 0, 0);
+}
+
+long slip_send(int handle, uint32_t kind, const char *verb,
+               const void *data, uint32_t size)
+{
+    return slip_send_ex(handle, kind, verb, data, size, 0);
+}
+
+long slip_recv(int handle, void *buf, uint32_t bufsz, uint32_t timeout_ms,
+               struct k_slip_msg *meta)
+{
+    struct k_slip_recv req;
+    struct k_slip_msg local;
+
+    memset(&req, 0, sizeof(req));
+    req.buf = (uint64_t)(unsigned long)buf;
+    req.bufsz = bufsz;
+    req.timeout_ms = timeout_ms;
+    return syscall(SYS_SLIP_RECV, handle, (long)&req,
+                   (long)(meta ? meta : &local), 0);
+}
+
+long slip_call(int handle, uint32_t kind, const char *verb,
+               const void *data, uint32_t size, void *reply, uint32_t repliesz,
+               uint32_t timeout_ms, struct k_slip_msg *meta)
+{
+    int anon = slip_bind("", "", K_SLIP_FLAG_SAME_UID);
+    long rc;
+
+    if (anon < 0)
+        return -1;
+    rc = slip_send_ex(handle, kind, verb, data, size, (uint32_t)anon);
+    if (rc >= 0)
+        rc = slip_recv(anon, reply, repliesz, timeout_ms, meta);
+    slip_close(anon);
+    return rc;
+}
+
+int slip_close(int handle)
+{
+    return (int)syscall(SYS_SLIP_CLOSE, handle, 0, 0, 0);
+}
+
+int slip_list(int index, struct k_slip_port_info *info)
+{
+    return (int)syscall(SYS_SLIP_LIST, (long)index, (long)info, 0, 0);
+}
+
 int wm_theme(const struct k_wm_theme *theme)
 {
     return (int)syscall(SYS_WM_THEME, (long)theme, 0, 0, 0);
+}
+
+int wm_config_get(struct k_wm_config *out)
+{
+    return (int)syscall(SYS_WM_CONFIG, K_WM_CFG_GET, (long)out, 0, 0);
+}
+
+int wm_config_set(const struct k_wm_config *cfg)
+{
+    return (int)syscall(SYS_WM_CONFIG, K_WM_CFG_SET, (long)cfg, 0, 0);
+}
+
+int wm_bindings_get(struct k_wm_bind_table *out)
+{
+    return (int)syscall(SYS_WM_CONFIG, K_WM_CFG_BIND_GET, (long)out, 0, 0);
+}
+
+int wm_bindings_set(const struct k_wm_bind_table *table)
+{
+    return (int)syscall(SYS_WM_CONFIG, K_WM_CFG_BIND_SET, (long)table, 0, 0);
 }
 
 int win_resize(uint32_t wid, int w, int h)

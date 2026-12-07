@@ -1,0 +1,18 @@
+[package]
+name = "kestrel_h2"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "KestrelOS clean-room HTTP/2 and HPACK client core"
+
+[lib]
+crate-type = ["staticlib", "lib"]
+
+[features]
+default = []
+std = []
+
+[dependencies]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kestrel_nostd)", "cfg(kestrel_h2_shared_rust_runtime)"] }
