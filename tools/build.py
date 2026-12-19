@@ -747,8 +747,13 @@ def run_host_tests(tc):
         wasm_flags = ["-Irust/kestrel_wasm/include"] if needs_wasm else []
         wasm_libs = [rust_wasm_host] if needs_wasm else []
         h2_libs = [rust_h2_host] if name == "test_http_h2" else []
-        run_cmd([tc["cc"]] + common + flags + wasm_flags + srcs + wasm_libs +
-                h2_libs + ["-o", exe])
+        # ELF hosts: the no_std Rust staticlibs reference a personality
+        # routine that only std would otherwise provide.
+        rust_shim = ([r("tools/hostcompat/rust_eh_personality.c")]
+                     if (wasm_libs or h2_libs) and sys.platform != "win32"
+                     else [])
+        run_cmd([tc["cc"]] + common + flags + wasm_flags + srcs + rust_shim +
+                wasm_libs + h2_libs + ["-o", exe])
         run_cmd([exe])
 
     if os.path.isfile(r("tools/test_kxx.cc")):

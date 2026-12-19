@@ -575,6 +575,7 @@ test-http-h2:
 	  -fno-omit-frame-pointer -DHTTP_HOST -DHTTP_HOST_H2 -Ilibweb \
 	  -Irust/kestrel_h2/include tools/test_http_h2.c libweb/http.c \
 	  libweb/url.c libweb/cookie.c libweb/cache.c \
+	  tools/hostcompat/rust_eh_personality.c \
 	  $(BUILD)/host-tests/libkestrel_h2_host.a -o $(BUILD)/host-tests/test_http_h2
 	$(BUILD)/host-tests/test_http_h2
 
