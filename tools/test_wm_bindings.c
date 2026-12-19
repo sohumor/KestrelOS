@@ -22,7 +22,8 @@ static int test_defaults(void)
     uint32_t index = 99;
 
     wm_bind_table_defaults(&table);
-    EXPECT(table.count == 27);
+    EXPECT(table.count == 38);
+    EXPECT(table.count <= K_WM_BIND_MAX);
     EXPECT(table.entries[0].key == K_WM_BIND_KEY_SUPER);
     EXPECT(table.entries[0].mods == 0);
     EXPECT(table.entries[0].action == K_WM_BIND_ACT_LAUNCHER);
@@ -228,6 +229,109 @@ static int test_workspace_names(void)
     return 0;
 }
 
+static int test_directional(void)
+{
+    struct k_wm_bind_table in, out;
+    struct k_wm_bind bind;
+
+    /* The directional actions take a K_WIN_DIR_* argument: 0..3 sanitize,
+     * anything larger is rejected. */
+    memset(&in, 0, sizeof(in));
+    in.count = 2;
+    in.entries[0].key = K_WM_BIND_KEY_EXTENDED | 0x4B;
+    in.entries[0].mods = K_WM_BIND_MOD_ALT;
+    in.entries[0].action = K_WM_BIND_ACT_FOCUS_DIR;
+    in.entries[0].arg = K_WIN_DIR_LEFT;
+    in.entries[1].key = K_WM_BIND_KEY_EXTENDED | 0x4D;
+    in.entries[1].mods = K_WM_BIND_MOD_ALT | K_WM_BIND_MOD_SHIFT;
+    in.entries[1].action = K_WM_BIND_ACT_MOVE_DIR;
+    in.entries[1].arg = K_WIN_DIR_RIGHT;
+    EXPECT(wm_bind_table_sanitize(&in, &out) == 0);
+    EXPECT(out.count == 2);
+    EXPECT(wm_bind_table_lookup(&out, K_WM_BIND_KEY_EXTENDED | 0x4B,
+                                K_WM_BIND_MOD_ALT, &bind, 0) == 0);
+    EXPECT(bind.action == K_WM_BIND_ACT_FOCUS_DIR &&
+           bind.arg == K_WIN_DIR_LEFT);
+
+    in.entries[0].arg = 4;
+    EXPECT(wm_bind_table_sanitize(&in, &out) < 0);
+    in.entries[0].arg = K_WIN_DIR_DOWN;
+    in.entries[1].arg = 4;
+    EXPECT(wm_bind_table_sanitize(&in, &out) < 0);
+    in.entries[1].arg = 0;
+
+    /* Action and direction names round-trip through the text syntax. */
+    EXPECT(wm_bind_action_from_name("focus") == K_WM_BIND_ACT_FOCUS_DIR);
+    EXPECT(wm_bind_action_from_name("move") == K_WM_BIND_ACT_MOVE_DIR);
+    EXPECT(wm_bind_action_from_name("FOCUS") == K_WM_BIND_ACT_FOCUS_DIR);
+    EXPECT(wm_bind_action_from_name("Move") == K_WM_BIND_ACT_MOVE_DIR);
+    EXPECT(strcmp(wm_bind_action_name(K_WM_BIND_ACT_FOCUS_DIR),
+                  "focus") == 0);
+    EXPECT(strcmp(wm_bind_action_name(K_WM_BIND_ACT_MOVE_DIR),
+                  "move") == 0);
+
+    EXPECT(wm_bind_dir_from_name("left") == K_WIN_DIR_LEFT);
+    EXPECT(wm_bind_dir_from_name("RIGHT") == K_WIN_DIR_RIGHT);
+    EXPECT(wm_bind_dir_from_name("Up") == K_WIN_DIR_UP);
+    EXPECT(wm_bind_dir_from_name("down") == K_WIN_DIR_DOWN);
+    EXPECT(wm_bind_dir_from_name("north") < 0);
+    EXPECT(wm_bind_dir_from_name("") < 0);
+    EXPECT(wm_bind_dir_from_name(0) < 0);
+    EXPECT(strcmp(wm_bind_dir_name(K_WIN_DIR_LEFT), "left") == 0);
+    EXPECT(strcmp(wm_bind_dir_name(K_WIN_DIR_RIGHT), "right") == 0);
+    EXPECT(strcmp(wm_bind_dir_name(K_WIN_DIR_UP), "up") == 0);
+    EXPECT(strcmp(wm_bind_dir_name(K_WIN_DIR_DOWN), "down") == 0);
+    EXPECT(strcmp(wm_bind_dir_name(4), "unknown") == 0);
+    return 0;
+}
+
+static int test_factory_directional(void)
+{
+    struct k_wm_bind_table table;
+    struct k_wm_bind bind;
+    static const struct {
+        uint16_t key;
+        uint8_t mods;
+        uint8_t action;
+        uint32_t arg;
+    } want[] = {
+        { 0x29, K_WM_BIND_MOD_ALT, K_WM_BIND_ACT_WORKSPACE_BACK, 0 },
+        { K_WM_BIND_KEY_EXTENDED | 0x48, K_WM_BIND_MOD_ALT,
+          K_WM_BIND_ACT_FOCUS_DIR, K_WIN_DIR_UP },
+        { K_WM_BIND_KEY_EXTENDED | 0x4D, K_WM_BIND_MOD_ALT,
+          K_WM_BIND_ACT_FOCUS_DIR, K_WIN_DIR_RIGHT },
+        { K_WM_BIND_KEY_EXTENDED | 0x50, K_WM_BIND_MOD_ALT,
+          K_WM_BIND_ACT_FOCUS_DIR, K_WIN_DIR_DOWN },
+        { K_WM_BIND_KEY_EXTENDED | 0x4B, K_WM_BIND_MOD_ALT,
+          K_WM_BIND_ACT_FOCUS_DIR, K_WIN_DIR_LEFT },
+        { K_WM_BIND_KEY_EXTENDED | 0x48,
+          K_WM_BIND_MOD_ALT | K_WM_BIND_MOD_SHIFT,
+          K_WM_BIND_ACT_MOVE_DIR, K_WIN_DIR_UP },
+        { K_WM_BIND_KEY_EXTENDED | 0x4D,
+          K_WM_BIND_MOD_ALT | K_WM_BIND_MOD_SHIFT,
+          K_WM_BIND_ACT_MOVE_DIR, K_WIN_DIR_RIGHT },
+        { K_WM_BIND_KEY_EXTENDED | 0x50,
+          K_WM_BIND_MOD_ALT | K_WM_BIND_MOD_SHIFT,
+          K_WM_BIND_ACT_MOVE_DIR, K_WIN_DIR_DOWN },
+        { K_WM_BIND_KEY_EXTENDED | 0x4B,
+          K_WM_BIND_MOD_ALT | K_WM_BIND_MOD_SHIFT,
+          K_WM_BIND_ACT_MOVE_DIR, K_WIN_DIR_LEFT },
+        { K_WM_BIND_KEY_EXTENDED | 0x51, K_WM_BIND_MOD_ALT,
+          K_WM_BIND_ACT_WORKSPACE_NEXT, 0 },
+        { K_WM_BIND_KEY_EXTENDED | 0x49, K_WM_BIND_MOD_ALT,
+          K_WM_BIND_ACT_WORKSPACE_PREV, 0 },
+    };
+
+    wm_bind_table_defaults(&table);
+    EXPECT(table.count <= K_WM_BIND_MAX);
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        EXPECT(wm_bind_table_lookup(&table, want[i].key, want[i].mods,
+                                    &bind, 0) == 0);
+        EXPECT(bind.action == want[i].action && bind.arg == want[i].arg);
+    }
+    return 0;
+}
+
 static int test_workspace_math(void)
 {
     /* Wraparound in both directions. */
@@ -253,8 +357,9 @@ int main(void)
 {
     if (test_defaults() || test_sanitize() || test_active_and_keys() ||
         test_workspace_nav() || test_workspace_names() ||
+        test_directional() || test_factory_directional() ||
         test_workspace_math())
         return 1;
-    puts("wm bindings: defaults, exact matching, validation, workspace navigation, and atomic table passed");
+    puts("wm bindings: defaults, exact matching, validation, workspace navigation, directional actions, and atomic table passed");
     return 0;
 }

@@ -156,10 +156,15 @@ static int desktop_slip = -1;
 
 #define WM_EXEC_COMMAND_MAX 128
 #define WM_RULE_MAX 16
+#define WM_AUTOSTART_MAX 8
 
 struct wm_shell_config {
     struct k_wm_bind_table binds;
     char exec_commands[K_WM_BIND_MAX][WM_EXEC_COMMAND_MAX];
+    char autostart_once[WM_AUTOSTART_MAX][WM_EXEC_COMMAND_MAX];
+    char autostart[WM_AUTOSTART_MAX][WM_EXEC_COMMAND_MAX];
+    uint32_t autostart_once_count;
+    uint32_t autostart_count;
     struct wm_rule rules[WM_RULE_MAX];
     uint32_t rule_count;
 };
@@ -169,6 +174,14 @@ struct wm_shell_config {
 static struct wm_shell_config wm_shell_active;
 static struct wm_shell_config wm_shell_scratch;
 static char wm_reload_error[48] = "none";
+
+/* Autostart commands are launched from the main event loop, never inside
+ * reload_wm_config(): the pending flags let startup entries wait until the
+ * desktop window exists. exec-once is claimed by the first successful
+ * config load of the session and never re-armed by later reloads. */
+static int autostart_exec_pending;
+static int autostart_once_pending;
+static int autostart_once_claimed;
 
 static struct k_netinfo net_cache;
 static int net_online;
@@ -835,6 +848,38 @@ static char *split_first_word(char *text)
     return rest;
 }
 
+/* One-word directional bind aliases: focus-left, move-right, ... The
+ * two-word forms (`focus left`) parse as an ordinary action plus argument
+ * instead. Returns the bind action and stores the direction in dir_out. */
+static int bind_dir_alias(const char *action_text, int *dir_out)
+{
+    const char *dash;
+    char word[16];
+    size_t len;
+    int dir;
+
+    dash = strrchr(action_text, '-');
+    if (!dash || dash == action_text)
+        return -1;
+    dir = wm_bind_dir_from_name(dash + 1);
+    if (dir < 0)
+        return -1;
+    len = (size_t)(dash - action_text);
+    if (len >= sizeof(word))
+        return -1;
+    memcpy(word, action_text, len);
+    word[len] = '\0';
+    if (!strcasecmp(word, "focus")) {
+        *dir_out = dir;
+        return K_WM_BIND_ACT_FOCUS_DIR;
+    }
+    if (!strcasecmp(word, "move")) {
+        *dir_out = dir;
+        return K_WM_BIND_ACT_MOVE_DIR;
+    }
+    return -1;
+}
+
 static void parse_bind_value(char *val, struct wm_shell_config *state,
                              const char *path, int line_no)
 {
@@ -842,7 +887,7 @@ static void parse_bind_value(char *val, struct wm_shell_config *state,
     char *comma = strchr(val, ',');
     char *chord, *action_text, *args;
     const char *exec_command = 0;
-    int action;
+    int action, dir_arg = -1;
 
     if (!comma)
         return warn_conf(path, line_no, "bind");
@@ -870,6 +915,8 @@ static void parse_bind_value(char *val, struct wm_shell_config *state,
             return warn_conf(path, line_no, "scratchpad bind");
     } else {
         action = wm_bind_action_from_name(action_text);
+        if (action < 0)
+            action = bind_dir_alias(action_text, &dir_arg);
     }
     if (action < 0)
         return warn_conf(path, line_no, "bind action");
@@ -899,6 +946,13 @@ static void parse_bind_value(char *val, struct wm_shell_config *state,
         if (!*args || strlen(args) >= WM_EXEC_COMMAND_MAX)
             return warn_conf(path, line_no, "exec bind");
         exec_command = args;
+    } else if (bind.action == K_WM_BIND_ACT_FOCUS_DIR ||
+               bind.action == K_WM_BIND_ACT_MOVE_DIR) {
+        int dir = dir_arg >= 0 ? dir_arg : wm_bind_dir_from_name(args);
+
+        if (dir < 0 || (dir_arg >= 0 && *args))
+            return warn_conf(path, line_no, "bind arguments");
+        bind.arg = (uint32_t)dir;
     } else if (*args) {
         return warn_conf(path, line_no, "bind arguments");
     }
@@ -919,6 +973,27 @@ static void parse_unbind_value(char *val, struct wm_shell_config *state,
     index = bind_find(state, key, mods);
     if (index >= 0)
         bind_remove(state, index);
+}
+
+static void parse_autostart_value(char *val, struct wm_shell_config *state,
+                                  int once, const char *path, int line_no)
+{
+    char (*list)[WM_EXEC_COMMAND_MAX];
+    uint32_t *count;
+
+    if (once) {
+        list = state->autostart_once;
+        count = &state->autostart_once_count;
+    } else {
+        list = state->autostart;
+        count = &state->autostart_count;
+    }
+    if (!*val || strlen(val) >= WM_EXEC_COMMAND_MAX ||
+        *count >= WM_AUTOSTART_MAX)
+        return warn_conf(path, line_no, once ? "exec-once" : "exec");
+    strncpy(list[*count], val, WM_EXEC_COMMAND_MAX - 1);
+    list[*count][WM_EXEC_COMMAND_MAX - 1] = '\0';
+    (*count)++;
 }
 
 static void parse_windowrule_value(char *val, struct wm_shell_config *state,
@@ -984,6 +1059,17 @@ static void parse_wm_conf_text(char *text, struct k_wm_config *cfg,
                 } else if (!strcmp(key, "browser")) {
                     strncpy(wm_browser, val, sizeof(wm_browser) - 1);
                     wm_browser[sizeof(wm_browser) - 1] = '\0';
+                } else if (!strcmp(key, "exec-once")) {
+                    parse_autostart_value(val, state, 1, path, line_no);
+                } else if (!strcmp(key, "exec")) {
+                    parse_autostart_value(val, state, 0, path, line_no);
+                } else if (!strcmp(key, "new_window")) {
+                    if (!strcasecmp(val, "master"))
+                        cfg->new_window_stack = 0;
+                    else if (!strcasecmp(val, "stack"))
+                        cfg->new_window_stack = 1;
+                    else
+                        warn_conf(path, line_no, "new_window");
                 }
             }
         }
@@ -1126,6 +1212,14 @@ static int reload_wm_config(int quiet)
     }
     snprintf(wm_reload_error, sizeof(wm_reload_error), "none");
     wm_shell_active = wm_shell_scratch;
+    /* Launching is deferred to the main event loop so startup entries run
+     * only once the desktop window exists; exec re-arms on every successful
+     * load while exec-once is claimed exactly once per session. */
+    autostart_exec_pending = 1;
+    if (!autostart_once_claimed) {
+        autostart_once_claimed = 1;
+        autostart_once_pending = 1;
+    }
     apply_font_scale_setting(font_scale);
     if (wm_config_get(&shell_wm_cfg) == 0)
         cfg = shell_wm_cfg;
@@ -1218,6 +1312,17 @@ static void launch_exec_binding(uint32_t index)
         return;
     }
     launch_exec_command(wm_shell_active.exec_commands[index]);
+}
+
+static void launch_autostart(int once)
+{
+    char (*list)[WM_EXEC_COMMAND_MAX] = once ? wm_shell_active.autostart_once
+                                             : wm_shell_active.autostart;
+    uint32_t count = once ? wm_shell_active.autostart_once_count
+                          : wm_shell_active.autostart_count;
+
+    for (uint32_t i = 0; i < count; i++)
+        launch_exec_command(list[i]);
 }
 
 static void refresh_tasks(void)
@@ -4473,6 +4578,14 @@ int main(int argc, char **argv)
         unsigned long now;
         int got;
 
+        if (autostart_once_pending) {
+            autostart_once_pending = 0;
+            launch_autostart(1);
+        }
+        if (autostart_exec_pending) {
+            autostart_exec_pending = 0;
+            launch_autostart(0);
+        }
         gui_ui_begin(&ui);
         got = gui_next_event(desktop, &ev,
                              dnd_active ? 16 : (popup ? 20 : 40));

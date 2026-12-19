@@ -40,7 +40,7 @@ COMMANDS = {
                   "test-libc-string", "test-kstring", "test-libz",
                   "test-kcrypto", "test-slipstream", "test-wasm", "test-h2", "test-http-h2", "test-kxx",
                   "test-wm-formation", "test-wm-scratchpad", "test-wm-bindings", "test-wm-rules", "test-wm-anim",
-                  "test-input-ring"},
+                  "test-input-ring", "test-wm-tile"},
     "fsck": {"fsck"},
     "e2e": {"test", "test-e1000", "test-kfs-boot-recovery", "test-kfs",
             "test-hangar"},

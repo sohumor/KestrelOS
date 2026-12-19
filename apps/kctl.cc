@@ -32,6 +32,7 @@ constexpr ConfigKey kKeys[] = {
   {"master_ratio", &k_wm_config::master_ratio_pct},
   {"focus_follows_mouse", &k_wm_config::focus_follows_mouse},
   {"workspace_auto_back_and_forth", &k_wm_config::ws_auto_back_and_forth},
+  {"new_window", &k_wm_config::new_window_stack},
   {"hide_dock", &k_wm_config::hide_dock},
   {"top_inset", &k_wm_config::top_inset},
   {"bottom_inset", &k_wm_config::bottom_inset},
@@ -74,6 +75,14 @@ uint32_t TitlebarFromName(kxx::StringView name) {
   return K_WM_TITLE_FULL;
 }
 
+const char* NewWindowName(uint32_t mode) {
+  return mode ? "stack" : "master";
+}
+
+uint32_t NewWindowFromName(kxx::StringView name) {
+  return name == "stack" ? 1U : 0U;
+}
+
 uint32_t ParseU32(kxx::StringView text) {
   uint32_t value = 0;
   uint32_t base = 10;
@@ -105,6 +114,8 @@ void FormatValue(const k_wm_config& cfg, const ConfigKey& key, char* out,
     snprintf(out, size, "%s", FormationName(value));
   } else if (strcmp(key.name, "titlebar") == 0) {
     snprintf(out, size, "%s", TitlebarName(value));
+  } else if (strcmp(key.name, "new_window") == 0) {
+    snprintf(out, size, "%s", NewWindowName(value));
   } else if (strcmp(key.name, "border_active") == 0 ||
              strcmp(key.name, "border_inactive") == 0) {
     snprintf(out, size, "0x%06x", value & 0xFFFFFFU);
@@ -126,6 +137,8 @@ void SetKeyValue(k_wm_config* cfg, const char* key, const char* value) {
     cfg->*(spec->field) = FormationFromName(value);
   } else if (strcmp(key, "titlebar") == 0) {
     cfg->*(spec->field) = TitlebarFromName(value);
+  } else if (strcmp(key, "new_window") == 0) {
+    cfg->*(spec->field) = NewWindowFromName(value);
   } else {
     cfg->*(spec->field) = ParseU32(value);
   }
@@ -369,6 +382,48 @@ int CommandWorkspaceInfo() {
   return 0;
 }
 
+int CommandFocus(const char* text) {
+  int dir = wm_bind_dir_from_name(text);
+  int action;
+  uint32_t wid;
+
+  if (dir >= 0) {
+    action = K_WIN_CTL_FOCUS_SPATIAL;
+    wid = static_cast<uint32_t>(dir);
+  } else if (strcmp(text, "next") == 0) {
+    action = K_WIN_CTL_FOCUS_DIR;
+    wid = 1;
+  } else if (strcmp(text, "prev") == 0) {
+    action = K_WIN_CTL_FOCUS_DIR;
+    wid = 0;
+  } else {
+    printf("kctl: direction must be left|right|up|down|next|prev\n");
+    return 2;
+  }
+  if (gui_window_control(wid, action) != 0) {
+    printf("kctl: focus failed\n");
+    return 1;
+  }
+  printf("kctl: focus %s\n", text);
+  return 0;
+}
+
+int CommandMove(const char* text) {
+  int dir = wm_bind_dir_from_name(text);
+
+  if (dir < 0) {
+    printf("kctl: direction must be left|right|up|down\n");
+    return 2;
+  }
+  if (gui_window_control(static_cast<uint32_t>(dir),
+                         K_WIN_CTL_MOVE_SPATIAL) != 0) {
+    printf("kctl: move failed\n");
+    return 1;
+  }
+  printf("kctl: move %s\n", text);
+  return 0;
+}
+
 int CommandWorkspace(const char* text) {
   uint32_t wid;
   struct k_wm_ws_info info;
@@ -500,6 +555,9 @@ int CommandBinds() {
     } else if (bind.action == K_WM_BIND_ACT_WORKSPACE_SWITCH ||
                bind.action == K_WM_BIND_ACT_WORKSPACE_MOVE) {
       snprintf(args, sizeof(args), "%u", bind.arg + 1U);
+    } else if (bind.action == K_WM_BIND_ACT_FOCUS_DIR ||
+               bind.action == K_WM_BIND_ACT_MOVE_DIR) {
+      snprintf(args, sizeof(args), "%s", wm_bind_dir_name(bind.arg));
     }
     printf("%-3u %-22s %-18s %s\n", i, chord, action, args);
   }
@@ -533,6 +591,8 @@ void Usage() {
          "  set <key> <value>\n"
          "  form <free|wingman|grid|deck|bsp|monocle|cycle>\n"
          "  ws [<1..4>|back|next|prev]\n"
+         "  focus <left|right|up|down|next|prev>\n"
+         "  move <left|right|up|down>\n"
          "  clients [-r]\n"
          "  binds\n"
          "  rules\n"
@@ -571,6 +631,10 @@ int Main(int argc, char** argv) {
     return CommandWorkspaceInfo();
   if (strcmp(argv[1], "ws") == 0 && argc == 3)
     return CommandWorkspace(argv[2]);
+  if (strcmp(argv[1], "focus") == 0 && argc == 3)
+    return CommandFocus(argv[2]);
+  if (strcmp(argv[1], "move") == 0 && argc == 3)
+    return CommandMove(argv[2]);
   if (strcmp(argv[1], "clients") == 0)
     return CommandClients(argc > 2 && strcmp(argv[2], "-r") == 0);
   if (strcmp(argv[1], "binds") == 0) return CommandBinds();

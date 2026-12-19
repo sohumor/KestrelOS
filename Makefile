@@ -549,6 +549,14 @@ test-input-ring:
 	  tools/test_input_ring.c -o $(BUILD)/host-tests/test_input_ring
 	$(BUILD)/host-tests/test_input_ring
 
+.PHONY: test-wm-tile
+test-wm-tile:
+	@mkdir -p $(BUILD)/host-tests
+	$(CC) -std=c11 -Wall -Wextra -Werror -O2 -g -fsanitize=address,undefined \
+	  -fno-omit-frame-pointer -Ikernel/include -Iabi \
+	  tools/test_wm_tile.c -o $(BUILD)/host-tests/test_wm_tile
+	$(BUILD)/host-tests/test_wm_tile
+
 .PHONY: test-http-h2
 test-http-h2:
 	@mkdir -p $(BUILD)/host-tests

@@ -18,6 +18,11 @@ void wm_bind_format_chord(uint8_t mods, uint16_t key, char *out, size_t cap);
 const char *wm_bind_action_name(uint8_t action);
 int wm_bind_action_from_name(const char *name);
 
+/* Direction names for K_WM_BIND_ACT_FOCUS_DIR/MOVE_DIR arguments and the
+ * K_WIN_CTL_FOCUS_SPATIAL/MOVE_SPATIAL wid field (K_WIN_DIR_*). */
+int wm_bind_dir_from_name(const char *name);
+const char *wm_bind_dir_name(uint32_t dir);
+
 /* Userspace window-rule text syntax. These are shell policy structures,
  * not kernel ABI: desktop parses wm.conf into them, evaluates the initial
  * app/title identity itself, and pushes only the resulting geometry or

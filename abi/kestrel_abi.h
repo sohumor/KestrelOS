@@ -458,6 +458,13 @@ struct k_winsummary {
     char title[64];
 };
 
+/* Spatial directions shared by K_WIN_CTL_FOCUS_SPATIAL/MOVE_SPATIAL and the
+ * K_WM_BIND_ACT_FOCUS_DIR/MOVE_DIR binding arguments. */
+#define K_WIN_DIR_LEFT   0U
+#define K_WIN_DIR_RIGHT  1U
+#define K_WIN_DIR_UP     2U
+#define K_WIN_DIR_DOWN   3U
+
 #define K_WIN_CTL_FOCUS      0
 #define K_WIN_CTL_MINIMIZE   1
 #define K_WIN_CTL_RESTORE    2
@@ -482,6 +489,9 @@ struct k_winsummary {
 #define K_WIN_CTL_SIZE_ACTION(w, h) \
     ((uint32_t)K_WIN_CTL_SET_SIZE | (((uint32_t)(w) & 0xFFFU) << 8) | \
      (((uint32_t)(h) & 0xFFFU) << 20))
+#define K_WIN_CTL_FOCUS_SPATIAL     17  /* wid = K_WIN_DIR_* */
+#define K_WIN_CTL_MOVE_SPATIAL      18  /* wid = K_WIN_DIR_*; acts on the
+                                        * focused window */
 
 #define K_WM_FORM_FREE    0U
 #define K_WM_FORM_WINGMAN 1U
@@ -547,7 +557,9 @@ struct k_winsummary {
 #define K_WM_BIND_ACT_WORKSPACE_BACK   21U  /* jump to the previous workspace */
 #define K_WM_BIND_ACT_WORKSPACE_NEXT   22U  /* next workspace, wrapping */
 #define K_WM_BIND_ACT_WORKSPACE_PREV   23U  /* previous workspace, wrapping */
-#define K_WM_BIND_ACT_COUNT            24U
+#define K_WM_BIND_ACT_FOCUS_DIR        24U  /* arg = K_WIN_DIR_* */
+#define K_WM_BIND_ACT_MOVE_DIR         25U  /* arg = K_WIN_DIR_* */
+#define K_WM_BIND_ACT_COUNT            26U
 
 #define K_WM_BIND_MAX 48U
 
@@ -582,6 +594,8 @@ struct k_wm_config {
     uint32_t font_scale;       /* K_WM_FONT_SCALE_* percent; 0 = normal */
     uint32_t ws_auto_back_and_forth; /* nonzero: switching to the active
                                       * workspace jumps to the previous one */
+    uint32_t new_window_stack;  /* 0: a new tiled window becomes master;
+                                 * 1: it is appended to the end of the stack */
 };
 
 /* Window event types */

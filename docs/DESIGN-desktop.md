@@ -71,6 +71,35 @@ formation and window counts to `kctl ws` (`kctl ws`, `kctl ws <1..4>`,
 compositor-only ghost — input, focus, hit-testing and listings treat it as
 hidden immediately — and `kctl clients`/window listings never show it.
 
+Tiling order is explicit rather than derived from focus or stacking: each
+window carries a `tile_seq` key assigned when it attaches to a workspace,
+and every formation places windows in ascending order (master first). The
+`new_window = master|stack` wm.conf key (also `kctl set new_window`)
+chooses whether a new tiled window takes the master end or the stack end
+of that order; retile triggers like ratio changes, closes or focus moves
+never reshuffle it. `swap-master` (bind action or `K_WIN_CTL_SWAP_MASTER`)
+uses dwm zoom semantics: it promotes the target to the front of the order,
+or promotes the second window when the target already leads.
+
+Directional focus and move are first-class operations: the `focus <dir>`
+and `move <dir>` bind actions (one-word aliases `focus-left` …
+`move-down`), `K_WIN_CTL_FOCUS_SPATIAL`/`K_WIN_CTL_MOVE_SPATIAL`, and
+`kctl focus|move <dir>` without a chord. Spatial focus picks the nearest
+window whose centre lies strictly in that direction, preferring candidates
+whose cross-axis span overlaps the focused window; on a monocle workspace
+the horizontal directions fall back to focus-prev/next. A directional move
+swaps the focused tiled window's `tile_seq` with its neighbour and retiles
+in place — floating windows and the free formation get a 48 px nudge
+instead. The default chords are Alt+arrows for focus, Alt+Shift+arrows
+for move, and Alt+PGUP/PGDN for workspace prev/next.
+
+Autostart uses Hyprland-style wm.conf keys evaluated after each successful
+config load: `exec-once = <command>` runs once per desktop session after
+the first load (never re-run by `kctl reload`), while `exec = <command>`
+runs after every load including reloads. Both accept up to 8 commands with
+the same syntax and launcher as exec binds, and launch from the desktop's
+main event loop once the shell window exists.
+
 The desktop shell has additional calls (`SYS_WIN_LIST`, `SYS_WIN_CTL`,
 `SYS_WM_THEME`): enumerate ordinary same-user windows, request focus, minimize,
 restore, maximize, workspace migration, pin, close, or update the active

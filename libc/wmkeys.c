@@ -339,6 +339,8 @@ const char *wm_bind_action_name(uint8_t action)
     case K_WM_BIND_ACT_WORKSPACE_BACK: return "workspace-back-and-forth";
     case K_WM_BIND_ACT_WORKSPACE_NEXT: return "workspace-next";
     case K_WM_BIND_ACT_WORKSPACE_PREV: return "workspace-prev";
+    case K_WM_BIND_ACT_FOCUS_DIR: return "focus";
+    case K_WM_BIND_ACT_MOVE_DIR: return "move";
     default: return "unknown";
     }
 }
@@ -381,6 +383,8 @@ int wm_bind_action_from_name(const char *name)
         { "workspace-back", K_WM_BIND_ACT_WORKSPACE_BACK },
         { "workspace-next", K_WM_BIND_ACT_WORKSPACE_NEXT },
         { "workspace-prev", K_WM_BIND_ACT_WORKSPACE_PREV },
+        { "focus", K_WM_BIND_ACT_FOCUS_DIR },
+        { "move", K_WM_BIND_ACT_MOVE_DIR },
     };
     size_t i;
 
@@ -390,6 +394,26 @@ int wm_bind_action_from_name(const char *name)
         if (!wm_ascii_casecmp(name, names[i].name))
             return names[i].action;
     return -1;
+}
+
+int wm_bind_dir_from_name(const char *name)
+{
+    static const char *const dirs[] = { "left", "right", "up", "down" };
+    int i;
+
+    if (!name)
+        return -1;
+    for (i = 0; i < (int)(sizeof(dirs) / sizeof(dirs[0])); i++)
+        if (!wm_ascii_casecmp(name, dirs[i]))
+            return i;
+    return -1;
+}
+
+const char *wm_bind_dir_name(uint32_t dir)
+{
+    static const char *const dirs[] = { "left", "right", "up", "down" };
+
+    return dir <= K_WIN_DIR_DOWN ? dirs[dir] : "unknown";
 }
 
 /* ------------------------------------------------------------ window rules */

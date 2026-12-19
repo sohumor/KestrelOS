@@ -17,6 +17,7 @@
 #include "wm_formation.h"
 #include "wm_metrics.h"
 #include "wm_scratchpad.h"
+#include "wm_tile.h"
 #include "wm_workspace.h"
 
 #include "pulse.h"
@@ -178,6 +179,7 @@ struct window {
     bool      scratchpad_shown; /* currently shown floating from scratchpad */
     bool      scratch_fade;  /* hidden scratchpad close-fade still painting */
     int32_t   scratch_seq;   /* signed MRU/cycling key; zero when inactive */
+    int32_t   tile_seq;      /* stable tiling order key; lower sorts first */
     bool      anim_active;   /* cur_x/cur_y are easing toward x/y */
     int       cur_x, cur_y;  /* animated client-area origin */
     int       anim_x0, anim_y0;
@@ -231,9 +233,10 @@ static int      resize_start_w, resize_start_h;
 static int      resize_start_x, resize_start_y;
 static uint8_t  ws_formation[K_WM_MAX_WORKSPACES];
 static uint32_t ws_cascade_seq[K_WM_MAX_WORKSPACES];
+static int32_t  tile_front, tile_back; /* stable tiling order keys */
 static struct k_wm_config wm_cfg = {
     K_WM_FORM_FREE, 10, 10, 2, 8, K_WM_TITLE_FULL, 60, 1, 0,
-    34, 60, 110, 0, 0, K_WM_FONT_SCALE_NORMAL, 0
+    34, 60, 110, 0, 0, K_WM_FONT_SCALE_NORMAL, 0, 0
 };
 
 static int      ptr_x, ptr_y;        /* where the cursor is drawn */
@@ -1621,43 +1624,64 @@ static void sync_window_visibility(int idx);
 static void scratchpad_hide_window(int idx, bool rotate, bool animate);
 static int scratchpad_find_shown(void);
 
-/* Caller holds wm_lock(). Arrange the visible decorated windows on one
- * workspace into its active flight formation. Slot zero follows the focused
- * window when possible; the rest follow top-down stacking order. BSP is a
- * stateless balanced solver rather than a persistent leaf tree: a newly
- * created window is raised+focused and therefore enters as slot zero,
- * rebalancing the layout instead of splitting the previously focused leaf.
- * That is deterministic and overlap-free (host-tested); it is not meant to
- * emulate bspwm's insertion history. */
+/* Tiling order is an explicit per-window sequence rather than a function of
+ * focus or z-order: attaching to a workspace takes the next key at the
+ * master end (tile_front) or the stack end (tile_back) of the order, and
+ * only swap-master or a directional move rewrites it afterwards. */
+static void tile_attach(struct window *win)
+{
+    if (wm_cfg.new_window_stack)
+        win->tile_seq = ++tile_back;
+    else
+        win->tile_seq = --tile_front;
+}
+
+static bool window_tiling_eligible(const struct window *win, int ws)
+{
+    return win->used && !win->dying && !win->minimized &&
+           win_decorated(win) && !win->floating && !win->fullscreen &&
+           !wm_scratchpad_tiling_excluded(win->scratchpad,
+                                          win->scratchpad_shown) &&
+           (int)win->workspace == ws;
+}
+
+/* Slot indices of the tiled-eligible windows on `ws` in ascending tile_seq
+ * order (the master first). Returns the count. */
+static int tiled_windows(int ws, int *slots)
+{
+    int32_t keys[WM_MAX_WINDOWS];
+    int n = 0;
+
+    for (int i = 0; i < WM_MAX_WINDOWS; i++) {
+        struct window *win = &wins[i];
+
+        if (!window_tiling_eligible(win, ws))
+            continue;
+        slots[n] = i;
+        keys[n] = win->tile_seq;
+        n++;
+    }
+    wm_tile_sort(slots, keys, n);
+    return n;
+}
+
+/* Caller holds wm_lock(). Arrange the tiled windows on one workspace into
+ * its active flight formation, in stable tile_seq order with the master
+ * first. The order changes only when a window attaches to the workspace,
+ * on swap-master, or on a directional move; retile triggers like ratio
+ * changes, closes or focus moves never reshuffle the stack. BSP remains a
+ * stateless balanced solver over that order rather than a persistent leaf
+ * tree, which is deterministic and overlap-free (host-tested). */
 static void apply_formation(int ws)
 {
     int slots[WM_MAX_WINDOWS];
     struct wm_form_rect rects[WM_MAX_WINDOWS];
-    int n = 0;
+    int n;
 
     if (ws < 0 || ws >= K_WM_MAX_WORKSPACES ||
         ws_formation[ws] == K_WM_FORM_FREE)
         return;
-    if (focus >= 0 && focus < WM_MAX_WINDOWS) {
-        struct window *fw = &wins[focus];
-        if (fw->used && !fw->dying && !fw->minimized && win_decorated(fw) &&
-            !fw->floating && !fw->fullscreen &&
-            !wm_scratchpad_tiling_excluded(fw->scratchpad,
-                                           fw->scratchpad_shown) &&
-            (int)fw->workspace == ws)
-            slots[n++] = focus;
-    }
-    for (int zi = nz - 1; zi >= 0 && n < WM_MAX_WINDOWS; zi--) {
-        int idx = zord[zi];
-        struct window *win = &wins[idx];
-        if (idx == focus || !win->used || win->dying || win->minimized ||
-            !win_decorated(win) || win->floating || win->fullscreen ||
-            wm_scratchpad_tiling_excluded(win->scratchpad,
-                                          win->scratchpad_shown) ||
-            (int)win->workspace != ws)
-            continue;
-        slots[n++] = idx;
-    }
+    n = tiled_windows(ws, slots);
     if (!n)
         return;
     struct wm_form_params params = {
@@ -1676,6 +1700,42 @@ static void apply_formation(int ws)
         if (wm_resize_window(slots[i], rects[i].w, rects[i].h) == 0)
             move_window_animated(slots[i], rects[i].x, rects[i].y);
     }
+}
+
+/* dwm zoom semantics on the stable tile order: promote `idx` to the front
+ * of its workspace's order, or when it already leads, promote the second
+ * window and hand it focus. A target that is not tiled-eligible is a
+ * no-op. */
+static void swap_master_window(int idx)
+{
+    struct window *win;
+    int slots[WM_MAX_WINDOWS];
+    int n, pos;
+
+    if (idx < 0 || idx >= WM_MAX_WINDOWS)
+        return;
+    win = &wins[idx];
+    if (!window_tiling_eligible(win, (int)win->workspace))
+        return;
+    n = tiled_windows((int)win->workspace, slots);
+    pos = -1;
+    for (int i = 0; i < n; i++)
+        if (slots[i] == idx) {
+            pos = i;
+            break;
+        }
+    if (pos < 0)
+        return;
+    if (pos == 0) {
+        if (n < 2)
+            return;
+        wins[slots[1]].tile_seq = --tile_front;
+        z_raise(slots[1]);
+        set_focus(slots[1]);
+    } else {
+        win->tile_seq = --tile_front;
+    }
+    apply_formation((int)win->workspace);
 }
 
 static const char *formation_name(unsigned mode)
@@ -2434,6 +2494,114 @@ static void focus_direction(int forward)
     }
 }
 
+/* Directional focus candidates are exactly the windows focus_direction()
+ * would visit, minus minimized ones (a minimized window is not a spatial
+ * target), with rects taken from the logical x/y/w/h destinations rather
+ * than the animated cur_x/cur_y. */
+static void focus_spatial(int dir)
+{
+    struct wm_form_rect rects[WM_MAX_WINDOWS];
+    int slots[WM_MAX_WINDOWS];
+    int n = 0, from = -1, pick, top;
+
+    if (dir < 0 || dir > (int)K_WIN_DIR_DOWN)
+        return;
+    if (focus < 0 || focus >= WM_MAX_WINDOWS) {
+        top = z_top_focusable();
+        if (top >= 0)
+            restore_window(top, true);
+        return;
+    }
+    for (int i = 0; i < WM_MAX_WINDOWS; i++) {
+        struct window *win = &wins[i];
+
+        if (!win->used || win->dying ||
+            (win->flags & (K_WIN_DESKTOP | K_WIN_OVERLAY)) ||
+            win->minimized || win_scratchpad_hidden(win) ||
+            !win_workspace_visible(win))
+            continue;
+        slots[n] = i;
+        rects[n].x = win->x;
+        rects[n].y = win->y;
+        rects[n].w = win->w;
+        rects[n].h = win->h;
+        if (i == focus)
+            from = n;
+        n++;
+    }
+    pick = wm_dir_pick(rects, n, from, (unsigned)dir);
+    if (pick >= 0) {
+        restore_window(slots[pick], true);
+        return;
+    }
+    /* Monocle stacks every window on the same rect, so there is never a
+     * spatial neighbour; fall back to stack order in that formation. */
+    if (ws_formation[current_ws] == K_WM_FORM_MONOCLE)
+        focus_direction(dir == K_WIN_DIR_LEFT || dir == K_WIN_DIR_UP ? 0 : 1);
+}
+
+/* Directional move on the focused window. A tiled window on a non-FREE,
+ * non-MONOCLE formation swaps its tile_seq with the neighbour picked in
+ * `dir` and retiles in place; a floating window (or any window on FREE
+ * formation) is nudged 48 px instead. */
+static void move_spatial(int dir)
+{
+    struct window *win;
+    struct wm_form_rect rects[WM_MAX_WINDOWS];
+    int slots[WM_MAX_WINDOWS];
+    int n, from, pick, ws;
+
+    if (dir < 0 || dir > (int)K_WIN_DIR_DOWN ||
+        focus < 0 || focus >= WM_MAX_WINDOWS)
+        return;
+    win = &wins[focus];
+    if (!win->used || win->dying || win->fullscreen || win->maximized)
+        return;
+    ws = (int)win->workspace;
+    if (window_tiling_eligible(win, ws) &&
+        ws_formation[ws] != K_WM_FORM_FREE) {
+        if (ws_formation[ws] == K_WM_FORM_MONOCLE)
+            return;
+        n = tiled_windows(ws, slots);
+        from = -1;
+        for (int i = 0; i < n; i++) {
+            struct window *w = &wins[slots[i]];
+
+            rects[i].x = w->x;
+            rects[i].y = w->y;
+            rects[i].w = w->w;
+            rects[i].h = w->h;
+            if (slots[i] == focus)
+                from = i;
+        }
+        pick = wm_dir_pick(rects, n, from, (unsigned)dir);
+        if (pick < 0)
+            return;
+        {
+            int32_t seq = win->tile_seq;
+
+            win->tile_seq = wins[slots[pick]].tile_seq;
+            wins[slots[pick]].tile_seq = seq;
+        }
+        apply_formation(ws);
+        return;
+    }
+    switch (dir) {
+    case K_WIN_DIR_LEFT:
+        move_window_animated(focus, win->x - 48, win->y);
+        return;
+    case K_WIN_DIR_RIGHT:
+        move_window_animated(focus, win->x + 48, win->y);
+        return;
+    case K_WIN_DIR_UP:
+        move_window_animated(focus, win->x, win->y - 48);
+        return;
+    default:
+        move_window_animated(focus, win->x, win->y + 48);
+        return;
+    }
+}
+
 static void master_delta(int delta)
 {
     int ratio = (int)wm_cfg.master_ratio_pct + delta;
@@ -2567,6 +2735,7 @@ static void move_focused_workspace(int ws)
     if (oldws == ws)
         return;
     wins[focus].workspace = (uint8_t)ws;
+    tile_attach(&wins[focus]);
     sync_window_visibility(focus);
     apply_formation(oldws);
     apply_formation(ws);
@@ -2824,6 +2993,12 @@ static void dispatch_wm_action(const struct input_event *ev)
     case K_WM_BIND_ACT_FOCUS_NEXT:
         focus_direction(ev->action == K_WM_BIND_ACT_FOCUS_NEXT);
         return;
+    case K_WM_BIND_ACT_FOCUS_DIR:
+        focus_spatial((int)ev->arg);
+        return;
+    case K_WM_BIND_ACT_MOVE_DIR:
+        move_spatial((int)ev->arg);
+        return;
     case K_WM_BIND_ACT_CLOSE:
         if (focus >= 0 && wins[focus].used && !wins[focus].dying)
             evq_push(&wins[focus], KEV_CLOSE, 0, 0, 0, 0);
@@ -2854,10 +3029,8 @@ static void dispatch_wm_action(const struct input_event *ev)
         master_delta(ev->action == K_WM_BIND_ACT_MASTER_DEC ? -5 : 5);
         return;
     case K_WM_BIND_ACT_SWAP_MASTER:
-        if (focus >= 0) {
-            z_raise(focus);
-            apply_formation(current_ws);
-        }
+        if (focus >= 0)
+            swap_master_window(focus);
         return;
     case K_WM_BIND_ACT_TOGGLE_FLOAT:
         toggle_floating(focus);
@@ -3267,6 +3440,7 @@ void wm_init(void)
     resizing = -1;
     memset(ws_formation, 0, sizeof(ws_formation));
     memset(ws_cascade_seq, 0, sizeof(ws_cascade_seq));
+    tile_front = tile_back = 0;
     wm_scratchpad_reset(&scratch_clock);
     ptr_x = ptr_y = 0;
     tickno = 0;
@@ -3561,6 +3735,7 @@ long wm_sys_create(uint64_t ureq, uint64_t uout)
     win->maximized = false;
     win->pinned = false;
     win->workspace = (uint8_t)current_ws;
+    tile_attach(win);
 
     phys = pmm_alloc_contig(npages);
     for (int i = 0; i < npages; i++)
@@ -3864,7 +4039,8 @@ long wm_sys_ctl(uint64_t wid, uint64_t action)
         wm_unlock();
         return 0;
     }
-    if ((action == K_WIN_CTL_FOCUS_DIR || action == K_WIN_CTL_MASTER_DELTA ||
+    if ((action == K_WIN_CTL_FOCUS_DIR || action == K_WIN_CTL_FOCUS_SPATIAL ||
+         action == K_WIN_CTL_MOVE_SPATIAL || action == K_WIN_CTL_MASTER_DELTA ||
          ((action == K_WIN_CTL_SWAP_MASTER ||
            action == K_WIN_CTL_TOGGLE_FLOAT ||
            action == K_WIN_CTL_TOGGLE_FULLSCREEN) && wid == 0xFFFFFFFFU)) &&
@@ -3881,6 +4057,18 @@ long wm_sys_ctl(uint64_t wid, uint64_t action)
         wm_unlock();
         return 0;
     }
+    if (action == K_WIN_CTL_FOCUS_SPATIAL || action == K_WIN_CTL_MOVE_SPATIAL) {
+        if (wid > K_WIN_DIR_DOWN) {
+            wm_unlock();
+            return -1;
+        }
+        if (action == K_WIN_CTL_FOCUS_SPATIAL)
+            focus_spatial((int)wid);
+        else
+            move_spatial((int)wid);
+        wm_unlock();
+        return 0;
+    }
     if (action == K_WIN_CTL_MASTER_DELTA) {
         master_delta((int)(int32_t)(uint32_t)wid);
         wm_unlock();
@@ -3893,8 +4081,7 @@ long wm_sys_ctl(uint64_t wid, uint64_t action)
             return -1;
         }
         if (action == K_WIN_CTL_SWAP_MASTER) {
-            z_raise(focus);
-            apply_formation(current_ws);
+            swap_master_window(focus);
         } else if (action == K_WIN_CTL_TOGGLE_FLOAT) {
             toggle_floating(focus);
         } else {
@@ -3922,6 +4109,7 @@ long wm_sys_ctl(uint64_t wid, uint64_t action)
             return -1;
         }
         win->workspace = (uint8_t)ws;
+        tile_attach(win);
         sync_window_visibility(idx);
         apply_formation((int)ws);
         apply_formation(current_ws);
@@ -3968,8 +4156,7 @@ long wm_sys_ctl(uint64_t wid, uint64_t action)
         sync_window_visibility(idx);
         break;
     case K_WIN_CTL_SWAP_MASTER:
-        z_raise(idx);
-        apply_formation((int)win->workspace);
+        swap_master_window(idx);
         break;
     case K_WIN_CTL_TOGGLE_FLOAT:
         toggle_floating(idx);
@@ -4093,6 +4280,7 @@ long wm_sys_config(uint64_t op, uint64_t ucfg)
     cfg.focus_follows_mouse = cfg.focus_follows_mouse != 0;
     cfg.hide_dock = cfg.hide_dock != 0;
     cfg.ws_auto_back_and_forth = cfg.ws_auto_back_and_forth != 0;
+    cfg.new_window_stack = cfg.new_window_stack != 0;
     cfg.top_inset = clamp_u32(cfg.top_inset, 0, 240);
     cfg.bottom_inset = clamp_u32(cfg.bottom_inset, 0, 240);
     wm_cfg = cfg;
@@ -4318,6 +4506,7 @@ uint32_t *wm_hangar_restore(const struct hangar_win *meta, int *slot_out)
     win->cur_y = win->y;
     win->workspace = meta->workspace < K_WM_MAX_WORKSPACES
                    ? meta->workspace : (uint8_t)current_ws;
+    tile_attach(win);
 
     phys = pmm_alloc_contig(npages);
     for (int i = 0; i < npages; i++)

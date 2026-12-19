@@ -4884,6 +4884,8 @@ def t_wm_binds(h):
     conf = "/.wm.conf"       # the E2E session logs in as root, whose home is /
     end = "WM-BINDS-END"
     desktop_pid = None
+    h.send("echo exec-once = echo WMEXECONCEOK > %s" % conf)
+    wait_prompt(h)
     h.send("/bin/desktop &")
     launch_block = h.capture_until(SHELL_PROMPT, regex=True)
     match = re.search(r"\[bg\] (\d+)", launch_block)
@@ -4891,12 +4893,16 @@ def t_wm_binds(h):
         desktop_pid = int(match.group(1))
     time.sleep(3)
     try:
+        if "WMEXECONCEOK" not in launch_block:
+            h.expect("\nWMEXECONCEOK\n", timeout=25, regex=True)
         block = mission_command(h, "kctl binds")
         assert "ALT+TAB" in block and "focus-cycle" in block, block
         assert "ALT+SPACE" in block, block
         assert "ALT+SHIFT+MINUS" in block and "scratchpad move" in block, block
         assert "ALT+MINUS" in block and "scratchpad show" in block, block
         assert "ALT+GRAVE" in block and "workspace-back-and-forth" in block, block
+        assert re.search(r"ALT\+LEFT\s+focus\s+left", block), block
+        assert re.search(r"ALT\+SHIFT\+RIGHT\s+move\s+right", block), block
 
         ws2 = mission_command(h, "kctl ws 2")
         assert "workspace = 2" in ws2, ws2
@@ -4910,6 +4916,63 @@ def t_wm_binds(h):
         assert re.search(r"(?m)^workspace = 1$", ws_info), ws_info
         assert re.search(r"(?m)^previous = 4$", ws_info), ws_info
         assert re.search(r"(?m)^1 \S+ \d+ windows \*$", ws_info), ws_info
+
+        # Stable tile order: two tiled windows keep their tile_seq across
+        # retile triggers, so a directional move swaps positions while
+        # focus stays put, and directional focus moves without reordering.
+        # Everything runs on one shell line because a focused window owns
+        # the keyboard/serial bytes until both windows are closed again.
+        h.send("/bin/gclock & sleep 2; /bin/gcalc & sleep 3; "
+               "kctl clients > /tmp/wt1; kctl move right; sleep 1; "
+               "kctl clients > /tmp/wt2; kctl move left; sleep 1; "
+               "kctl clients > /tmp/wt3; kctl focus right; sleep 1; "
+               "kctl clients > /tmp/wt4")
+        wait_prompt(h, timeout=30)
+        h.monitor("sendkey alt-f4")
+        time.sleep(1)
+        h.monitor("sendkey alt-f4")
+        time.sleep(1)
+        block = mission_command(h, "cat /tmp/wt1 /tmp/wt2 /tmp/wt3 /tmp/wt4")
+        snaps = []
+        for chunk in re.split(r"(?m)^WID\s", block)[1:]:
+            rows = []
+            for line in chunk.splitlines()[1:]:
+                m = re.match(
+                    r"\s*(\d+)\s+(\d+)\s+(-?\d+),(-?\d+)\s+(\d+)x(\d+)\s+"
+                    r"(0x[0-9a-f]+)\s+\S+\s+(.*)$", line)
+                if m:
+                    rows.append({"wid": int(m.group(1)),
+                                 "x": int(m.group(3)),
+                                 "y": int(m.group(4)),
+                                 "state": int(m.group(7), 16)})
+            snaps.append(rows)
+        assert len(snaps) == 4 and all(len(s) == 2 for s in snaps), block
+
+        def focused_and_other(rows):
+            foc = [r for r in rows if r["state"] & 0x01]
+            other = [r for r in rows if not (r["state"] & 0x01)]
+            assert len(foc) == 1 and len(other) == 1, rows
+            return foc[0], other[0]
+
+        f1, o1 = focused_and_other(snaps[0])
+        f2, o2 = focused_and_other(snaps[1])
+        f3, o3 = focused_and_other(snaps[2])
+        f4, _ = focused_and_other(snaps[3])
+        assert f1["wid"] == f2["wid"] == f3["wid"], block
+        assert o1["wid"] == o2["wid"] == o3["wid"], block
+        # wt2 (move right): the focused window crossed to the far side of
+        # the other one; wt3 (move left): it crossed back. BSP splits
+        # left/right at desktop resolutions, so x is the ordering axis.
+        if f1["x"] != o1["x"]:
+            assert f2["x"] > o2["x"], block
+            assert f3["x"] < o3["x"], block
+        else:
+            assert f2["y"] > o2["y"], block
+            assert f3["y"] < o3["y"], block
+        # The moved window kept focus through both moves (the wid chains
+        # above), and focus right moved it to the other window without
+        # reordering the tiles.
+        assert f4["wid"] == o1["wid"], block
 
         h.send("echo bind = CTRL+ALT+Z, exec echo WMBINDEXECOK > %s" % conf)
         wait_prompt(h)
@@ -4938,6 +5001,18 @@ def t_wm_binds(h):
         h.monitor("sendkey ctrl-alt-z")
         h.expect("\nWMBINDEXECOK\n", timeout=25, regex=True)
 
+        # `exec` autostart entries run after every successful config load,
+        # including this reload (exec-once already fired at startup).
+        h.send("echo exec = echo WMEXECRELOADOK >> %s" % conf)
+        wait_prompt(h)
+        block = mission_command(h, "kctl reload")
+        assert "kctl: reloaded" in block, block
+        if "WMEXECRELOADOK" not in block:
+            h.expect("\nWMEXECRELOADOK\n", timeout=25, regex=True)
+        h.send("echo WMBINDRESYNC")
+        h.expect("\nWMBINDRESYNC\n", timeout=DEFAULT_TIMEOUT)
+        wait_prompt(h)
+
         # Exercise the rule engine without depending on interactive input while
         # the terminal owns focus: one shell line launches it, waits, and writes
         # the client listing; Alt-F4 then returns input to the serial shell.
@@ -4961,7 +5036,8 @@ def t_wm_binds(h):
         # unlike the bounded diagonal cascade used for ordinary free windows.
         assert x >= 300 and y >= 200, block
     finally:
-        h.send("rm %s /tmp/wmbind-clients" % conf)
+        h.send("rm %s /tmp/wmbind-clients /tmp/wt1 /tmp/wt2 /tmp/wt3 /tmp/wt4"
+               % conf)
         wait_prompt(h)
         h.send("kctl reload")
         wait_prompt(h)
