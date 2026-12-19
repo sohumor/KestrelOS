@@ -1869,7 +1869,7 @@ static int generator_receiver(js_ctx *ctx, js_value t, js_object **out)
 static int bi_generator_next(js_ctx *ctx, js_value t, int argc, js_value *argv,
                              js_value *ret)
 {
-    js_object *g;
+    js_object *g = NULL;
     if (generator_receiver(ctx, t, &g) != JS_OK)
         return JS_THROW;
     return js_generator_resume(ctx, g, JS_GEN_NEXT, arg(argc, argv, 0), ret);
@@ -1878,7 +1878,7 @@ static int bi_generator_next(js_ctx *ctx, js_value t, int argc, js_value *argv,
 static int bi_generator_return(js_ctx *ctx, js_value t, int argc, js_value *argv,
                                js_value *ret)
 {
-    js_object *g;
+    js_object *g = NULL;
     if (generator_receiver(ctx, t, &g) != JS_OK)
         return JS_THROW;
     return js_generator_resume(ctx, g, JS_GEN_RETURN, arg(argc, argv, 0), ret);
@@ -1887,7 +1887,7 @@ static int bi_generator_return(js_ctx *ctx, js_value t, int argc, js_value *argv
 static int bi_generator_throw(js_ctx *ctx, js_value t, int argc, js_value *argv,
                               js_value *ret)
 {
-    js_object *g;
+    js_object *g = NULL;
     if (generator_receiver(ctx, t, &g) != JS_OK)
         return JS_THROW;
     return js_generator_resume(ctx, g, JS_GEN_THROW, arg(argc, argv, 0), ret);
@@ -9720,7 +9720,7 @@ static int reflect_target(js_ctx *ctx, js_value v, js_object **out)
 static int bi_reflect_get(js_ctx *ctx, js_value t, int argc,
                           js_value *argv, js_value *ret)
 {
-    js_object *o;
+    js_object *o = NULL;
     js_string *k;
     int is_sym = 0;
     js_value receiver;
@@ -9735,7 +9735,7 @@ static int bi_reflect_get(js_ctx *ctx, js_value t, int argc,
 static int bi_reflect_set(js_ctx *ctx, js_value t, int argc,
                           js_value *argv, js_value *ret)
 {
-    js_object *o;
+    js_object *o = NULL;
     js_string *k;
     int is_sym = 0;
     (void)t;
@@ -9758,7 +9758,7 @@ static int bi_reflect_set(js_ctx *ctx, js_value t, int argc,
 static int bi_reflect_has(js_ctx *ctx, js_value t, int argc,
                           js_value *argv, js_value *ret)
 {
-    js_object *o;
+    js_object *o = NULL;
     js_string *k;
     int is_sym = 0, has = 0;
     (void)t;
@@ -9773,7 +9773,7 @@ static int bi_reflect_has(js_ctx *ctx, js_value t, int argc,
 static int bi_reflect_delete(js_ctx *ctx, js_value t, int argc,
                              js_value *argv, js_value *ret)
 {
-    js_object *o;
+    js_object *o = NULL;
     js_string *k;
     int is_sym = 0, deleted = 0;
     (void)t;

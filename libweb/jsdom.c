@@ -20480,7 +20480,8 @@ static int deliver_websockets(struct jsdom *j)
     memset(task,0,sizeof(*task));task->object=js_undefined();delivered+=2;continue;
    }
    st->ready_state=1;
-   if(websocket_fire(j,task->object,"open",0,0,0,0,0,"",1)<0)return -1; task->state=TASK_RUNNING; delivered++;
+   if(websocket_fire(j,task->object,"open",0,0,0,0,0,"",1)<0)return -1;
+   task->state=TASK_RUNNING; delivered++;
   }
   memset(&ev,0,sizeof(ev)); rc=ws_poll_wait(st->client,&ev,st->hot>0?25:0);
   if(rc<0){
