@@ -557,6 +557,14 @@ test-wm-tile:
 	  tools/test_wm_tile.c -o $(BUILD)/host-tests/test_wm_tile
 	$(BUILD)/host-tests/test_wm_tile
 
+.PHONY: test-gui-undo
+test-gui-undo:
+	@mkdir -p $(BUILD)/host-tests
+	$(CC) -std=c11 -Wall -Wextra -Werror -O2 -g -fsanitize=address,undefined \
+	  -fno-omit-frame-pointer -Ilibgui \
+	  libgui/undo.c tools/test_gui_undo.c -o $(BUILD)/host-tests/test_gui_undo
+	$(BUILD)/host-tests/test_gui_undo
+
 .PHONY: test-http-h2
 test-http-h2:
 	@mkdir -p $(BUILD)/host-tests

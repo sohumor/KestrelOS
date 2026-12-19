@@ -505,7 +505,7 @@ to `apps/`.
 | `rm <path>...`                       | remove files                                            |
 | `mkdir <path>...`                    | create directories                                      |
 | `writefile <path>`                   | type text into a file, finish with ctrl-D               |
-| `edit [file]`                        | full-screen text editor; ctrl-S saves, ctrl-Q quits     |
+| `edit [file]`                        | full-screen text editor; ctrl-Z/ctrl-Y undo/redo, ctrl-S saves, ctrl-Q quits |
 | `ps`                                 | list processes: PID, state, name                        |
 | `free`                               | physical memory usage in KiB and MiB                    |
 | `uptime`                             | time since boot as `h:mm:ss`                            |

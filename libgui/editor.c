@@ -7,6 +7,7 @@
  */
 
 #include "gui.h"
+#include "undo.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -484,6 +485,51 @@ static void copy_selection_to_talon(const gui_editor *ed)
     free(buf);
 }
 
+/* ------------------------------------------------------------- undo */
+
+static int editor_undo_ready(gui_editor *ed)
+{
+    if (!ed->undo) {
+        ed->undo = (struct gui_undo *)malloc(sizeof(struct gui_undo));
+        if (ed->undo)
+            gui_undo_init(ed->undo);
+    }
+    return ed->undo != 0;
+}
+
+/* Every content mutation goes through this pair: begin snapshots the
+ * pre-edit document when the edit starts a new undo step, end records the
+ * resulting cursor for coalescing and marks the document changed. */
+static void editor_begin_edit(gui_editor *ed, int kind)
+{
+    int len = 0;
+    char *text;
+
+    if (ed->readonly || !editor_undo_ready(ed))
+        return;
+    if (!gui_undo_should_checkpoint(ed->undo, kind,
+                                    ed->cursor_line, ed->cursor_col))
+        return;
+    len = gui_editor_get_text(ed, 0, 0);
+    text = (char *)malloc((unsigned long)len + 1);
+    if (!text)
+        return;
+    gui_editor_get_text(ed, text, len + 1);
+    (void)gui_undo_push(ed->undo, text, len,
+                        ed->cursor_line, ed->cursor_col);
+}
+
+static void editor_end_edit(gui_editor *ed, int kind)
+{
+    if (ed->readonly)
+        return;
+    if (ed->undo)
+        gui_undo_note_edit(ed->undo, kind,
+                           ed->cursor_line, ed->cursor_col);
+    ed->edit_gen++;
+    ed->modified = 1;
+}
+
 /* ------------------------------------------------------------ editing */
 
 static void insert_char_raw(gui_editor *ed, char c)
@@ -560,7 +606,7 @@ static void insert_text_block(gui_editor *ed, const char *text, int len)
             int k;
             for (k = 0; k < sp; k++)
                 insert_char_raw(ed, ' ');
-        } else if (ch >= 32 && ch < 127) {
+        } else if (ch >= 32 && ch != 127) {
             insert_char_raw(ed, (char)ch);
         }
     }
@@ -669,17 +715,22 @@ void gui_editor_destroy(gui_editor *ed)
     if (!ed)
         return;
     owned = ed->heap_owned;
+    if (ed->undo) {
+        gui_undo_clear(ed->undo);
+        free(ed->undo);
+        ed->undo = 0;
+    }
     free_all_lines(ed);
     if (owned)
         free(ed);
 }
 
-int gui_editor_set_text(gui_editor *ed, const char *text)
+/* Replace the whole document, keeping undo history and cursor state
+ * callers choose to restore. Shared by set_text and undo/redo. */
+static int editor_load_lines(gui_editor *ed, const char *text)
 {
     const char *p;
 
-    if (!ed)
-        return -1;
     free_all_lines(ed);
     if (lines_reserve(ed, 1) != 0)
         return -1;
@@ -705,6 +756,15 @@ int gui_editor_set_text(gui_editor *ed, const char *text)
         if (ed->nlines == 0 && line_init(&ed->lines[0], "", 0) == 0)
             ed->nlines = 1;
     }
+    return 0;
+}
+
+int gui_editor_set_text(gui_editor *ed, const char *text)
+{
+    if (!ed)
+        return -1;
+    if (editor_load_lines(ed, text) != 0)
+        return -1;
 
     ed->cursor_line = 0;
     ed->cursor_col = 0;
@@ -712,6 +772,9 @@ int gui_editor_set_text(gui_editor *ed, const char *text)
     ed->scroll_y = 0;
     ed->scroll_x = 0;
     ed->modified = 0;
+    if (ed->undo)
+        gui_undo_clear(ed->undo);
+    ed->edit_gen++;
     return 0;
 }
 
@@ -742,6 +805,81 @@ int gui_editor_get_text(const gui_editor *ed, char *buf, int cap)
     if (buf && cap > 0)
         buf[pos] = '\0';
     return total;
+}
+
+/* Restore a snapshot document without touching the history stacks; the
+ * caller has already moved the stacks via gui_undo_undo/gui_undo_redo. */
+static int editor_restore_document(gui_editor *ed, const gui_undo_snap *snap)
+{
+    if (editor_load_lines(ed, snap ? snap->text : 0) != 0)
+        return -1;
+    ed->cursor_line = snap ? snap->cursor_line : 0;
+    ed->cursor_col = snap ? snap->cursor_col : 0;
+    clamp_cursor(ed);
+    ed->sel_active = 0;
+    ed->modified = 1;
+    ed->edit_gen++;
+    return 0;
+}
+
+static int editor_undo_step(gui_editor *ed, int redo_dir)
+{
+    gui_undo_snap cur, out;
+    int len = 0;
+    char *text;
+
+    if (!ed || ed->readonly || !ed->undo)
+        return 0;
+    if (redo_dir ? gui_undo_redo_depth(ed->undo) == 0
+                 : gui_undo_depth(ed->undo) == 0)
+        return 0;
+    len = gui_editor_get_text(ed, 0, 0);
+    text = (char *)malloc((unsigned long)len + 1);
+    if (!text)
+        return 0;
+    gui_editor_get_text(ed, text, len + 1);
+    cur.text = text;
+    cur.len = len;
+    cur.cursor_line = ed->cursor_line;
+    cur.cursor_col = ed->cursor_col;
+    if (redo_dir) {
+        if (!gui_undo_redo(ed->undo, cur, &out)) {
+            free(text);
+            return 0;
+        }
+    } else {
+        if (!gui_undo_undo(ed->undo, cur, &out)) {
+            free(text);
+            return 0;
+        }
+    }
+    (void)editor_restore_document(ed, &out);
+    free(out.text);
+    return 1;
+}
+
+int gui_editor_undo(gui_editor *ed)
+{
+    return editor_undo_step(ed, 0);
+}
+
+int gui_editor_redo(gui_editor *ed)
+{
+    return editor_undo_step(ed, 1);
+}
+
+int gui_editor_insert_text(gui_editor *ed, const char *text, int len)
+{
+    if (!ed || ed->readonly || !text)
+        return -1;
+    if (len < 0)
+        len = (int)strlen(text);
+    if (len <= 0)
+        return 0;
+    editor_begin_edit(ed, GUI_UNDO_KIND_BLOCK);
+    insert_text_block(ed, text, len);
+    editor_end_edit(ed, GUI_UNDO_KIND_BLOCK);
+    return 0;
 }
 
 void gui_editor_set_syntax(gui_editor *ed, int syntax)
@@ -1055,29 +1193,32 @@ int gui_editor_event(gui_editor *ed, gui_rc r, gui_ui *ui)
         case 24: /* ctrl-X: cut to Talon */
             copy_selection_to_talon(ed);
             if (!ed->readonly) {
+                editor_begin_edit(ed, GUI_UNDO_KIND_BLOCK);
                 if (ed->sel_active) {
                     delete_selection(ed);
                 } else if (ed->nlines > 1) {
                     remove_line(ed, ed->cursor_line);
                     clamp_cursor(ed);
-                    ed->modified = 1;
                 } else {
                     ed->lines[0].len = 0;
                     ed->lines[0].text[0] = '\0';
                     ed->cursor_col = 0;
-                    ed->modified = 1;
                 }
+                editor_end_edit(ed, GUI_UNDO_KIND_BLOCK);
                 text_edited = 1;
                 ensure_cursor_visible(ed, vis_lines, vis_cols);
             }
             break;
         case 22: /* ctrl-V: paste from Talon */
             if (!ed->readonly) {
-                char *pbuf = (char *)malloc(4096);
+                char *pbuf = (char *)malloc(K_PARCEL_MAX_BYTES + 1);
                 if (pbuf) {
-                    int plen = gui_clipboard_paste(pbuf, 4096);
+                    int plen = gui_clipboard_paste(pbuf,
+                                                   K_PARCEL_MAX_BYTES + 1);
                     if (plen > 0) {
+                        editor_begin_edit(ed, GUI_UNDO_KIND_BLOCK);
                         insert_text_block(ed, pbuf, plen);
+                        editor_end_edit(ed, GUI_UNDO_KIND_BLOCK);
                         text_edited = 1;
                     }
                     free(pbuf);
@@ -1087,6 +1228,7 @@ int gui_editor_event(gui_editor *ed, gui_rc r, gui_ui *ui)
             break;
         case 11: /* ctrl-K: delete current line */
             if (!ed->readonly) {
+                editor_begin_edit(ed, GUI_UNDO_KIND_BLOCK);
                 ed->sel_active = 0;
                 if (ed->nlines > 1) {
                     remove_line(ed, ed->cursor_line);
@@ -1096,32 +1238,55 @@ int gui_editor_event(gui_editor *ed, gui_rc r, gui_ui *ui)
                     ed->lines[0].text[0] = '\0';
                     ed->cursor_col = 0;
                 }
-                ed->modified = 1;
+                editor_end_edit(ed, GUI_UNDO_KIND_BLOCK);
                 text_edited = 1;
                 ensure_cursor_visible(ed, vis_lines, vis_cols);
             }
             break;
         case 8:
-        case 127:
+        case 127: {
+            int kind = ed->sel_active ? GUI_UNDO_KIND_BLOCK
+                                      : GUI_UNDO_KIND_ERASE;
+            int can_edit = ed->sel_active || ed->cursor_col > 0 ||
+                           ed->cursor_line > 0;
+
             if (!ed->readonly) {
-                backspace_at_cursor(ed);
+                if (can_edit) {
+                    editor_begin_edit(ed, kind);
+                    backspace_at_cursor(ed);
+                    editor_end_edit(ed, kind);
+                }
                 text_edited = 1;
             }
             ensure_cursor_visible(ed, vis_lines, vis_cols);
             break;
-        case KEY_DELETE:
+        }
+        case KEY_DELETE: {
+            int kind = ed->sel_active ? GUI_UNDO_KIND_BLOCK
+                                      : GUI_UNDO_KIND_ERASE;
+            int can_edit = ed->sel_active ||
+                           ed->cursor_col < ed->lines[ed->cursor_line].len ||
+                           ed->cursor_line + 1 < ed->nlines;
+
             if (!ed->readonly) {
-                delete_at_cursor(ed);
+                if (can_edit) {
+                    editor_begin_edit(ed, kind);
+                    delete_at_cursor(ed);
+                    editor_end_edit(ed, kind);
+                }
                 text_edited = 1;
             }
             ensure_cursor_visible(ed, vis_lines, vis_cols);
             break;
+        }
         case '\n':
         case '\r':
             if (!ed->readonly) {
+                editor_begin_edit(ed, GUI_UNDO_KIND_BLOCK);
                 if (ed->sel_active)
                     delete_selection(ed);
                 split_at_cursor(ed, 1);
+                editor_end_edit(ed, GUI_UNDO_KIND_BLOCK);
                 text_edited = 1;
                 ensure_cursor_visible(ed, vis_lines, vis_cols);
             }
@@ -1130,19 +1295,39 @@ int gui_editor_event(gui_editor *ed, gui_rc r, gui_ui *ui)
             if (!ed->readonly) {
                 int sp = ed->tab_size - (ed->cursor_col % ed->tab_size);
                 int s;
+                editor_begin_edit(ed, GUI_UNDO_KIND_SPACE);
                 if (ed->sel_active)
                     delete_selection(ed);
                 for (s = 0; s < sp; s++)
                     insert_char_raw(ed, ' ');
+                editor_end_edit(ed, GUI_UNDO_KIND_SPACE);
                 text_edited = 1;
+                ensure_cursor_visible(ed, vis_lines, vis_cols);
+            }
+            break;
+        case 26: /* ctrl-Z: undo */
+            if (!ed->readonly) {
+                if (gui_editor_undo(ed))
+                    text_edited = 1;
+                ensure_cursor_visible(ed, vis_lines, vis_cols);
+            }
+            break;
+        case 25: /* ctrl-Y: redo */
+            if (!ed->readonly) {
+                if (gui_editor_redo(ed))
+                    text_edited = 1;
                 ensure_cursor_visible(ed, vis_lines, vis_cols);
             }
             break;
         default:
             if (k >= 32 && k < 127 && !ed->readonly) {
+                editor_begin_edit(ed, k == ' ' ? GUI_UNDO_KIND_SPACE
+                                               : GUI_UNDO_KIND_TYPE);
                 if (ed->sel_active)
                     delete_selection(ed);
                 insert_char_raw(ed, (char)k);
+                editor_end_edit(ed, k == ' ' ? GUI_UNDO_KIND_SPACE
+                                             : GUI_UNDO_KIND_TYPE);
                 text_edited = 1;
                 ensure_cursor_visible(ed, vis_lines, vis_cols);
             } else {

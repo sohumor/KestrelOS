@@ -473,6 +473,8 @@ typedef struct gui_editor_line {
     int cap;
 } gui_editor_line;
 
+struct gui_undo;
+
 typedef struct gui_editor {
     gui_editor_line *lines;
     int nlines;
@@ -501,6 +503,14 @@ typedef struct gui_editor {
     int dnd_active;
     int dnd_failed;
     int drag_down_x, drag_down_y;
+
+    /* Content revision: bumped on every text change (typing, undo/redo,
+     * set_text, insert_text) but never on cursor, selection or scroll
+     * movement, so views can cache derived layout keyed on it. */
+    unsigned edit_gen;
+    /* Bounded undo history (libgui/undo.h), allocated lazily on the first
+     * recorded edit; NULL just means no history is kept. */
+    struct gui_undo *undo;
 } gui_editor;
 
 gui_editor *gui_editor_create(void);
@@ -514,6 +524,14 @@ void gui_editor_set_dnd(gui_editor *ed, int enabled);
 /* Copy the active selection. Returns the untruncated byte length; buf may be
  * NULL with cap zero to measure. Newlines separate selected lines. */
 int gui_editor_selection_text(const gui_editor *ed, char *buf, int cap);
+/* Insert text at the cursor as one undoable BLOCK edit (an active
+ * selection is replaced). Returns 0, or -1 when refused (NULL editor or
+ * text, readonly). */
+int gui_editor_insert_text(gui_editor *ed, const char *text, int len);
+/* Undo/redo one step; return 1 when the document changed, 0 otherwise
+ * (empty history, readonly, or allocation failure). */
+int gui_editor_undo(gui_editor *ed);
+int gui_editor_redo(gui_editor *ed);
 int gui_editor_event(gui_editor *ed, gui_rc r, gui_ui *ui);
 void gui_editor_draw(gui_window *win, gui_rc r, gui_editor *ed, gui_ui *ui);
 

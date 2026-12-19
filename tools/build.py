@@ -661,7 +661,8 @@ def run_host_tests(tc):
         ("test_dns", [r("tools/test_dns.c")],
          ["-Ikernel/include", "-Iabi"]),
         ("test_gui_primitives", [r("tools/test_gui_primitives.c"), r("libgui/draw.c"),
-                                 r("libgui/font.c"), r("libgui/font_data.c")],
+                                 r("libgui/font.c"), r("libgui/font_data.c"),
+                                 r("libgui/undo.c")],
          ["-Iabi", "-Ilibgui", "-idirafter", "libc/include"]),
         ("test_cryptosym", [r("tools/test_cryptosym.c"), r("libtls/hash.c"), r("libtls/aead.c")],
          ["-Ilibtls"]),
@@ -733,6 +734,8 @@ def run_host_tests(tc):
          ["-Ikernel/include", "-Iabi"]),
         ("test_wm_tile", [r("tools/test_wm_tile.c")],
          ["-Ikernel/include", "-Iabi"]),
+        ("test_gui_undo", [r("libgui/undo.c"), r("tools/test_gui_undo.c")],
+         ["-Ilibgui"]),
     ]
 
     for name, srcs, flags in suites:
@@ -925,6 +928,7 @@ def generate_compile_commands(tc):
         ("tools/test_wm_anim.c", ["-Ikernel/include", "-Iabi"]),
         ("tools/test_input_ring.c", ["-Ikernel/include", "-Iabi"]),
         ("tools/test_wm_tile.c", ["-Ikernel/include", "-Iabi"]),
+        ("tools/test_gui_undo.c", ["-Ilibgui"]),
         ("tools/test_http_h2.c", ["-DHTTP_HOST", "-DHTTP_HOST_H2", "-Ilibweb", "-Irust/kestrel_h2/include"] +
          (["-Itools/hostcompat"] if sys.platform == "win32" else [])),
         ("tools/test_kxx.cc", ["-std=c++20", "-DKXX_HOST", "-Ilibc/include", "-Iabi"]),

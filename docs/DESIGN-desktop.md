@@ -53,7 +53,15 @@ is a plain memory write with no message passing at all.
 Applications get a compact set of syscalls (create, flush, event, move,
 resize, destroy, theme) and the Avionics `libgui` 2.0 toolkit is layered on top
 with anti-aliased fonts, rounded surfaces, gradients, shadows, sparklines, Talon
-clipboard helpers, and `gui_editor`. The window manager policy — stacking,
+clipboard helpers, and `gui_editor`. The editor keeps a bounded undo history
+(`libgui/undo.c`, 64 snapshots / 8 MiB): Ctrl+Z/Ctrl+Y step through it, and
+consecutive edits of the same kind coalesce — a run of typing, spaces or
+backspaces is one step while Enter, paste, cut, kill-line, selection
+deletes and structural inserts are always their own step. The shared widget
+also exposes `gui_editor_insert_text()` so app-level inserts (Talon parcels,
+drops) land as a single undoable block, and bumps `edit_gen` on every content
+change so views like the Notes preview can cache measured layout. The window
+manager policy — stacking,
 focus, dragging, maximize/restore (`SYS_WIN_RESIZE` + `KEV_RESIZE`), 4 virtual
 workspaces (`Alt+1..4`), pinning, close and minimize — is kernel-side too, which
 is the classic tradeoff: less flexible than an IPC display server, much

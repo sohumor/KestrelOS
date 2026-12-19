@@ -3,8 +3,9 @@
  * Uses libgui's syntax-aware gui_editor widget in a resizable desktop window
  * (line numbers toggleable with Ctrl+L, C/JS/HTML/CSS/SH/@krec highlighting,
  * click/drag/double-click selection, mouse wheel + scrollbar, Talon clipboard
- * copy/cut/paste, Ctrl+S save, Ctrl+O open prompt, Ctrl+N new, Ctrl+Q quit,
- * Open / Save As toolbar, dirty indicator, and KEV_RESIZE reflow).
+ * copy/cut/paste, Ctrl+Z/Ctrl+Y undo/redo, Ctrl+S save, Ctrl+O open prompt,
+ * Ctrl+N new, Ctrl+Q quit, Open / Save As toolbar, dirty indicator, and
+ * KEV_RESIZE reflow).
  *
  * Falls back to the full-screen ANSI console editor when invoked with -t or
  * when no window manager is available.
@@ -438,8 +439,10 @@ static void paint_gui(gui_window *win, gui_ui *ui, struct gui_ed_app *app)
     int syn_w = ui_button_w(syntax_label(app->ed.syntax), 62);
     int copy_w = ui_button_w("Copy", 50);
     int paste_w = ui_button_w("Paste", 56);
+    int undo_w = ui_button_w("Undo", 50);
+    int redo_w = ui_button_w("Redo", 50);
     int right_used = btn_w + save_w + save_as_w + copy_w + paste_w +
-                     syn_w + 5 * 6 + 8;
+                     undo_w + redo_w + syn_w + 7 * 6 + 8;
     int path_x = 8 + new_w + 12;
     int path_w = w - path_x - right_used;
     int syn_x = w - syn_w - 8;
@@ -507,6 +510,18 @@ static void paint_gui(gui_window *win, gui_ui *ui, struct gui_ed_app *app)
     if (gui_button(win, gui_mkrc(x, ctl_y, paste_w, ctl_h), "Paste", ui)) {
         synth_editor_key(app, ed_rc, 22);
         snprintf(app->status, sizeof(app->status), "Pasted from Talon");
+    }
+    x += paste_w + 6;
+
+    if (gui_button(win, gui_mkrc(x, ctl_y, undo_w, ctl_h), "Undo", ui)) {
+        synth_editor_key(app, ed_rc, 26);
+        snprintf(app->status, sizeof(app->status), "Undo");
+    }
+    x += undo_w + 6;
+
+    if (gui_button(win, gui_mkrc(x, ctl_y, redo_w, ctl_h), "Redo", ui)) {
+        synth_editor_key(app, ed_rc, 25);
+        snprintf(app->status, sizeof(app->status), "Redo");
     }
 
     /* Optional confirmation banner */

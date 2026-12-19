@@ -7,7 +7,8 @@
  *   - [+ New], [Delete], [Save (Ctrl+S)], [Insert Talon], [Send to Talon],
  *     and [Edit / Split / Preview] view mode toggle (Ctrl+P).
  *   - Edit pane powered by libgui's gui_editor (line numbers, syntax
- *     highlighting, KEV_MOUSE_WHEEL scroll, Talon copy/cut/paste).
+ *     highlighting, KEV_MOUSE_WHEEL scroll, Talon copy/cut/paste,
+ *     Ctrl+Z/Ctrl+Y undo/redo with run coalescing).
  *   - Preview pane renders rich Markdown directly on the Avionics canvas:
  *     # / ## / ### AA headings, - / * bullets & task checkboxes, fenced
  *     ``` code blocks ``` in monospace cards, `inline code` pills, > quote
@@ -420,45 +421,11 @@ static void delete_current_note(void)
 
 /* ---- Talon integration ----------------------------------------------- */
 
-static int cursor_byte_offset(const gui_editor *e)
-{
-    int off = 0, i;
-
-    for (i = 0; i < e->cursor_line && i < e->nlines; i++)
-        off += e->lines[i].len + 1;
-    if (e->cursor_line >= 0 && e->cursor_line < e->nlines) {
-        int c = e->cursor_col;
-        if (c > e->lines[e->cursor_line].len)
-            c = e->lines[e->cursor_line].len;
-        off += c;
-    }
-    return off;
-}
-
-static void offset_to_line_col(const char *text, int target,
-                               int *line_out, int *col_out)
-{
-    int l = 0, c = 0, i;
-
-    for (i = 0; i < target && text[i]; i++) {
-        if (text[i] == '\n') {
-            l++;
-            c = 0;
-        } else if (text[i] != '\r') {
-            c++;
-        }
-    }
-    *line_out = l;
-    *col_out = c;
-}
-
 static void insert_parcel_into_editor(uint32_t parcel_ref)
 {
     struct k_parcel_info info;
     char *pbuf;
     long plen;
-    int old_len, off, new_len, nl = 0, nc = 0;
-    char *old_buf, *new_buf;
 
     if (parcel_get(parcel_ref, &info, 0, 0) < 0 || info.size == 0) {
         snprintf(status_msg, sizeof(status_msg), "Talon clipboard is empty");
@@ -482,35 +449,16 @@ static void insert_parcel_into_editor(uint32_t parcel_ref)
     }
     pbuf[plen] = '\0';
 
-    old_len = gui_editor_get_text(ed, 0, 0);
-    off = cursor_byte_offset(ed);
-    if (off > old_len)
-        off = old_len;
-    old_buf = (char *)malloc((unsigned long)(old_len + 1));
-    new_buf = (char *)malloc((unsigned long)(old_len + plen + 2));
-    if (!old_buf || !new_buf) {
+    /* One BLOCK edit at the cursor: undoable, and the note's history
+     * survives the insert instead of being wiped by set_text. */
+    if (gui_editor_insert_text(ed, pbuf, (int)plen) != 0) {
         free(pbuf);
-        free(old_buf);
-        free(new_buf);
+        snprintf(status_msg, sizeof(status_msg), "Insert failed");
         return;
     }
-    gui_editor_get_text(ed, old_buf, old_len + 1);
-    memcpy(new_buf, old_buf, (unsigned long)off);
-    memcpy(new_buf + off, pbuf, (unsigned long)plen);
-    memcpy(new_buf + off + plen, old_buf + off,
-           (unsigned long)(old_len - off + 1));
-    new_len = off + (int)plen;
-
-    gui_editor_set_text(ed, new_buf);
-    offset_to_line_col(new_buf, new_len, &nl, &nc);
-    ed->cursor_line = nl;
-    ed->cursor_col = nc;
-    ed->modified = 1;
     ed->focus = (view_mode != VIEW_PREVIEW);
 
     free(pbuf);
-    free(old_buf);
-    free(new_buf);
     snprintf(status_msg, sizeof(status_msg),
              "Inserted %ld B from Talon (#%u)", plen, info.id);
 }
@@ -891,8 +839,19 @@ static void md_render_pass(struct md_ctx *mc, const gui_editor *e)
     mc->cur_y = mc->view.y + 12;
 
     while (i < e->nlines) {
-        const char *s = e->lines[i].text;
-        int len = e->lines[i].len;
+        const char *s;
+        int len;
+
+        /* Draw pass only: once the next block starts below the viewport
+         * bottom nothing further can be visible (cur_y only grows), so the
+         * walk can stop early. The measure pass keeps draw == 0 and still
+         * walks the whole document for the total height. */
+        if (mc->draw && mc->cur_y - mc->scroll_y >
+            mc->view.y + mc->view.h)
+            break;
+
+        s = e->lines[i].text;
+        len = e->lines[i].len;
 
         /* Blank line */
         if (len == 0) {
@@ -1090,12 +1049,25 @@ static void md_render_pass(struct md_ctx *mc, const gui_editor *e)
     }
 }
 
+/* Measured preview height cache. The measure pass walks the whole document,
+ * so its result is reused while the inputs that can change it stay the
+ * same: document revision (edit_gen bumps on every content change,
+ * including set_text on note open/new/delete and undo/redo), preview width
+ * and the UI font metrics that drive wrapping. */
+static int preview_height_valid;
+static unsigned preview_height_gen;
+static int preview_height_w;
+static int preview_height_fw;
+static int preview_height_fh;
+static int preview_height_h;
+
 static void draw_markdown_preview(gui_window *win, gui_rc r,
                                   const gui_editor *e, int *scroll_y,
                                   gui_ui *ui)
 {
     struct md_ctx mc;
     int total_h, max_scroll;
+    int view_w, font_w, font_h;
     gui_rc sb_rc, content_rc;
 
     gui_round_rect(win, r, 7, GUI_SURFACE_ALT);
@@ -1103,11 +1075,27 @@ static void draw_markdown_preview(gui_window *win, gui_rc r,
 
     mc.win = win;
     mc.view = gui_mkrc(r.x + 2, r.y + 2, r.w - 16, r.h - 4);
-    mc.draw = 0;
-    mc.scroll_y = 0;
-    mc.cur_y = 0;
-    md_render_pass(&mc, e);
-    total_h = (mc.cur_y - mc.view.y) + 12;
+    view_w = mc.view.w;
+    font_w = gui_ui_font_w();
+    font_h = gui_ui_font_h();
+
+    if (preview_height_valid && preview_height_gen == e->edit_gen &&
+        preview_height_w == view_w && preview_height_fw == font_w &&
+        preview_height_fh == font_h) {
+        total_h = preview_height_h;
+    } else {
+        mc.draw = 0;
+        mc.scroll_y = 0;
+        mc.cur_y = 0;
+        md_render_pass(&mc, e);
+        total_h = (mc.cur_y - mc.view.y) + 12;
+        preview_height_valid = 1;
+        preview_height_gen = e->edit_gen;
+        preview_height_w = view_w;
+        preview_height_fw = font_w;
+        preview_height_fh = font_h;
+        preview_height_h = total_h;
+    }
 
     max_scroll = total_h - mc.view.h;
     if (max_scroll < 0)
@@ -1472,6 +1460,7 @@ int main(int argc, char **argv)
                 "Welcome to your Markdown scratchpad and flight log.\n\n"
                 "## Quick Controls\n\n"
                 "- **Ctrl+S** or **Save** writes to disk\n"
+                "- **Ctrl+Z** / **Ctrl+Y** undo / redo\n"
                 "- **Insert Talon** / **Send to Talon** exchanges parcels\n"
                 "- **Edit / Split / Preview** switches view modes\n\n"
                 "> Tip: `inspect -r procs --pin` sends live tables straight to Talon.\n\n"
