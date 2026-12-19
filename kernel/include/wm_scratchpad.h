@@ -63,6 +63,16 @@ static inline bool wm_scratchpad_tiling_excluded(bool scratchpad, bool shown)
     return scratchpad;
 }
 
+/* A hidden scratchpad window may remain composited for a few ticks while
+ * its hide fade finishes. This is the only state in which a logically
+ * hidden scratchpad window is still painted; input, focus, hit-testing and
+ * listings all keep using wm_scratchpad_hidden() and never see it. */
+static inline bool wm_scratchpad_fade_ghost(bool scratchpad, bool shown,
+                                            bool fading)
+{
+    return scratchpad && !shown && fading;
+}
+
 /* Center a client rectangle in the work area while measuring the decorated
  * frame. wm_scratchpad_geometry() additionally applies the scratchpad's
  * 65%-of-screen nominal client size. */

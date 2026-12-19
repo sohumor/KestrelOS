@@ -64,6 +64,16 @@ static int test_predicates(void)
     EXPECT(wm_scratchpad_tiling_excluded(true, false));
     EXPECT(wm_scratchpad_tiling_excluded(true, true));
     EXPECT(!wm_scratchpad_tiling_excluded(false, false));
+
+    /* The hide-fade ghost exists only for a scratchpad window that is
+     * logically hidden and still animating; every other combination is an
+     * ordinary visible/hidden window. */
+    EXPECT(wm_scratchpad_fade_ghost(true, false, true));
+    EXPECT(!wm_scratchpad_fade_ghost(true, false, false));
+    EXPECT(!wm_scratchpad_fade_ghost(true, true, true));
+    EXPECT(!wm_scratchpad_fade_ghost(false, false, true));
+    EXPECT(!wm_scratchpad_fade_ghost(false, true, true));
+    EXPECT(!wm_scratchpad_fade_ghost(false, false, false));
     return 0;
 }
 

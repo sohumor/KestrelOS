@@ -971,6 +971,7 @@ static void parse_wm_conf_text(char *text, struct k_wm_config *cfg,
                 else if (!strcmp(key, "titlebar")) cfg->titlebar_mode = titlebar_from_name(val);
                 else if (!strcmp(key, "master_ratio")) cfg->master_ratio_pct = (uint32_t)v;
                 else if (!strcmp(key, "focus_follows_mouse")) cfg->focus_follows_mouse = (uint32_t)(v != 0);
+                else if (!strcmp(key, "workspace_auto_back_and_forth")) cfg->ws_auto_back_and_forth = (uint32_t)(v != 0);
                 else if (!strcmp(key, "hide_dock")) cfg->hide_dock = (uint32_t)(v != 0);
                 else if (!strcmp(key, "top_inset")) cfg->top_inset = (uint32_t)v;
                 else if (!strcmp(key, "bottom_inset")) cfg->bottom_inset = (uint32_t)v;

@@ -59,6 +59,18 @@ workspaces (`Alt+1..4`), pinning, close and minimize — is kernel-side too, whi
 is the classic tradeoff: less flexible than an IPC display server, much
 simpler, and impossible to deadlock.
 
+Workspace navigation goes beyond the numbered `Alt+1..4` binds: the
+`workspace-back-and-forth` (alias `workspace-back`), `workspace-next` and
+`workspace-prev` binding actions and the matching `K_WIN_CTL_SWITCH_WS`
+sentinels wrap or revisit workspaces i3-style, `workspace_auto_back_and_forth`
+in `wm.conf` makes a switch to the active workspace jump to the previous one,
+and `K_WM_CFG_WS_GET` exposes the current/previous workspace plus per-workspace
+formation and window counts to `kctl ws` (`kctl ws`, `kctl ws <1..4>`,
+`kctl ws back|next|prev`). Hiding a scratchpad window (`scratchpad show`/
+`scratchpad move`, or minimizing one) fades its last frame out as a
+compositor-only ghost — input, focus, hit-testing and listings treat it as
+hidden immediately — and `kctl clients`/window listings never show it.
+
 The desktop shell has additional calls (`SYS_WIN_LIST`, `SYS_WIN_CTL`,
 `SYS_WM_THEME`): enumerate ordinary same-user windows, request focus, minimize,
 restore, maximize, workspace migration, pin, close, or update the active

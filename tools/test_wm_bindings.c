@@ -1,8 +1,11 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <wmkeys.h>
+
 #include "kestrel_abi.h"
 #include "wm_bindings.h"
+#include "wm_workspace.h"
 
 #define EXPECT(x) do { \
     if (!(x)) { \
@@ -146,10 +149,112 @@ static int test_active_and_keys(void)
     return 0;
 }
 
+static int test_workspace_nav(void)
+{
+    /* The three navigation actions are arg-less like every other action
+     * outside formation-set/workspace-switch/workspace-move. */
+    struct k_wm_bind_table in, out;
+
+    memset(&in, 0, sizeof(in));
+    in.count = 4;
+    in.entries[0].key = 0x29;
+    in.entries[0].mods = K_WM_BIND_MOD_ALT;
+    in.entries[0].action = K_WM_BIND_ACT_WORKSPACE_BACK;
+    in.entries[1].key = 0x4D | K_WM_BIND_KEY_EXTENDED;
+    in.entries[1].mods = K_WM_BIND_MOD_ALT | K_WM_BIND_MOD_SHIFT;
+    in.entries[1].action = K_WM_BIND_ACT_WORKSPACE_NEXT;
+    in.entries[2].key = 0x4B | K_WM_BIND_KEY_EXTENDED;
+    in.entries[2].mods = K_WM_BIND_MOD_ALT | K_WM_BIND_MOD_SHIFT;
+    in.entries[2].action = K_WM_BIND_ACT_WORKSPACE_PREV;
+    in.entries[3].key = 0x1E;
+    in.entries[3].mods = K_WM_BIND_MOD_ALT;
+    in.entries[3].action = K_WM_BIND_ACT_CLOSE;
+    EXPECT(wm_bind_table_sanitize(&in, &out) == 0);
+    EXPECT(out.count == 4);
+
+    in.entries[0].arg = 1;
+    EXPECT(wm_bind_table_sanitize(&in, &out) < 0);
+    in.entries[0].arg = 0;
+
+    in.count = 1;
+    memset(in.entries, 0, sizeof(in.entries));
+    in.entries[0].key = 0x20;
+    in.entries[0].action = K_WM_BIND_ACT_COUNT;
+    EXPECT(wm_bind_table_sanitize(&in, &out) < 0);
+    in.entries[0].action = K_WM_BIND_ACT_WORKSPACE_NEXT - 1;
+    in.entries[0].arg = 1;
+    EXPECT(wm_bind_table_sanitize(&in, &out) < 0);
+    return 0;
+}
+
+static int test_workspace_names(void)
+{
+    char chord[48];
+    uint16_t key;
+    uint8_t mods;
+
+    EXPECT(wm_bind_action_from_name("workspace-back-and-forth") ==
+           K_WM_BIND_ACT_WORKSPACE_BACK);
+    EXPECT(wm_bind_action_from_name("workspace-back") ==
+           K_WM_BIND_ACT_WORKSPACE_BACK);
+    EXPECT(wm_bind_action_from_name("workspace-next") ==
+           K_WM_BIND_ACT_WORKSPACE_NEXT);
+    EXPECT(wm_bind_action_from_name("workspace-prev") ==
+           K_WM_BIND_ACT_WORKSPACE_PREV);
+    EXPECT(strcmp(wm_bind_action_name(K_WM_BIND_ACT_WORKSPACE_BACK),
+                  "workspace-back-and-forth") == 0);
+    EXPECT(strcmp(wm_bind_action_name(K_WM_BIND_ACT_WORKSPACE_NEXT),
+                  "workspace-next") == 0);
+    EXPECT(strcmp(wm_bind_action_name(K_WM_BIND_ACT_WORKSPACE_PREV),
+                  "workspace-prev") == 0);
+
+    /* GRAVE, BACKTICK and the literal ` all name scancode 0x29, and the
+     * canonical display form is ALT+GRAVE. */
+    EXPECT(wm_key_from_name("GRAVE", &key) == 0 && key == 0x29);
+    EXPECT(wm_key_from_name("grave", &key) == 0 && key == 0x29);
+    EXPECT(wm_key_from_name("BACKTICK", &key) == 0 && key == 0x29);
+    EXPECT(wm_key_from_name("`", &key) == 0 && key == 0x29);
+    wm_bind_format_chord(K_WM_BIND_MOD_ALT, 0x29, chord, sizeof(chord));
+    EXPECT(strcmp(chord, "ALT+GRAVE") == 0);
+
+    {
+        char named[] = "ALT+GRAVE";
+        char literal[] = "ALT+`";
+        EXPECT(wm_bind_parse_chord(named, &key, &mods) == 0);
+        EXPECT(key == 0x29 && mods == K_WM_BIND_MOD_ALT);
+        EXPECT(wm_bind_parse_chord(literal, &key, &mods) == 0);
+        EXPECT(key == 0x29 && mods == K_WM_BIND_MOD_ALT);
+    }
+    return 0;
+}
+
+static int test_workspace_math(void)
+{
+    /* Wraparound in both directions. */
+    EXPECT(wm_ws_step(0, -1, 4) == 3);
+    EXPECT(wm_ws_step(3, 1, 4) == 0);
+    EXPECT(wm_ws_step(1, 1, 4) == 2);
+    EXPECT(wm_ws_step(2, -1, 4) == 1);
+    EXPECT(wm_ws_step(0, 1, 0) == -1);
+
+    /* Out-of-range and different targets always resolve; the active
+     * workspace only resolves through auto-back-and-forth. */
+    EXPECT(wm_ws_resolve(1, 0, 5, false) == -1);
+    EXPECT(wm_ws_resolve(1, 0, -1, true) == -1);
+    EXPECT(wm_ws_resolve(1, 0, 2, false) == 2);
+    EXPECT(wm_ws_resolve(1, 0, 1, false) == -1);
+    EXPECT(wm_ws_resolve(1, 0, 1, true) == 0);
+    EXPECT(wm_ws_resolve(1, 1, 1, true) == -1);
+    EXPECT(wm_ws_resolve(1, 2, 3, true) == 3);
+    return 0;
+}
+
 int main(void)
 {
-    if (test_defaults() || test_sanitize() || test_active_and_keys())
+    if (test_defaults() || test_sanitize() || test_active_and_keys() ||
+        test_workspace_nav() || test_workspace_names() ||
+        test_workspace_math())
         return 1;
-    puts("wm bindings: defaults, exact matching, validation, and atomic table passed");
+    puts("wm bindings: defaults, exact matching, validation, workspace navigation, and atomic table passed");
     return 0;
 }

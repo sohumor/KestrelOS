@@ -375,6 +375,11 @@ int wm_bindings_set(const struct k_wm_bind_table *table)
     return (int)syscall(SYS_WM_CONFIG, K_WM_CFG_BIND_SET, (long)table, 0, 0);
 }
 
+int wm_workspaces_get(struct k_wm_ws_info *out)
+{
+    return (int)syscall(SYS_WM_CONFIG, K_WM_CFG_WS_GET, (long)out, 0, 0);
+}
+
 int win_resize(uint32_t wid, int w, int h)
 {
     return (int)syscall(SYS_WIN_RESIZE, (long)wid, (long)w, (long)h, 0);

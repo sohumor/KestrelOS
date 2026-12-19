@@ -31,6 +31,7 @@ constexpr ConfigKey kKeys[] = {
   {"titlebar", &k_wm_config::titlebar_mode},
   {"master_ratio", &k_wm_config::master_ratio_pct},
   {"focus_follows_mouse", &k_wm_config::focus_follows_mouse},
+  {"workspace_auto_back_and_forth", &k_wm_config::ws_auto_back_and_forth},
   {"hide_dock", &k_wm_config::hide_dock},
   {"top_inset", &k_wm_config::top_inset},
   {"bottom_inset", &k_wm_config::bottom_inset},
@@ -353,17 +354,51 @@ int CommandForm(const char* mode) {
   return 0;
 }
 
-int CommandWorkspace(const char* text) {
-  uint32_t ws = ParseU32(text);
-  if (ws < 1 || ws > K_WM_MAX_WORKSPACES) {
-    printf("kctl: workspace must be 1..%u\n", K_WM_MAX_WORKSPACES);
-    return 2;
+int CommandWorkspaceInfo() {
+  struct k_wm_ws_info info;
+  if (wm_workspaces_get(&info) != 0) {
+    printf("kctl: wm_workspaces_get failed\n");
+    return 1;
   }
-  if (gui_window_control(ws - 1, K_WIN_CTL_SWITCH_WS) != 0) {
+  printf("workspace = %u\n", info.active + 1U);
+  printf("previous = %u\n", info.previous + 1U);
+  for (uint32_t i = 0; i < K_WM_MAX_WORKSPACES; i++) {
+    printf("%u %s %u windows%s\n", i + 1U, FormationName(info.formation[i]),
+           info.windows[i], i == info.active ? " *" : "");
+  }
+  return 0;
+}
+
+int CommandWorkspace(const char* text) {
+  uint32_t wid;
+  struct k_wm_ws_info info;
+
+  if (!strcmp(text, "back")) {
+    wid = K_WIN_WS_BACK;
+  } else if (!strcmp(text, "next")) {
+    wid = K_WIN_WS_NEXT;
+  } else if (!strcmp(text, "prev")) {
+    wid = K_WIN_WS_PREV;
+  } else {
+    uint32_t ws = ParseU32(text);
+    if (ws < 1 || ws > K_WM_MAX_WORKSPACES) {
+      printf("kctl: workspace must be 1..%u, back, next or prev\n",
+             K_WM_MAX_WORKSPACES);
+      return 2;
+    }
+    wid = ws - 1U;
+  }
+  if (gui_window_control(wid, K_WIN_CTL_SWITCH_WS) != 0) {
     printf("kctl: workspace switch failed\n");
     return 1;
   }
-  printf("kctl: workspace = %u\n", ws);
+  /* The request may resolve to a different workspace than requested
+   * (back-and-forth, or a no-op), so report the real result. */
+  if (wm_workspaces_get(&info) != 0) {
+    printf("kctl: wm_workspaces_get failed\n");
+    return 1;
+  }
+  printf("kctl: workspace = %u\n", info.active + 1U);
   return 0;
 }
 
@@ -497,7 +532,7 @@ void Usage() {
          "  reload\n"
          "  set <key> <value>\n"
          "  form <free|wingman|grid|deck|bsp|monocle|cycle>\n"
-         "  ws <1..4>\n"
+         "  ws [<1..4>|back|next|prev]\n"
          "  clients [-r]\n"
          "  binds\n"
          "  rules\n"
@@ -532,6 +567,8 @@ int Main(int argc, char** argv) {
     return CommandSet(argv[2], argv[3]);
   if (strcmp(argv[1], "form") == 0 && argc == 3)
     return CommandForm(argv[2]);
+  if (strcmp(argv[1], "ws") == 0 && argc == 2)
+    return CommandWorkspaceInfo();
   if (strcmp(argv[1], "ws") == 0 && argc == 3)
     return CommandWorkspace(argv[2]);
   if (strcmp(argv[1], "clients") == 0)

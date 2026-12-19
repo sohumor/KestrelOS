@@ -463,7 +463,11 @@ struct k_winsummary {
 #define K_WIN_CTL_RESTORE    2
 #define K_WIN_CTL_CLOSE      3
 #define K_WIN_CTL_MAXIMIZE   4
-#define K_WIN_CTL_SWITCH_WS  5  /* wid = target workspace 0..3 */
+#define K_WIN_CTL_SWITCH_WS  5  /* wid = target workspace 0..3, or one of the
+                                 * K_WIN_WS_* sentinels below */
+#define K_WIN_WS_BACK  0xFFFFFFF0U  /* previous workspace */
+#define K_WIN_WS_NEXT  0xFFFFFFF1U  /* next workspace, wrapping */
+#define K_WIN_WS_PREV  0xFFFFFFF2U  /* previous workspace, wrapping */
 #define K_WIN_CTL_MOVE_WS    6  /* action = K_WIN_CTL_MOVE_WS | (ws << 8) */
 #define K_WIN_CTL_TOGGLE_PIN 7
 #define K_WIN_CTL_SET_FORMATION   8
@@ -504,6 +508,7 @@ struct k_winsummary {
 #define K_WM_CFG_SET       1U
 #define K_WM_CFG_BIND_GET  2U
 #define K_WM_CFG_BIND_SET  3U
+#define K_WM_CFG_WS_GET    4U  /* struct k_wm_ws_info* -> 0/-1 */
 
 /* Configurable WM key bindings. `key` is a PC scancode-set-1 make code in
  * bits 0..7, with K_WM_BIND_KEY_EXTENDED set for E0-prefixed keys. Both
@@ -539,7 +544,10 @@ struct k_winsummary {
 #define K_WM_BIND_ACT_EXEC             18U  /* desktop owns the command string */
 #define K_WM_BIND_ACT_SCRATCHPAD_MOVE  19U
 #define K_WM_BIND_ACT_SCRATCHPAD_SHOW  20U
-#define K_WM_BIND_ACT_COUNT            21U
+#define K_WM_BIND_ACT_WORKSPACE_BACK   21U  /* jump to the previous workspace */
+#define K_WM_BIND_ACT_WORKSPACE_NEXT   22U  /* next workspace, wrapping */
+#define K_WM_BIND_ACT_WORKSPACE_PREV   23U  /* previous workspace, wrapping */
+#define K_WM_BIND_ACT_COUNT            24U
 
 #define K_WM_BIND_MAX 48U
 
@@ -572,6 +580,8 @@ struct k_wm_config {
     uint32_t border_active_rgb;
     uint32_t border_inactive_rgb;
     uint32_t font_scale;       /* K_WM_FONT_SCALE_* percent; 0 = normal */
+    uint32_t ws_auto_back_and_forth; /* nonzero: switching to the active
+                                      * workspace jumps to the previous one */
 };
 
 /* Window event types */
@@ -872,6 +882,17 @@ struct k_slip_port_info {
 /* --- Compositor theme sync ------------------------------------------ */
 
 #define K_WM_MAX_WORKSPACES 4
+
+/* Read-only workspace snapshot returned by K_WM_CFG_WS_GET. `windows[i]`
+ * counts live, non-dying, decorated, non-pinned windows assigned to
+ * workspace i that are not scratchpad-hidden. */
+struct k_wm_ws_info {
+    uint32_t active;                          /* 0-based */
+    uint32_t previous;                        /* 0-based; == active until
+                                               * the first switch */
+    uint32_t formation[K_WM_MAX_WORKSPACES];  /* K_WM_FORM_* */
+    uint32_t windows[K_WM_MAX_WORKSPACES];
+};
 
 struct k_wm_theme {
     uint32_t desktop_bg;

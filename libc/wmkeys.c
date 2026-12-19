@@ -56,6 +56,8 @@ static const struct named_key named_keys[] = {
     { "INS", K_WM_BIND_KEY_EXTENDED | 0x52 },
     { "KP_ENTER", K_WM_BIND_KEY_EXTENDED | 0x1C },
     { "MINUS", 0x0C },
+    { "GRAVE", 0x29 },
+    { "BACKTICK", 0x29 },
     { "SUPER", K_WM_BIND_KEY_SUPER },
 };
 
@@ -233,6 +235,7 @@ static const char *canonical_key_name(uint16_t key, char single[2])
     case 0x01: return "ESC";
     case 0x0E: return "BACKSPACE";
     case 0x0C: return "MINUS";
+    case 0x29: return "GRAVE";
     case 0x3B: return "F1";
     case 0x3C: return "F2";
     case 0x3D: return "F3";
@@ -333,6 +336,9 @@ const char *wm_bind_action_name(uint8_t action)
     case K_WM_BIND_ACT_EXEC: return "exec";
     case K_WM_BIND_ACT_SCRATCHPAD_MOVE: return "scratchpad move";
     case K_WM_BIND_ACT_SCRATCHPAD_SHOW: return "scratchpad show";
+    case K_WM_BIND_ACT_WORKSPACE_BACK: return "workspace-back-and-forth";
+    case K_WM_BIND_ACT_WORKSPACE_NEXT: return "workspace-next";
+    case K_WM_BIND_ACT_WORKSPACE_PREV: return "workspace-prev";
     default: return "unknown";
     }
 }
@@ -371,6 +377,10 @@ int wm_bind_action_from_name(const char *name)
         { "exec", K_WM_BIND_ACT_EXEC },
         { "scratchpad-move", K_WM_BIND_ACT_SCRATCHPAD_MOVE },
         { "scratchpad-show", K_WM_BIND_ACT_SCRATCHPAD_SHOW },
+        { "workspace-back-and-forth", K_WM_BIND_ACT_WORKSPACE_BACK },
+        { "workspace-back", K_WM_BIND_ACT_WORKSPACE_BACK },
+        { "workspace-next", K_WM_BIND_ACT_WORKSPACE_NEXT },
+        { "workspace-prev", K_WM_BIND_ACT_WORKSPACE_PREV },
     };
     size_t i;
 

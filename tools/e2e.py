@@ -4896,6 +4896,20 @@ def t_wm_binds(h):
         assert "ALT+SPACE" in block, block
         assert "ALT+SHIFT+MINUS" in block and "scratchpad move" in block, block
         assert "ALT+MINUS" in block and "scratchpad show" in block, block
+        assert "ALT+GRAVE" in block and "workspace-back-and-forth" in block, block
+
+        ws2 = mission_command(h, "kctl ws 2")
+        assert "workspace = 2" in ws2, ws2
+        ws_back = mission_command(h, "kctl ws back")
+        assert "workspace = 1" in ws_back, ws_back
+        ws_prev = mission_command(h, "kctl ws prev")
+        assert "workspace = 4" in ws_prev, ws_prev
+        ws_next = mission_command(h, "kctl ws next")
+        assert "workspace = 1" in ws_next, ws_next
+        ws_info = mission_command(h, "kctl ws")
+        assert re.search(r"(?m)^workspace = 1$", ws_info), ws_info
+        assert re.search(r"(?m)^previous = 4$", ws_info), ws_info
+        assert re.search(r"(?m)^1 \S+ \d+ windows \*$", ws_info), ws_info
 
         h.send("echo bind = CTRL+ALT+Z, exec echo WMBINDEXECOK > %s" % conf)
         wait_prompt(h)

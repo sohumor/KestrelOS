@@ -154,6 +154,7 @@ int  wm_config_get(struct k_wm_config *out);
 int  wm_config_set(const struct k_wm_config *cfg);
 int  wm_bindings_get(struct k_wm_bind_table *out);
 int  wm_bindings_set(const struct k_wm_bind_table *table);
+int  wm_workspaces_get(struct k_wm_ws_info *out);
 int  win_resize(uint32_t wid, int w, int h);
 
 /* ---- Hangar: park running apps to disk, resume them later ---- */

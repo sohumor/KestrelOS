@@ -17,6 +17,7 @@
 #include "wm_formation.h"
 #include "wm_metrics.h"
 #include "wm_scratchpad.h"
+#include "wm_workspace.h"
 
 #include "pulse.h"
 #include "hangar_fmt.h"
@@ -175,6 +176,7 @@ struct window {
     bool      fullscreen;    /* covers the whole framebuffer */
     bool      scratchpad;    /* belongs to the hidden scratchpad set */
     bool      scratchpad_shown; /* currently shown floating from scratchpad */
+    bool      scratch_fade;  /* hidden scratchpad close-fade still painting */
     int32_t   scratch_seq;   /* signed MRU/cycling key; zero when inactive */
     bool      anim_active;   /* cur_x/cur_y are easing toward x/y */
     int       cur_x, cur_y;  /* animated client-area origin */
@@ -218,6 +220,7 @@ static volatile bool compositing;    /* a paint pass is in flight */
 
 static int      focus = -1;          /* slot index, or -1 */
 static int      current_ws = 0;      /* active workspace 0..3 */
+static int      prev_ws = 0;         /* workspace before the last switch */
 static int      dragging = -1;       /* slot being dragged by the title bar */
 static int      drag_dx, drag_dy;    /* pointer offset inside the window */
 static int      press_grab = -1;     /* slot that owns the button press */
@@ -230,7 +233,7 @@ static uint8_t  ws_formation[K_WM_MAX_WORKSPACES];
 static uint32_t ws_cascade_seq[K_WM_MAX_WORKSPACES];
 static struct k_wm_config wm_cfg = {
     K_WM_FORM_FREE, 10, 10, 2, 8, K_WM_TITLE_FULL, 60, 1, 0,
-    34, 60, 110, 0, 0, K_WM_FONT_SCALE_NORMAL
+    34, 60, 110, 0, 0, K_WM_FONT_SCALE_NORMAL, 0
 };
 
 static int      ptr_x, ptr_y;        /* where the cursor is drawn */
@@ -439,6 +442,19 @@ static inline bool win_min_fx_visible(const struct window *win)
 {
     return win->used && !win->dying && win->minimized &&
            win_min_fx_active(win) && win_workspace_visible(win);
+}
+
+/* A scratchpad window hidden with animation stays in the compositor's
+ * paint set until its fade finishes, but only while its workspace is the
+ * active one. It remains invisible to hit-testing, focus and listings
+ * because win_visible() still reports it hidden. */
+static inline bool win_scratch_fade_visible(const struct window *win)
+{
+    return win->used && !win->dying &&
+           wm_scratchpad_fade_ghost(win->scratchpad,
+                                    win->scratchpad_shown,
+                                    win->scratch_fade) &&
+           win->fx.kind == WM_FX_CLOSE && win_workspace_visible(win);
 }
 
 static inline int win_title_h(const struct window *win)
@@ -1485,7 +1501,8 @@ static void compose_rect(const struct rect *clip)
     for (int i = 0; i < nz; i++) {
         struct window *win = &wins[zord[i]];
         if ((!win_visible(win) && !win_close_ghost(win) &&
-             !win_min_fx_visible(win)) || !win->pix)
+             !win_min_fx_visible(win) && !win_scratch_fade_visible(win)) ||
+            !win->pix)
             continue;
         paint_window(win, clip);
     }
@@ -1601,7 +1618,7 @@ static int wm_resize_window(int slot, int nw, int nh);
 static void move_window(int idx, int nx, int ny);
 static void move_window_animated(int idx, int nx, int ny);
 static void sync_window_visibility(int idx);
-static void scratchpad_hide_window(int idx, bool rotate);
+static void scratchpad_hide_window(int idx, bool rotate, bool animate);
 static int scratchpad_find_shown(void);
 
 /* Caller holds wm_lock(). Arrange the visible decorated windows on one
@@ -1844,10 +1861,11 @@ static void switch_workspace(int ws)
         return;
     old_ws = current_ws;
     current_ws = ws;
+    prev_ws = old_ws;
     {
         int shown = scratchpad_find_shown();
         if (shown >= 0)
-            scratchpad_hide_window(shown, false);
+            scratchpad_hide_window(shown, false, false);
     }
     dragging = -1;
     press_grab = -1;
@@ -1951,6 +1969,16 @@ static void step_window_animations(void)
             damage(before.x, before.y, before.w, before.h);
             damage(after.x, after.y, after.w, after.h);
 
+            if (done && win->scratch_fade) {
+                /* The scratchpad hide fade is a paint-only ghost: the
+                 * window is already logically hidden, so completion just
+                 * retires the flag and restores the opaque alpha a later
+                 * show fades in from. Never routed through
+                 * finish_close_animation, which is for dying windows. */
+                win->scratch_fade = false;
+                win->fx.alpha = 255;
+            }
+
             if (done && kind == WM_FX_RESTORE) {
                 bool take_focus = win->fx_focus_on_done;
 
@@ -1977,6 +2005,7 @@ static void scratchpad_cancel_effects(struct window *win)
     win->fx.kind = WM_FX_NONE;
     win->fx.alpha = 255;
     win->fx_focus_on_done = false;
+    win->scratch_fade = false;
 }
 
 static bool scratchpad_window_live(int idx)
@@ -1987,17 +2016,29 @@ static bool scratchpad_window_live(int idx)
 
 /* Hide a shown scratchpad window without minimizing it. Rotation is part of
  * the scratchpad-show cycling state machine: a window hidden by that toggle
- * becomes the least-recent entry, so the next press reaches the next window. */
-static void scratchpad_hide_window(int idx, bool rotate)
+ * becomes the least-recent entry, so the next press reaches the next window.
+ * With `animate` the logical hide is immediate (input, focus and listings
+ * treat the window as gone at once) but its last frame keeps compositing
+ * as a fade-out ghost until the effect completes. */
+static void scratchpad_hide_window(int idx, bool rotate, bool animate)
 {
     struct window *win;
     struct rect bounds;
+    bool fade;
+    uint32_t start_alpha = 255;
 
     if (!scratchpad_window_live(idx))
         return;
     win = &wins[idx];
     if (!win->scratchpad || !win->scratchpad_shown)
         return;
+
+    /* Capture the in-flight alpha before the effect reset below; a rapid
+     * show->hide while the open fade is still running must fade out from
+     * the visible opacity rather than snapping back to opaque first. */
+    fade = animate && wm_cfg.anim_ms && win_visible(win);
+    if (fade && win->fx.kind != WM_FX_NONE)
+        start_alpha = win->fx.alpha;
 
     win_bounds(win, &bounds);
     win->scratchpad_shown = false;
@@ -2012,6 +2053,13 @@ static void scratchpad_hide_window(int idx, bool rotate)
         set_focus(-1);
     if (rotate)
         win->scratch_seq = wm_scratchpad_mark_hidden(&scratch_clock);
+    if (fade) {
+        wm_fx_start(&win->fx, WM_FX_CLOSE, timer_ticks(),
+                    anim_ticks(wm_cfg.anim_ms));
+        win->fx.alpha0 = start_alpha;
+        win->fx.alpha = start_alpha;
+        win->scratch_fade = true;
+    }
     damage(bounds.x, bounds.y, bounds.w, bounds.h);
     if (focus < 0)
         set_focus(z_top_focusable());
@@ -2032,7 +2080,7 @@ static void scratchpad_move_window(int idx)
     win->scratch_seq = wm_scratchpad_mark_moved(&scratch_clock);
     if (win->scratchpad) {
         if (win->scratchpad_shown)
-            scratchpad_hide_window(idx, false);
+            scratchpad_hide_window(idx, false, true);
         return;
     }
 
@@ -2045,7 +2093,7 @@ static void scratchpad_move_window(int idx)
     win->fullscreen = false;
     win->maximized = false;
     win->minimized = false;
-    scratchpad_hide_window(idx, false);
+    scratchpad_hide_window(idx, false, true);
     apply_formation((int)win->workspace);
 }
 
@@ -2075,6 +2123,8 @@ static void scratchpad_show_window(int idx)
 {
     struct window *win;
     struct rect bounds;
+    uint32_t start_alpha = 255;
+    bool resume_fade;
     int x, y, w, h;
 
     if (!scratchpad_window_live(idx))
@@ -2092,6 +2142,13 @@ static void scratchpad_show_window(int idx)
     win->fullscreen = false;
     win->maximized = false;
     win->minimized = false;
+
+    /* A show during an in-flight hide fade resumes the open fade from the
+     * ghost's current alpha instead of restarting from transparent, so a
+     * rapid toggle never pops. */
+    resume_fade = win->scratch_fade && win->fx.kind == WM_FX_CLOSE;
+    if (resume_fade)
+        start_alpha = win->fx.alpha;
     scratchpad_cancel_effects(win);
 
     wm_scratchpad_geometry((int)fb_width(), (int)fb_height(),
@@ -2102,6 +2159,10 @@ static void scratchpad_show_window(int idx)
     move_window(idx, x, y);
     z_raise(idx);
     start_open_animation(win);
+    if (resume_fade && win->fx.kind == WM_FX_OPEN) {
+        win->fx.alpha0 = start_alpha;
+        win->fx.alpha = start_alpha;
+    }
     set_focus(idx);
     win_bounds(win, &bounds);
     damage(bounds.x, bounds.y, bounds.w, bounds.h);
@@ -2113,7 +2174,7 @@ static void scratchpad_show_action(void)
     int idx;
 
     if (shown >= 0) {
-        scratchpad_hide_window(shown, true);
+        scratchpad_hide_window(shown, true, true);
         return;
     }
     idx = scratchpad_next_window();
@@ -2131,7 +2192,7 @@ static void minimize_window(int idx)
         return;
     if (win->scratchpad) {
         if (win->scratchpad_shown)
-            scratchpad_hide_window(idx, true);
+            scratchpad_hide_window(idx, true, true);
         return;
     }
     reversing_restore = win->minimized && win->fx.kind == WM_FX_RESTORE;
@@ -2409,6 +2470,14 @@ static void toggle_floating(int idx)
         win->scratchpad = false;
         win->scratchpad_shown = false;
         win->scratch_seq = 0;
+        /* Leaving the scratchpad set also retires a hide fade still in
+         * flight: the window is becoming an ordinary tiled window and must
+         * not keep fading out underneath the new formation. */
+        win->scratch_fade = false;
+        if (win->fx.kind == WM_FX_CLOSE) {
+            win->fx.kind = WM_FX_NONE;
+            win->fx.alpha = 255;
+        }
     }
     if (win->floating)
         z_raise(idx);
@@ -2720,6 +2789,28 @@ static void set_workspace_formation(unsigned mode)
                mode, formation_name(mode));
 }
 
+/* Route a workspace navigation request through the shared resolve policy.
+ * `request` is either a workspace index 0..K_WM_MAX_WORKSPACES-1 or one of
+ * the K_WIN_WS_* sentinels (also used by the bind actions BACK/NEXT/PREV).
+ * A resolved no-op leaves the current workspace untouched. */
+static void workspace_request(uint32_t request)
+{
+    int target = -1;
+
+    if (request == K_WIN_WS_BACK)
+        target = prev_ws;
+    else if (request == K_WIN_WS_NEXT)
+        target = wm_ws_step(current_ws, 1, K_WM_MAX_WORKSPACES);
+    else if (request == K_WIN_WS_PREV)
+        target = wm_ws_step(current_ws, -1, K_WM_MAX_WORKSPACES);
+    else if (request < K_WM_MAX_WORKSPACES)
+        target = (int)request;
+    target = wm_ws_resolve(current_ws, prev_ws, target,
+                           wm_cfg.ws_auto_back_and_forth != 0);
+    if (target >= 0)
+        switch_workspace(target);
+}
+
 static void dispatch_wm_action(const struct input_event *ev)
 {
     uint32_t key = 0;
@@ -2744,7 +2835,16 @@ static void dispatch_wm_action(const struct input_event *ev)
         set_workspace_formation(ev->arg);
         return;
     case K_WM_BIND_ACT_WORKSPACE_SWITCH:
-        switch_workspace((int)ev->arg);
+        workspace_request(ev->arg);
+        return;
+    case K_WM_BIND_ACT_WORKSPACE_BACK:
+        workspace_request(K_WIN_WS_BACK);
+        return;
+    case K_WM_BIND_ACT_WORKSPACE_NEXT:
+        workspace_request(K_WIN_WS_NEXT);
+        return;
+    case K_WM_BIND_ACT_WORKSPACE_PREV:
+        workspace_request(K_WIN_WS_PREV);
         return;
     case K_WM_BIND_ACT_WORKSPACE_MOVE:
         move_focused_workspace((int)ev->arg);
@@ -3160,6 +3260,7 @@ void wm_init(void)
     compositing = false;
     __atomic_store_n(&focus, -1, __ATOMIC_RELEASE);
     current_ws = 0;
+    prev_ws = 0;
     wm_theme = wm_theme_default;
     dragging = -1;
     press_grab = -1;
@@ -3702,7 +3803,7 @@ static void sync_window_visibility(int idx)
 
     if (!win->pinned && (int)win->workspace != current_ws &&
         win->scratchpad_shown)
-        scratchpad_hide_window(idx, false);
+        scratchpad_hide_window(idx, false, false);
     if (!win->minimized) {
         win_bounds(win, &bounds);
         damage(bounds.x, bounds.y, bounds.w, bounds.h);
@@ -3728,12 +3829,13 @@ long wm_sys_ctl(uint64_t wid, uint64_t action)
         return -1;
     }
     if (action == K_WIN_CTL_SWITCH_WS) {
-        if (wid >= K_WM_MAX_WORKSPACES ||
-            (!caller_can_wm_policy() && !wm_active())) {
+        bool nav = wid < K_WM_MAX_WORKSPACES || wid == K_WIN_WS_BACK ||
+                   wid == K_WIN_WS_NEXT || wid == K_WIN_WS_PREV;
+        if (!nav || (!caller_can_wm_policy() && !wm_active())) {
             wm_unlock();
             return -1;
         }
-        switch_workspace((int)wid);
+        workspace_request((uint32_t)wid);
         wm_unlock();
         return 0;
     }
@@ -3928,6 +4030,30 @@ long wm_sys_config(uint64_t op, uint64_t ucfg)
         return 0;
     }
 
+    if (op == K_WM_CFG_WS_GET) {
+        struct k_wm_ws_info snap;
+
+        if (!user_range_ok((const void *)ucfg, sizeof(snap)))
+            return -1;
+        memset(&snap, 0, sizeof(snap));
+        wm_lock();
+        snap.active = (uint32_t)current_ws;
+        snap.previous = (uint32_t)prev_ws;
+        for (int i = 0; i < K_WM_MAX_WORKSPACES; i++)
+            snap.formation[i] = ws_formation[i];
+        for (int i = 0; i < WM_MAX_WINDOWS; i++) {
+            struct window *win = &wins[i];
+
+            if (!win->used || win->dying || !win_decorated(win) ||
+                win->pinned || win->workspace >= K_WM_MAX_WORKSPACES ||
+                win_scratchpad_hidden(win))
+                continue;
+            snap.windows[win->workspace]++;
+        }
+        wm_unlock();
+        return copy_to_user((void *)ucfg, &snap, sizeof(snap)) < 0 ? -1 : 0;
+    }
+
     if (!user_range_ok((const void *)ucfg, sizeof(cfg)))
         return -1;
 
@@ -3966,6 +4092,7 @@ long wm_sys_config(uint64_t op, uint64_t ucfg)
     cfg.master_ratio_pct = clamp_u32(cfg.master_ratio_pct, 35, 80);
     cfg.focus_follows_mouse = cfg.focus_follows_mouse != 0;
     cfg.hide_dock = cfg.hide_dock != 0;
+    cfg.ws_auto_back_and_forth = cfg.ws_auto_back_and_forth != 0;
     cfg.top_inset = clamp_u32(cfg.top_inset, 0, 240);
     cfg.bottom_inset = clamp_u32(cfg.bottom_inset, 0, 240);
     wm_cfg = cfg;
@@ -3992,6 +4119,7 @@ long wm_sys_config(uint64_t op, uint64_t ucfg)
             wins[i].fx.kind = WM_FX_NONE;
             wins[i].fx.alpha = 255;
             wins[i].fx_focus_on_done = false;
+            wins[i].scratch_fade = false;
         }
     }
 

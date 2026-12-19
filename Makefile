@@ -521,7 +521,8 @@ test-wm-bindings:
 	@mkdir -p $(BUILD)/host-tests
 	$(CC) -std=c11 -Wall -Wextra -Werror -O2 -g -fsanitize=address,undefined \
 	  -fno-omit-frame-pointer -DWM_BINDINGS_HOST_TEST -Ikernel/include -Iabi \
-	  kernel/wm_bindings.c tools/test_wm_bindings.c -o $(BUILD)/host-tests/test_wm_bindings
+	  -idirafter libc/include \
+	  kernel/wm_bindings.c libc/wmkeys.c tools/test_wm_bindings.c -o $(BUILD)/host-tests/test_wm_bindings
 	$(BUILD)/host-tests/test_wm_bindings
 
 .PHONY: test-wm-rules
