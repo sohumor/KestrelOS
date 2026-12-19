@@ -541,6 +541,14 @@ test-wm-anim:
 	  kernel/wm_anim.c tools/test_wm_anim.c -o $(BUILD)/host-tests/test_wm_anim
 	$(BUILD)/host-tests/test_wm_anim
 
+.PHONY: test-input-ring
+test-input-ring:
+	@mkdir -p $(BUILD)/host-tests
+	$(CC) -std=c11 -Wall -Wextra -Werror -O2 -g -fsanitize=address,undefined \
+	  -fno-omit-frame-pointer -Ikernel/include -Iabi \
+	  tools/test_input_ring.c -o $(BUILD)/host-tests/test_input_ring
+	$(BUILD)/host-tests/test_input_ring
+
 .PHONY: test-http-h2
 test-http-h2:
 	@mkdir -p $(BUILD)/host-tests

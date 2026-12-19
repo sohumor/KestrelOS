@@ -729,6 +729,8 @@ def run_host_tests(tc):
          ["-Iabi", "-idirafter", "libc/include"]),
         ("test_wm_anim", [r("kernel/wm_anim.c"), r("tools/test_wm_anim.c")],
          ["-Ikernel/include", "-Iabi"]),
+        ("test_input_ring", [r("tools/test_input_ring.c")],
+         ["-Ikernel/include", "-Iabi"]),
     ]
 
     for name, srcs, flags in suites:
@@ -919,6 +921,7 @@ def generate_compile_commands(tc):
         ("tools/test_wm_bindings.c", ["-DWM_BINDINGS_HOST_TEST", "-Ikernel/include", "-Iabi"]),
         ("tools/test_wm_rules.c", ["-Iabi", "-idirafter", "libc/include"]),
         ("tools/test_wm_anim.c", ["-Ikernel/include", "-Iabi"]),
+        ("tools/test_input_ring.c", ["-Ikernel/include", "-Iabi"]),
         ("tools/test_http_h2.c", ["-DHTTP_HOST", "-DHTTP_HOST_H2", "-Ilibweb", "-Irust/kestrel_h2/include"] +
          (["-Itools/hostcompat"] if sys.platform == "win32" else [])),
         ("tools/test_kxx.cc", ["-std=c++20", "-DKXX_HOST", "-Ilibc/include", "-Iabi"]),
